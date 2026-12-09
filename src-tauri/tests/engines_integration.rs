@@ -436,6 +436,153 @@ fn media_native_and_ffmpeg_conversions_and_cancellation() {
     let cres = convert_files(&[tick_wav], &["M4A".into()], &prefs, &cancelled, None);
     assert!(matches!(cres, Err(EngineError::Cancelled)));
 }
+/// Wave 1 (max coverage): new FFmpeg containers for audio/video plus subtitle
+/// conversion (SRT/VTT/ASS). Every format listed here must be offered by
+/// policy, accepted by the input gate, and actually convert with the local
+/// ffmpeg when one is installed.
+#[test]
+fn ffmpeg_wave1_new_containers_and_subtitles_convert() {
+    use flip_lib::core::policy::{family_for_ext, is_media_ext, outputs, EngineCapabilities};
+
+    let dir = tempdir().unwrap();
+    let prefs = AppPreferences::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let tools = detect_tools(Some(&prefs));
+    let all = EngineCapabilities::all();
+
+    let tick_wav = dir.path().join("tone.wav");
+    fs::copy(repo_root().join("src-tauri/resources/flip-tick.wav"), &tick_wav).unwrap();
+
+    let Some(ffmpeg) = tools.ffmpeg.clone() else {
+        // ffmpeg is absent: the new extensions must still be recognised and,
+        // without ffmpeg, media policy must stay empty (ZIP-only via outputs).
+        for ext in ["ac3", "ape", "3gp", "ts", "flv", "srt"] {
+            assert!(
+                family_for_ext(ext).is_some(),
+                ".{ext} must be recognised even without ffmpeg"
+            );
+            let outs = outputs(&[dir.path().join(format!("probe.{ext}"))], &EngineCapabilities::native_only());
+            assert!(outs.iter().all(|o| o == "ZIP"), ".{ext} without ffmpeg must offer only ZIP, got {outs:?}");
+        }
+        return;
+    };
+
+    // 1s synthetic clip (video + audio), same fixture style as above.
+    let mp4 = dir.path().join("clip.mp4");
+    let gen = Command::new(&ffmpeg)
+        .args([
+            "-y", "-f", "lavfi", "-i", "color=c=green:s=320x240:d=1",
+            "-f", "lavfi", "-i", "sine=f=440:d=1",
+            "-c:v", "libx264", "-c:a", "aac", "-shortest",
+            mp4.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(gen.status.success(), "ffmpeg fixture gen failed");
+
+    // New audio/video targets from an mp4 source.
+    let video_targets = [
+        "3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "WMV", "VOB", "RM", "OGV", "AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA",
+    ];
+    let vres = convert_files(
+        std::slice::from_ref(&mp4),
+        &video_targets.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        &prefs, &cancel, None,
+    ).unwrap();
+    for r in &vres {
+        assert!(r.error.is_none(), "mp4 -> {} failed: {:?}", r.format, r.error);
+        assert!(!r.outputs.is_empty(), "mp4 -> {} produced no output", r.format);
+        let bytes = fs::read(&r.outputs[0]).unwrap();
+        assert!(!bytes.is_empty(), "mp4 -> {} output is empty", r.format);
+    }
+
+    // New audio targets from a wav source.
+    let audio_targets = ["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA"];
+    let ares = convert_files(
+        std::slice::from_ref(&tick_wav),
+        &audio_targets.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        &prefs, &cancel, None,
+    ).unwrap();
+    for r in &ares {
+        assert!(r.error.is_none(), "wav -> {} failed: {:?}", r.format, r.error);
+    }
+
+    // MKA is Matroska *audio*: the video stream of the source must be dropped.
+    if let Some(ffprobe) = tools.ffprobe.clone() {
+        let mka = &vres.iter().find(|r| r.format == "MKA").unwrap().outputs[0];
+        let probe = Command::new(&ffprobe)
+            .args(["-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", mka.as_str()])
+            .output()
+            .unwrap();
+        let kinds = String::from_utf8_lossy(&probe.stdout).to_string();
+        assert!(kinds.contains("audio") && !kinds.contains("video"), "MKA must be audio only, got {kinds:?}");
+    }
+
+    // Subtitle extraction from a video: an MKV with a subtitle track gives SRT;
+    // a video with no subtitle track fails with a clear message and no file.
+    let srt_track = dir.path().join("track.srt");
+    fs::write(&srt_track, "1\n00:00:00,000 --> 00:00:01,000\nEmbedded cue\n").unwrap();
+    let mkv = dir.path().join("withsubs.mkv");
+    let mux = Command::new(&ffmpeg)
+        .args(["-y", "-i", mp4.to_str().unwrap(), "-i", srt_track.to_str().unwrap(),
+               "-map", "0", "-map", "1", "-c", "copy", "-c:s", "srt", mkv.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(mux.status.success(), "mkv fixture with subtitles failed");
+    let ext_res = convert_files(std::slice::from_ref(&mkv), &["SRT".into()], &prefs, &cancel, None).unwrap();
+    assert!(ext_res[0].error.is_none(), "mkv -> SRT failed: {:?}", ext_res[0].error);
+    let extracted = fs::read_to_string(&ext_res[0].outputs[0]).unwrap();
+    assert!(extracted.contains("Embedded cue"), "extracted SRT lost its cue: {extracted:?}");
+    let no_subs = convert_files(std::slice::from_ref(&mp4), &["SRT".into()], &prefs, &cancel, None).unwrap();
+    let msg = no_subs[0].error.clone().unwrap_or_default();
+    assert!(msg.contains("no subtitle track"), "mp4 without subtitles must say so, got {msg:?}");
+    assert!(no_subs[0].outputs.is_empty(), "no SRT file may be written for a video without subtitles");
+
+    // Round-trip: the new AC3 output must be accepted back as audio input.
+    let ac3_path = PathBuf::from(&ares.iter().find(|r| r.format == "AC3").unwrap().outputs[0]);
+    assert!(is_media_ext("ac3"));
+    let ac3_to_wav = convert_files(std::slice::from_ref(&ac3_path), &["WAV".into()], &prefs, &cancel, None).unwrap();
+    assert!(ac3_to_wav[0].error.is_none(), "ac3 -> WAV failed: {:?}", ac3_to_wav[0].error);
+
+    // DTS / APE / AMR / MP2 are recognised inputs, but local ffmpeg cannot encode them:
+    // policy must still offer the common targets (read path), while writing DTS
+    // must error cleanly instead of producing garbage.
+    for ext in ["dts", "ape", "amr", "mp2"] {
+        assert!(family_for_ext(ext).is_some(), ".{ext} must be recognised");
+        let outs = outputs(&[dir.path().join(format!("probe.{ext}"))], &all);
+        assert!(outs.contains(&"MP3".to_string()), ".{ext} with ffmpeg must offer MP3, got {outs:?}");
+    }
+    let dts_out = dir.path().join("should_not_exist.dts");
+    let err = media::convert(&tick_wav, "DTS", &dts_out, &tools, &cancel, &|_| {});
+    assert!(err.is_err(), "writing DTS without a DTS encoder must fail cleanly");
+
+    // Subtitles: srt -> vtt/ass, vtt -> srt, ass -> srt.
+    let srt_in = dir.path().join("subs.srt");
+    fs::write(&srt_in, "1\n00:00:00,000 --> 00:00:01,000\nHello FLIP\n\n2\n00:00:01,000 --> 00:00:02,000\nSecond line\n").unwrap();
+    let sres = convert_files(std::slice::from_ref(&srt_in), &["VTT".into(), "ASS".into()], &prefs, &cancel, None).unwrap();
+    for r in &sres {
+        assert!(r.error.is_none(), "srt -> {} failed: {:?}", r.format, r.error);
+        let text = fs::read_to_string(&r.outputs[0]).unwrap();
+        assert!(
+            text.contains("Hello FLIP") || text.contains("Second line"),
+            "{} output lost cue text: {text:?}", r.format
+        );
+    }
+    let vtt_path = PathBuf::from(&sres.iter().find(|r| r.format == "VTT").unwrap().outputs[0]);
+    let back = convert_files(std::slice::from_ref(&vtt_path), &["SRT".into()], &prefs, &cancel, None).unwrap();
+    assert!(back[0].error.is_none(), "vtt -> SRT failed: {:?}", back[0].error);
+    let ass_path = PathBuf::from(&sres.iter().find(|r| r.format == "ASS").unwrap().outputs[0]);
+    let back2 = convert_files(std::slice::from_ref(&ass_path), &["SRT".into()], &prefs, &cancel, None).unwrap();
+    assert!(back2[0].error.is_none(), "ass -> SRT failed: {:?}", back2[0].error);
+
+    // Without ffmpeg, subtitles and the new containers must offer nothing.
+    let native = EngineCapabilities::native_only();
+    for ext in ["3gp", "ts", "ac3", "srt", "vtt", "ass"] {
+        let outs = outputs(&[dir.path().join(format!("probe.{ext}"))], &native);
+        assert!(outs.iter().all(|o| o == "ZIP"), ".{ext} without ffmpeg must offer only ZIP, got {outs:?}");
+    }
+}
+
 
 #[test]
 fn create_new_builtin_office_ooxml_user_templates_and_readonly_guard() {

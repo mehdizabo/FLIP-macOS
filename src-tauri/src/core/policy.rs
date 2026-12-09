@@ -94,10 +94,23 @@ pub const AUDIO_NATIVE_EXTS: &[&str] = &[
     "wav", "aiff", "aif", "m4a", "aac", "alac", "caf", "flac", "mp3",
 ];
 pub const AUDIO_ALL_EXTS: &[&str] = &[
-    "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif", "alac", "caf",
+    "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif", "alac", "caf", "ac3",
+    "eac3", "dts", "ape", "wv", "mp2", "amr", "au", "voc", "mka",
+];
+pub const AUDIO_FFMPEG_ONLY_EXTS: &[&str] = &[
+    "ac3", "eac3", "dts", "ape", "wv", "mp2", "amr", "au", "voc", "mka",
 ];
 pub const VIDEO_NATIVE_EXTS: &[&str] = &["mp4", "mov", "m4v"];
-pub const VIDEO_ALL_EXTS: &[&str] = &["mp4", "mkv", "webm", "avi", "mov", "wmv", "m4v"];
+pub const VIDEO_ALL_EXTS: &[&str] = &[
+    "mp4", "mkv", "webm", "avi", "mov", "wmv", "m4v", "3gp", "3g2", "ts", "m2ts", "mts", "flv",
+    "f4v", "asf", "vob", "rm", "rmvb", "ogv", "m2v", "divx", "xvid",
+];
+pub const VIDEO_FFMPEG_ONLY_EXTS: &[&str] = &[
+    "3gp", "3g2", "ts", "m2ts", "mts", "flv", "f4v", "asf", "vob", "rm", "rmvb", "ogv", "m2v",
+    "divx", "xvid",
+];
+/// Subtitle text formats: recognised inputs, converted through the same FFmpeg engine.
+pub const SUBTITLE_EXTS: &[&str] = &["srt", "vtt", "ass", "ssa"];
 pub const DOC_NATIVE_EXTS: &[&str] = &[
     "txt", "md", "markdown", "html", "htm", "docx", "odt", "rtf", "doc", "epub", "fb2", "rst",
 ];
@@ -121,6 +134,7 @@ pub fn canonical_format_for_ext(ext: &str) -> String {
         "yml" => "YAML".to_string(),
         "heif" => "HEIC".to_string(),
         "aif" => "AIFF".to_string(),
+        "ssa" => "ASS".to_string(),
         other => other.to_ascii_uppercase(),
     }
 }
@@ -136,6 +150,8 @@ pub fn family_for_ext(ext: &str) -> Option<FormatFamily> {
         Some(FormatFamily::Audio)
     } else if VIDEO_ALL_EXTS.contains(&es) {
         Some(FormatFamily::Video)
+    } else if SUBTITLE_EXTS.contains(&es) {
+        Some(FormatFamily::Document)
     } else if es == "pdf" {
         Some(FormatFamily::Pdf)
     } else if DOC_NATIVE_EXTS.contains(&es) || DOC_PANDOC_ONLY_EXTS.contains(&es) {
@@ -154,6 +170,26 @@ pub fn is_media_ext(ext: &str) -> bool {
     AUDIO_ALL_EXTS.contains(&e.as_str()) || VIDEO_ALL_EXTS.contains(&e.as_str())
 }
 
+pub fn is_subtitle_ext(ext: &str) -> bool {
+    let e = ext.to_ascii_lowercase();
+    SUBTITLE_EXTS.contains(&e.as_str())
+}
+
+/// Subtitle targets offered from a subtitle *or* video source (video subtitle extraction).
+fn subtitle_targets() -> Vec<&'static str> {
+    vec!["SRT", "VTT", "ASS"]
+}
+
+/// Wave-1 extended audio targets (containers with a reliable local FFmpeg encoder).
+fn extended_audio_targets() -> Vec<&'static str> {
+    vec!["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA"]
+}
+
+/// Wave-1 extended video targets (containers with a reliable local FFmpeg encoder).
+fn extended_video_targets() -> Vec<&'static str> {
+    vec!["3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV", "RM"]
+}
+
 fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static str> {
     match ext {
         e if IMAGE_EXTS.contains(&e) => {
@@ -170,6 +206,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
                 let mut out = vec![
                     "MP3", "M4A", "WAV", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC",
                 ];
+                out.extend(extended_audio_targets());
                 if caps.whisper {
                     out.push("TRANSCRIBE");
                 }
@@ -187,6 +224,10 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
         e if VIDEO_ALL_EXTS.contains(&e) => {
             if caps.ffmpeg {
                 let mut out = vec!["MP4", "MOV", "GIF", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V"];
+                out.extend(extended_video_targets());
+                // Audio-track extraction into the extended containers, as the original FLIP offers.
+                out.extend(extended_audio_targets());
+                out.extend(subtitle_targets());
                 if caps.whisper {
                     out.push("TRANSCRIBE");
                 }
@@ -261,6 +302,13 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             out
         }
         e if ARCHIVE_EXTS.contains(&e) => vec!["UNZIP"],
+        e if SUBTITLE_EXTS.contains(&e) => {
+            if caps.ffmpeg {
+                subtitle_targets()
+            } else {
+                vec![]
+            }
+        }
         _ => vec![],
     }
 }

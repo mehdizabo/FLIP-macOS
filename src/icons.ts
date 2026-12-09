@@ -457,6 +457,13 @@ export function getFormatMeta(format: string, lang = "en"): FormatMeta {
     case "OGG":
     case "OPUS":
     case "AAC":
+    case "AC3":
+    case "EAC3":
+    case "WV":
+    case "MP2":
+    case "AU":
+    case "VOC":
+    case "MKA":
       return {
         shortLabel: key,
         title: t(lang, "wheel.convertToSubtitle", { fmt: key }),
@@ -469,11 +476,30 @@ export function getFormatMeta(format: string, lang = "en"): FormatMeta {
     case "WEBM":
     case "AVI":
     case "M4V":
+    case "3GP":
+    case "TS":
+    case "M2TS":
+    case "FLV":
+    case "F4V":
+    case "ASF":
+    case "VOB":
+    case "WMV":
+    case "OGV":
+    case "RM":
       return {
         shortLabel: key,
         title: t(lang, "wheel.convertToSubtitle", { fmt: key }),
         accent: "#5E5CE6",
         iconSvg: UI_ICONS.video,
+      };
+    case "SRT":
+    case "VTT":
+    case "ASS":
+      return {
+        shortLabel: key,
+        title: t(lang, "wheel.convertToSubtitle", { fmt: key }),
+        accent: "#5AC8FA",
+        iconSvg: UI_ICONS.transcribe,
       };
     default:
       return {

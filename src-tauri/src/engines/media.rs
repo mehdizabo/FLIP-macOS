@@ -1,4 +1,4 @@
-use crate::core::policy::ext_lower;
+use crate::core::policy::{ext_lower, is_subtitle_ext};
 use crate::engines::{bridge, DetectedTools, EngineError};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -17,6 +17,19 @@ pub fn convert(
 ) -> Result<(), EngineError> {
     let ext = ext_lower(source);
     let fmt = format.trim().to_ascii_uppercase();
+
+    // Subtitles (SRT/VTT/ASS/SSA) and subtitle extraction from video both go
+    // through ffmpeg, but they need their own argument shape: a subtitle
+    // stream is selected explicitly instead of the audio/video defaults.
+    if is_subtitle_ext(&ext) || matches!(fmt.as_str(), "SRT" | "VTT" | "ASS") {
+        if tools.ffmpeg.is_none() {
+            return Err(EngineError::Unsupported(
+                "FFmpeg is required for subtitle conversion. Install via `brew install ffmpeg`."
+                    .to_string(),
+            ));
+        }
+        return convert_subtitles(source, &ext, &fmt, output, tools, cancel, unit_progress);
+    }
 
     // Fast native VideoToolbox/AVFoundation/ExtAudioFile path when FFmpeg is absent
     let source_is_native_av = matches!(
@@ -223,6 +236,174 @@ pub fn convert(
             "-loop".into(),
             "0".into(),
         ]),
+        "WMV" => args.extend([
+            "-vf".into(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+            "-c:v".into(),
+            "wmv2".into(),
+            "-q:v".into(),
+            "5".into(),
+            "-c:a".into(),
+            "wmav2".into(),
+            "-q:a".into(),
+            "4".into(),
+        ]),
+        "AC3" => args.extend(["-vn".into(), "-acodec".into(), "ac3".into(), "-b:a".into(), "192k".into()]),
+        "EAC3" => args.extend(["-vn".into(), "-acodec".into(), "eac3".into(), "-b:a".into(), "192k".into()]),
+        "WV" => args.extend(["-vn".into(), "-acodec".into(), "wavpack".into()]),
+        "MP2" => args.extend(["-vn".into(), "-acodec".into(), "mp2".into(), "-b:a".into(), "256k".into()]),
+        "AU" => args.extend(["-vn".into(), "-acodec".into(), "pcm_s16be".into(), "-ar".into(), "44100".into(), "-f".into(), "au".into()]),
+        "VOC" => args.extend(["-vn".into(), "-acodec".into(), "pcm_s16le".into(), "-ar".into(), "44100".into(), "-f".into(), "voc".into()]),
+        // Matroska audio: audio only, the video stream (if any) is dropped.
+        "MKA" => args.extend([
+            "-vn".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-f".into(),
+            "matroska".into(),
+        ]),
+        "3GP" => args.extend([
+            "-vf".into(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "fast".into(),
+            "-crf".into(),
+            "28".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "96k".into(),
+            "-f".into(),
+            "3gp".into(),
+        ]),
+        "TS" | "M2TS" => {
+            args.extend([
+            "-vf".into(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "fast".into(),
+            "-crf".into(),
+            "23".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "160k".into(),
+            "-f".into(),
+            "mpegts".into(),
+        ]);
+            if fmt == "M2TS" {
+                // Blu-ray BDAV: 192-byte packets with a 4-byte timecode prefix.
+                args.extend(["-mpegts_m2ts_mode".into(), "1".into()]);
+            }
+        }
+        "FLV" => args.extend([
+            "-c:v".into(),
+            "flv".into(),
+            "-q:v".into(),
+            "5".into(),
+            "-c:a".into(),
+            "libmp3lame".into(),
+            "-q:a".into(),
+            "4".into(),
+            "-f".into(),
+            "flv".into(),
+        ]),
+        "F4V" => args.extend([
+            "-vf".into(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "fast".into(),
+            "-crf".into(),
+            "23".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-c:a".into(),
+            "aac".into(),
+            "-b:a".into(),
+            "160k".into(),
+            "-f".into(),
+            "f4v".into(),
+        ]),
+        "ASF" => args.extend([
+            "-vf".into(),
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+            "-c:v".into(),
+            "wmv2".into(),
+            "-q:v".into(),
+            "5".into(),
+            "-c:a".into(),
+            "wmav2".into(),
+            "-q:a".into(),
+            "4".into(),
+            "-f".into(),
+            "asf".into(),
+        ]),
+        "VOB" => args.extend([
+            "-c:v".into(),
+            "mpeg2video".into(),
+            "-q:v".into(),
+            "5".into(),
+            "-c:a".into(),
+            "ac3".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-f".into(),
+            "vob".into(),
+        ]),
+        "OGV" => {
+            // Ogg video: Theora is the standard pairing; VP8 is the fallback the Ogg muxer
+            // also accepts (VP9 is not). Audio: Vorbis, else Opus (both valid in Ogg).
+            if ffmpeg_has_encoder(ffmpeg, "libtheora") {
+                args.extend(["-c:v".into(), "libtheora".into(), "-q:v".into(), "6".into()]);
+            } else if ffmpeg_has_encoder(ffmpeg, "libvpx") {
+                args.extend([
+                    "-c:v".into(),
+                    "libvpx".into(),
+                    "-b:v".into(),
+                    "2M".into(),
+                    "-deadline".into(),
+                    "realtime".into(),
+                    "-cpu-used".into(),
+                    "4".into(),
+                ]);
+            } else {
+                return Err(EngineError::Unsupported(
+                    "This ffmpeg has no OGV video encoder (needs libtheora or libvpx). Install a full ffmpeg: `brew install ffmpeg`.".to_string(),
+                ));
+            }
+            if ffmpeg_has_encoder(ffmpeg, "libvorbis") {
+                args.extend(["-c:a".into(), "libvorbis".into(), "-q:a".into(), "4".into()]);
+            } else {
+                args.extend(["-c:a".into(), "libopus".into(), "-b:a".into(), "128k".into()]);
+            }
+            args.extend(["-f".into(), "ogg".into()]);
+        }
+        "RM" => args.extend([
+            "-vf".into(),
+            "scale=trunc(iw/4)*4:trunc(ih/4)*4".into(),
+            "-c:v".into(),
+            "rv20".into(),
+            "-q:v".into(),
+            "5".into(),
+            "-c:a".into(),
+            "ac3".into(),
+            "-b:a".into(),
+            "192k".into(),
+            "-f".into(),
+            "rm".into(),
+        ]),
         _ => {
             return Err(EngineError::Unsupported(format!(
                 "Unsupported media target format: {fmt}"
@@ -234,6 +415,94 @@ pub fn convert(
     args.push(output.to_string_lossy().into_owned());
 
     run_ffmpeg_with_progress(ffmpeg, &args, total_secs, cancel, unit_progress)
+}
+
+/// Subtitle conversion (SRT/VTT/ASS/SSA) and subtitle extraction from video containers.
+/// The subtitle stream is mapped explicitly (`-map 0:s:0`) *before* the codec is chosen,
+/// because ffmpeg rejects `-c:s` on inputs with no subtitle stream. For video
+/// extraction, the first subtitle stream is used when the container carries one;
+/// text-only inputs simply map their single subtitle stream.
+fn convert_subtitles(
+    source: &Path,
+    source_ext: &str,
+    fmt: &str,
+    output: &Path,
+    tools: &DetectedTools,
+    cancel: &Arc<AtomicBool>,
+    unit_progress: &dyn Fn(u8),
+) -> Result<(), EngineError> {
+    let ffmpeg = tools.ffmpeg.as_ref().ok_or_else(|| {
+        EngineError::Unsupported(
+            "FFmpeg is required for subtitle conversion. Install via `brew install ffmpeg`."
+                .to_string(),
+        )
+    })?;
+
+    let (codec, muxer): (&str, Option<&str>) = match fmt {
+        "SRT" => ("srt", Some("srt")),
+        "VTT" => ("webvtt", Some("webvtt")),
+        "ASS" => ("ass", Some("ass")),
+        _ => {
+            return Err(EngineError::Unsupported(format!(
+                "Unsupported subtitle target format: {fmt}"
+            )));
+        }
+    };
+
+    if !ffmpeg_has_encoder(ffmpeg, codec) {
+        return Err(EngineError::Unsupported(format!(
+            "This ffmpeg has no {codec} subtitle encoder. Install a full ffmpeg: `brew install ffmpeg`."
+        )));
+    }
+
+    let total_secs = if is_subtitle_ext(source_ext) {
+        0.0
+    } else {
+        if let Some(ffprobe) = tools.ffprobe.as_deref() {
+            if !has_subtitle_stream(ffprobe, source) {
+                return Err(EngineError::Unsupported(
+                    "This video has no subtitle track to extract.".to_string(),
+                ));
+            }
+        }
+        probe_duration_secs(tools.ffprobe.as_deref(), source).unwrap_or(0.0)
+    };
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-nostdin".to_string(),
+        "-hide_banner".to_string(),
+        "-i".to_string(),
+        source.to_string_lossy().into_owned(),
+        "-map".to_string(),
+        "0:s:0".to_string(),
+        "-c:s".to_string(),
+        codec.to_string(),
+    ];
+    if let Some(m) = muxer {
+        args.extend(["-f".to_string(), m.to_string()]);
+    }
+    args.extend([
+        "-progress".to_string(),
+        "pipe:1".to_string(),
+        "-nostats".to_string(),
+    ]);
+    args.push(output.to_string_lossy().into_owned());
+
+    run_ffmpeg_with_progress(ffmpeg, &args, total_secs, cancel, unit_progress)
+}
+
+/// True when ffprobe lists at least one subtitle stream in `source`.
+/// If ffprobe itself fails, returns true and lets ffmpeg report the real error.
+fn has_subtitle_stream(ffprobe: &Path, source: &Path) -> bool {
+    let out = std::process::Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "s", "-show_entries", "stream=index", "-of", "csv=p=0"])
+        .arg(source)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => !String::from_utf8_lossy(&o.stdout).trim().is_empty(),
+        _ => true,
+    }
 }
 
 fn convert_via_native_audio(

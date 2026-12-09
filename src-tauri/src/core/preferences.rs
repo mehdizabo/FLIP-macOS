@@ -135,6 +135,7 @@ pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
         "audio".to_string(),
         vec![
             "MP3", "M4A", "WAV", "TRANSCRIBE", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC",
+            "AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA",
         ]
         .into_iter()
         .map(String::from)
@@ -144,6 +145,7 @@ pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
         "video".to_string(),
         vec![
             "MP4", "MOV", "GIF", "TRANSCRIBE", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V",
+            "3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV", "RM", "SRT", "VTT", "ASS",
         ]
         .into_iter()
         .map(String::from)
@@ -478,7 +480,8 @@ mod tests {
         assert!(transcribe >= 2, "TRANSCRIBE must come after the saved order: {audio:?}");
         let aac = audio.iter().position(|f| f == "AAC").unwrap();
         assert!(transcribe < aac, "TRANSCRIBE must precede AAC: {audio:?}");
-        assert_eq!(audio.last().map(String::as_str), Some("AAC"));
+        // Wave-1 audio defaults are backfilled after the saved order, so MKA is last now.
+        assert_eq!(audio.last().map(String::as_str), Some("MKA"));
     }
 
     #[test]

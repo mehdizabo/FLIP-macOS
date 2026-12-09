@@ -302,8 +302,18 @@ let mockCancelRequested = false;
 
 const DATA_EXTS = new Set(["json", "yaml", "yml", "toml", "xml", "csv", "xlsx"]);
 export const AUDIO_NATIVE_EXTS = new Set(["wav", "aiff", "aif", "m4a", "aac", "alac", "caf", "flac", "mp3"]);
-const AUDIO_EXTS = new Set(["mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif", "alac", "caf"]);
-const VIDEO_EXTS = new Set(["mp4", "mkv", "webm", "avi", "mov", "wmv", "m4v"]);
+const AUDIO_EXTS = new Set([
+  "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif", "alac", "caf",
+  "ac3", "eac3", "dts", "ape", "wv", "mp2", "amr", "au", "voc", "mka",
+]);
+const VIDEO_EXTS = new Set([
+  "mp4", "mkv", "webm", "avi", "mov", "wmv", "m4v", "3gp", "3g2", "ts", "m2ts", "mts", "flv",
+  "f4v", "asf", "vob", "rm", "rmvb", "ogv", "m2v", "divx", "xvid",
+]);
+const SUBTITLE_EXTS = new Set(["srt", "vtt", "ass", "ssa"]);
+const EXTENDED_AUDIO_TARGETS = ["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA"];
+const EXTENDED_VIDEO_TARGETS = ["3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV", "RM"];
+const SUBTITLE_TARGETS = ["SRT", "VTT", "ASS"];
 const ARCHIVE_EXTS = new Set(["zip"]);
 export const DOC_NATIVE_EXTS = new Set([
   "txt",
@@ -362,7 +372,10 @@ function mockTargetsForExt(
   if (AUDIO_EXTS.has(ext)) {
     if (hasFfmpeg) {
       return {
-        targets: ["MP3", "M4A", "WAV", "TRANSCRIBE", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC"],
+        targets: [
+          "MP3", "M4A", "WAV", "TRANSCRIBE", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC",
+          ...EXTENDED_AUDIO_TARGETS,
+        ],
         family: "audio",
       };
     }
@@ -376,12 +389,23 @@ function mockTargetsForExt(
   }
   if (VIDEO_EXTS.has(ext)) {
     if (hasFfmpeg) {
-      return { targets: ["MP4", "MOV", "GIF", "TRANSCRIBE", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V"], family: "video" };
+      return {
+        targets: [
+          "MP4", "MOV", "GIF", "TRANSCRIBE", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V",
+          ...EXTENDED_VIDEO_TARGETS,
+          ...EXTENDED_AUDIO_TARGETS,
+          ...SUBTITLE_TARGETS,
+        ],
+        family: "video",
+      };
     }
     if (ext === "mp4" || ext === "mov" || ext === "m4v") {
       return { targets: ["MP4", "MOV", "M4V", "M4A", "WAV", "GIF"], family: "video" };
     }
     return { targets: [], family: "video" };
+  }
+  if (SUBTITLE_EXTS.has(ext)) {
+    return { targets: hasFfmpeg ? [...SUBTITLE_TARGETS] : [], family: "document" };
   }
   if (ext === "pdf") {
     const targets = [

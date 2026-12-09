@@ -354,7 +354,7 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
-        "HEIC" | "MP4" | "MOV" | "M4V" | "M4A" | "ALAC" => {
+        "HEIC" | "MP4" | "MOV" | "M4V" | "M4A" | "ALAC" | "3GP" | "3G2" | "F4V" => {
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 12];
             let n = f.read(&mut hdr)?;
@@ -449,7 +449,126 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
-        "MKV" | "WEBM" => {
+        "TS" | "M2TS" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 8];
+            let n = f.read(&mut hdr)?;
+            // MPEG-TS sync byte 0x47 at 0 (188-byte packets) or 4 (M2TS timecode prefix).
+            if n < 8 || !(hdr[0] == 0x47 || hdr[4] == 0x47) {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid MPEG-TS sync byte".to_string(),
+                ));
+            }
+        }
+        "FLV" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 3];
+            let n = f.read(&mut hdr)?;
+            if n < 3 || &hdr != b"FLV" {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid FLV header".to_string(),
+                ));
+            }
+        }
+        "ASF" | "WMV" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 16];
+            let n = f.read(&mut hdr)?;
+            // ASF GUID: 30 26 B2 75 8E 66 CF 11 A6 D9 00 AA 00 62 CE 6C
+            const ASF_GUID: [u8; 16] = [
+                0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9, 0x00, 0xAA, 0x00, 0x62,
+                0xCE, 0x6C,
+            ];
+            if n < 16 || hdr != ASF_GUID {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid ASF/WMV GUID header".to_string(),
+                ));
+            }
+        }
+        "VOB" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 4];
+            let n = f.read(&mut hdr)?;
+            // VOB pack header starts with 0x00 0x00 0x01 0xBA (MPEG program stream).
+            if n < 4 || hdr != [0x00, 0x00, 0x01, 0xBA] {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid VOB pack header".to_string(),
+                ));
+            }
+        }
+        "RM" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 4];
+            let n = f.read(&mut hdr)?;
+            if n < 4 || &hdr != b".RMF" {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid RealMedia header".to_string(),
+                ));
+            }
+        }
+        "AC3" | "EAC3" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 2];
+            let n = f.read(&mut hdr)?;
+            if n < 2 || hdr != [0x0B, 0x77] {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid AC-3 syncword".to_string(),
+                ));
+            }
+        }
+        "WV" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 4];
+            let n = f.read(&mut hdr)?;
+            if n < 4 || &hdr != b"wvpk" {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid WavPack header".to_string(),
+                ));
+            }
+        }
+        "MP2" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 2];
+            let n = f.read(&mut hdr)?;
+            // MPEG audio frame sync: 11 set bits, then any version except "reserved" (01)
+            // and layer II (10), so both MPEG-1 and MPEG-2 LSF Layer II frames pass.
+            if n < 2 || hdr[0] != 0xFF || (hdr[1] & 0xE0) != 0xE0 || (hdr[1] >> 3) & 0x3 == 0x1 || (hdr[1] >> 1) & 0x3 != 0x2 {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid MPEG audio frame sync".to_string(),
+                ));
+            }
+        }
+        "AU" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 4];
+            let n = f.read(&mut hdr)?;
+            if n < 4 || hdr != [0x2E, 0x73, 0x6E, 0x64] {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid AU header".to_string(),
+                ));
+            }
+        }
+        "VOC" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 19];
+            let n = f.read(&mut hdr)?;
+            if n < 19 || &hdr != b"Creative Voice File" {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid VOC header".to_string(),
+                ));
+            }
+        }
+        "MKA" | "MKV" | "WEBM" => {
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 4];
             if f.read(&mut hdr)? < 4 || hdr != [0x1A, 0x45, 0xDF, 0xA3] {
@@ -474,6 +593,32 @@ pub fn validate_output_with_mode(
                 return Err(EngineError::ValidationFailed(
                     path.display().to_string(),
                     "Invalid XLSX archive missing xl/workbook.xml".to_string(),
+                ));
+            }
+        }
+        "SRT" | "VTT" | "ASS" => {
+            let raw = fs::read_to_string(path).map_err(|e| {
+                EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    format!("Subtitle output is not valid text: {e}"),
+                )
+            })?;
+            if raw.trim().is_empty() {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Subtitle output is empty".to_string(),
+                ));
+            }
+            let has_timing = match fmt.as_str() {
+                "SRT" => raw.contains("-->"),
+                "VTT" => raw.starts_with("WEBVTT") || raw.contains("-->"),
+                _ => raw.contains("-->") || raw.contains("Dialogue:")
+                    || raw.to_ascii_uppercase().contains("[EVENTS]"),
+            };
+            if !has_timing {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    format!("Subtitle output has no cues: {fmt}"),
                 ));
             }
         }
@@ -1181,6 +1326,12 @@ fn convert_standard_unit(
         unit_progress(40);
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
         data::convert(source, format, &out, staging.dir(), &prefs.pdf_page_size, cancel)?;
+        Ok(vec![out])
+    } else if crate::core::policy::is_subtitle_ext(ext) {
+        // Subtitle files are "documents" for the wheel's grouping, but only FFmpeg converts them.
+        unit_progress(35);
+        let out = staging.staged_path(&format!("output.{}", format_extension(format)));
+        media::convert(source, format, &out, tools, cancel, unit_progress)?;
         Ok(vec![out])
     } else if is_media_ext(ext) {
         if format == "TRANSCRIBE" {

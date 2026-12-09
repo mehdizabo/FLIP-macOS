@@ -21,6 +21,7 @@ pub fn format_extension(format: &str) -> String {
         "YML" => "yaml".to_string(),
         "HEIF" => "heic".to_string(),
         "AIF" => "aiff".to_string(),
+        "SSA" => "ass".to_string(),
         "REMOVE_BG" => "png".to_string(),
         "OPTIMIZE_PDF" | "PDFA" => "pdf".to_string(),
         "TRANSCRIBE" => "txt".to_string(),
