@@ -428,7 +428,7 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
-        "OGG" | "OPUS" => {
+        "OGG" | "OPUS" | "OGV" => {
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 4];
             if f.read(&mut hdr)? < 4 || &hdr != b"OggS" {
@@ -1488,6 +1488,24 @@ fn convert_single_unit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_extended_media_and_subtitle_output_is_checked_by_its_header() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.bin");
+        std::fs::write(&junk, b"this is not a media file at all, just text").unwrap();
+        // Control: a format with no header check accepts the same file, so a failure below is real.
+        assert!(validate_output(&junk, "NO_SUCH_FORMAT").is_ok());
+        for fmt in [
+            "AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA", "3GP", "TS", "M2TS", "FLV", "F4V", "ASF",
+            "WMV", "VOB", "OGV", "RM", "SRT", "VTT", "ASS",
+        ] {
+            assert!(
+                validate_output(&junk, fmt).is_err(),
+                "{fmt}: a junk file must fail the output check"
+            );
+        }
+    }
 
     #[test]
     fn unwritable_dir_error_classifies_readonly_and_permission_codes() {
