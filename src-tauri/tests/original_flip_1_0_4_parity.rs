@@ -171,7 +171,7 @@ fn token(ext: &str) -> String {
 /// Port tokens that satisfy an upstream target. The port's Whisper target is `TRANSCRIBE` (a `.txt`).
 fn port_covers(have: &[String], src: &str, dst: &str) -> bool {
     let want = token(dst);
-    if have.iter().any(|h| *h == want) {
+    if have.contains(&want) {
         return true;
     }
     let is_av = FF_VIDEO.contains(&src) || FF_AUDIO.contains(&src) || FF_AUDIO_INPUT_ONLY.contains(&src);
