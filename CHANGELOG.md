@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **More audio and video formats with FFmpeg** (parity with the original FLIP 1.0.x): inputs `ac3`, `eac3`, `dts`, `ape`, `wv`, `mp2`, `amr`, `au`, `voc`, `mka`, `3gp`, `3g2`, `ts`, `m2ts`, `mts`, `flv`, `f4v`, `asf`, `vob`, `rm`, `rmvb`, `ogv`, `m2v`, `divx`, `xvid`; outputs `AC3`, `EAC3`, `WV`, `MP2`, `AU`, `VOC`, `MKA` (audio only) and `3GP`, `TS`, `M2TS` (Blu-ray 192-byte packets), `FLV`, `F4V`, `ASF`, `WMV`, `VOB`, `OGV` (Theora or VP8, Vorbis or Opus), `RM`. Video sources can also be saved as any of the new audio formats. Odd frame sizes are rounded down to the size each encoder accepts. Each output is checked by its header before it is delivered. DTS, APE and AMR are read-only.
+- **Subtitles**: `srt`, `vtt`, `ass`/`ssa` convert into each other, and the first subtitle track of a video can be extracted to SRT, VTT or ASS. A video with no subtitle track gives a clear error and no file.
+
 ## [0.6.1] - 2026-11-22
 
 ### Added
