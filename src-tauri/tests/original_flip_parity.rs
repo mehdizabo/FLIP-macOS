@@ -3,6 +3,9 @@
 //! The tables below are copied from `FLIP-windows/src/Flip/Policy.cs`. For every input extension the
 //! original accepts, the port must offer at least the same outputs. The port is allowed to offer more
 //! (HEIC, ICO, TOML, XLSX, ZIP, ...); it must never offer less.
+//!
+//! This is only the 0.5.1 baseline. Against FLIP 1.0.4 the port is *not* a superset: see
+//! `original_flip_1_0_4_parity.rs` and its gap ledger `tests/fixtures/flip-1.0.4-gaps.txt`.
 
 use flip_lib::core::policy::{outputs, EngineCapabilities};
 use std::path::PathBuf;
