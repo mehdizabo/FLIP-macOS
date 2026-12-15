@@ -217,6 +217,10 @@ export const UI_ICONS = {
     `<g ${STROKE_ATTRS}><rect x="4" y="3" width="16" height="18" rx="3"/><rect x="7.5" y="7.5" width="9" height="2.2" rx="1.1" fill="currentColor" stroke="none"/><rect x="7.5" y="11.5" width="6" height="2.2" rx="1.1" fill="currentColor" stroke="none"/><rect x="7.5" y="15.5" width="8" height="2.2" rx="1.1" fill="currentColor" stroke="none"/></g>`,
     18,
   ),
+  blur: svg(
+    `<g ${STROKE_ATTRS}><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="9" cy="10" r="2.5"/><path d="M6 17c1.5-2 4-3 6-3s4.5 1 6 3" stroke-dasharray="2.5 2"/></g>`,
+    18,
+  ),
 };
 
 type ToolIconKey =
@@ -229,7 +233,8 @@ type ToolIconKey =
   | "scale"
   | "palette"
   | "exif"
-  | "redact";
+  | "redact"
+  | "blur";
 
 interface ToolVisual {
   icon: ToolIconKey;
@@ -256,6 +261,7 @@ const TOOL_VISUALS: Record<ImageToolToken, ToolVisual> = {
   REDACT: { icon: "redact", shortLabel: "Redact", accent: "#FF453A" },
   PALETTE: { icon: "palette", shortLabel: "Palette", accent: "#BF5AF2" },
   STRIP_EXIF: { icon: "exif", shortLabel: "No EXIF", accent: "#64D2FF" },
+  BLUR: { icon: "blur", shortLabel: "Blur", accent: "#FF9F0A" },
 };
 
 const TOOL_GROUP_VISUALS: Record<ToolGroupId, { icon: ToolIconKey; accent: string }> = {

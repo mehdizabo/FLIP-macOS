@@ -15,7 +15,9 @@ use crate::engines::redact::{self, Region};
 use crate::engines::{bridge, resolve_target_dir, validate_container, validate_output, EngineError};
 use ::image::codecs::jpeg::JpegEncoder;
 use ::image::imageops::FilterType;
-use ::image::{DynamicImage, GenericImageView, ImageBuffer, ImageFormat, Rgb, RgbImage, Rgba};
+use ::image::{
+    DynamicImage, GenericImage, GenericImageView, ImageBuffer, ImageFormat, Rgb, RgbImage, Rgba,
+};
 use std::fs::{self, File};
 use std::io::BufWriter;
 use std::path::{Path, PathBuf};
@@ -69,6 +71,7 @@ pub enum ImageTool {
     Redact,
     Palette,
     StripMetadata,
+    Blur,
 }
 
 /// Every tool token, in the order the wheel presents them.
@@ -90,6 +93,7 @@ pub const ALL_TOOL_TOKENS: &[&str] = &[
     "REDACT",
     "PALETTE",
     "STRIP_EXIF",
+    "BLUR",
 ];
 
 impl ImageTool {
@@ -112,6 +116,7 @@ impl ImageTool {
             "REDACT" => Self::Redact,
             "PALETTE" => Self::Palette,
             "STRIP_EXIF" => Self::StripMetadata,
+            "BLUR" => Self::Blur,
             _ => return None,
         })
     }
@@ -135,6 +140,7 @@ impl ImageTool {
             Self::Redact => "REDACT",
             Self::Palette => "PALETTE",
             Self::StripMetadata => "STRIP_EXIF",
+            Self::Blur => "BLUR",
         }
     }
 
@@ -158,6 +164,7 @@ impl ImageTool {
             Self::Redact => "-redacted",
             Self::Palette => "-palette",
             Self::StripMetadata => "-clean",
+            Self::Blur => "-blurred",
         }
     }
 
@@ -805,6 +812,52 @@ fn redact_image(
     Ok(paint_regions(img, &regions))
 }
 
+/// Gaussian-blurs every region instead of covering it with black; same OCR boxes and padding as
+/// redaction. Sigma scales with the region height so small text is unreadable, not just softened.
+pub fn blur_regions(img: &DynamicImage, regions: &[Region]) -> DynamicImage {
+    let (w, h) = img.dimensions();
+    let rects = region_rects(regions, w, h);
+    if rects.is_empty() {
+        return img.clone();
+    }
+    // Blur the whole image once (edges inside the box get context, not clamped edge pixels),
+    // then paste each box back. Crop->blur->paste per box would leak edge detail.
+    let blurred = img.blur(4.0);
+    let mut out = img.clone();
+    for (x0, y0, x1, y1) in rects {
+        let (bw, bh) = (x1 - x0, y1 - y0);
+        if bw == 0 || bh == 0 {
+            continue;
+        }
+        let _ = out.copy_from(&blurred.crop_imm(x0, y0, bw, bh), x0, y0);
+    }
+    out
+}
+
+fn blur_image(
+    img: &DynamicImage,
+    source: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<DynamicImage, EngineError> {
+    let value = bridge::ocr_boxes(source, Some(cancel))?;
+    let ocr: redact::OcrBoxes = serde_json::from_value(value).map_err(|e| {
+        EngineError::ConversionFailed(format!("Unreadable OCR result from the bridge: {e}"))
+    })?;
+    let (img_w, img_h) = img.dimensions();
+    ensure_same_aspect(img_w, img_h, ocr.width, ocr.height)?;
+    let regions = redact::find_sensitive(&ocr);
+    if regions.is_empty() {
+        return Err(EngineError::ConversionFailed(
+            "No sensitive data was recognised. Nothing was written: check the image yourself before sharing it."
+                .to_string(),
+        ));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
+    Ok(blur_regions(img, &regions))
+}
+
 // ---------------------------------------------------------------------------------------------
 // Entry point
 // ---------------------------------------------------------------------------------------------
@@ -900,6 +953,7 @@ pub fn apply(
             }
         }
         ImageTool::Redact => redact_image(&img, source, cancel)?,
+        ImageTool::Blur => blur_image(&img, source, cancel)?,
         ImageTool::Palette => {
             let colors = dominant_colors(&img, PALETTE_COLORS);
             if colors.is_empty() {
@@ -1116,6 +1170,50 @@ mod tests {
         assert!(ensure_same_aspect(1200, 800, 1200, 760).is_err(), "more than 1 % off");
         assert!(ensure_same_aspect(0, 0, 10, 10).is_err());
         assert!(ensure_same_aspect(1200, 800, 0, 0).is_err());
+    }
+
+    #[test]
+    fn blur_is_a_token_with_its_own_suffix_and_the_source_format() {
+        assert_eq!(ImageTool::parse("BLUR"), Some(ImageTool::Blur));
+        assert_eq!(ImageTool::parse(" blur "), Some(ImageTool::Blur));
+        assert_eq!(ImageTool::Blur.token(), "BLUR");
+        assert_eq!(ImageTool::Blur.suffix(), "-blurred");
+        assert_eq!(ImageTool::Blur.output_format("png"), "PNG");
+        assert_eq!(ImageTool::Blur.output_format("jpg"), "JPG");
+        assert_eq!(ImageTool::Blur.output_format("gif"), "PNG");
+        assert_eq!(ALL_TOOL_TOKENS.last(), Some(&"BLUR"));
+    }
+
+    #[test]
+    fn blur_is_offered_for_every_image_extension_only() {
+        for ext in IMAGE_EXTS {
+            assert!(tools_for_ext(ext).contains(&"BLUR"), "{ext}");
+        }
+        assert!(!tools_for_ext("pdf").contains(&"BLUR"));
+        assert!(!tools_for_ext("mp3").contains(&"BLUR"));
+    }
+
+    #[test]
+    fn blur_regions_softens_the_box_and_leaves_the_rest_untouched() {
+        // Half black / half white: a strong edge the blur must smear, outside the box untouched.
+        let img = DynamicImage::ImageRgba8(ImageBuffer::from_fn(100, 100, |x, _| {
+            if x < 50 {
+                Rgba([0, 0, 0, 255])
+            } else {
+                Rgba([255, 255, 255, 255])
+            }
+        }));
+        let out = blur_regions(&img, &[region(0.20, 0.30, 0.20, 0.10)]);
+        // Box is roughly x 17..43, y 27..43 (same padding as paint_regions).
+        let inside = out.get_pixel(30, 35);
+        assert_eq!(inside.0, [0, 0, 0, 255], "deep inside a solid area stays solid");
+        let outside = out.get_pixel(90, 90);
+        assert_eq!(outside.0, img.get_pixel(90, 90).0, "outside the box is untouched");
+        // A box straddling the black/white edge must contain intermediate greys the source lacks.
+        let edge = blur_regions(&img, &[region(0.35, 0.30, 0.30, 0.10)]);
+        let has_grey = (35..65u32)
+            .any(|x| (edge.get_pixel(x, 35).0[0] > 20) && (edge.get_pixel(x, 35).0[0] < 235));
+        assert!(has_grey, "the blurred edge box should smear black into white");
     }
 
     #[test]

@@ -1951,7 +1951,7 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     expect(faceBtn.getAttribute("aria-pressed")).toBe("false");
     expect(labels()).toContain("PNG");
 
-    // T switches to the Tools face: Crop, Rotate, Scale, Remove BG, Redact, Palette, EXIF
+    // T switches to the Tools face: Crop, Rotate, Scale, Remove BG, Redact, Blur, Palette, EXIF
     win.dispatchEvent(new KeyboardEvent("keydown", { key: "t" }));
     await flushMicrotasks();
     expect(faceBtn.getAttribute("aria-pressed")).toBe("true");
@@ -1963,6 +1963,7 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       t("en", "wheel.toolGroup.scale"),
       "No BG",
       "Redact",
+      "Blur",
       "Palette",
       "No EXIF",
     ]);
@@ -1975,7 +1976,7 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     // Up returns to the first page of tools
     await click(4);
     expect(labels()[0]).toBe(t("en", "wheel.toolGroup.crop"));
-    expect(labels().length).toBe(7);
+    expect(labels().length).toBe(8);
 
     // Rotate -> 90° right runs the tool token through the normal conversion path
     await click(1);

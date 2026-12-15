@@ -24,6 +24,7 @@ export const IMAGE_TOOL_TOKENS = [
   "REDACT",
   "PALETTE",
   "STRIP_EXIF",
+  "BLUR",
 ] as const;
 
 export type ImageToolToken = (typeof IMAGE_TOOL_TOKENS)[number];
@@ -70,6 +71,7 @@ const SUFFIXES: Record<ImageToolToken, string> = {
   REDACT: "-redacted",
   PALETTE: "-palette",
   STRIP_EXIF: "-clean",
+  BLUR: "-blurred",
 };
 
 /** File-name suffix the engine appends (mirrors Rust `ImageTool::suffix`). */
@@ -106,7 +108,7 @@ export type ToolEntry =
 
 /**
  * First page of the Tools face, in the order of the original FLIP:
- * Crop, Rotate, Scale, Background, Redact, Palette, EXIF, ZIP. Entries the selection cannot use are omitted.
+ * Crop, Rotate, Scale, Background, Redact, Blur, Palette, EXIF, ZIP. Entries the selection cannot use are omitted.
  */
 export function buildToolEntries(
   toolActions: readonly string[] | undefined,
@@ -122,6 +124,7 @@ export function buildToolEntries(
   }
   if (compatibleFormats.includes("REMOVE_BG")) entries.push({ kind: "leaf", token: "REMOVE_BG" });
   if (available.has("REDACT")) entries.push({ kind: "leaf", token: "REDACT" });
+  if (available.has("BLUR")) entries.push({ kind: "leaf", token: "BLUR" });
   if (available.has("PALETTE")) entries.push({ kind: "leaf", token: "PALETTE" });
   if (available.has("STRIP_EXIF")) entries.push({ kind: "leaf", token: "STRIP_EXIF" });
   if (compatibleFormats.includes("ZIP") || batchActions.includes("ZIP")) {

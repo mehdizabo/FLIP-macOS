@@ -4,6 +4,13 @@
 
 ## Open
 
+### ISSUE-008 · limitation · Wave 3 (Pandoc, repack archivi, SRT/VTT da audio, geo, varianti Excel, Blur) provata solo con test
+- Date: 2026-12-15
+- Status: open
+- Context: Tutto verificato con test Rust/TS e gate verdi, ma non dal vivo: Pandoc non è installato su questa macchina (percorso Pandoc verificato con uno script pandoc finto), whisper non è stato eseguito su file reali, e i nuovi formati/il tool Blur non sono stati visti nella ruota dell'app
+- Location: src-tauri/src/engines/{document.rs,archive.rs,transcribe.rs,geo.rs,data.rs,image_tools.rs}, src/ipc.ts, src/icons.ts
+- Impact: Provare nell'app: ruota con uno ZIP (repack TAR/TGZ/GZ/7Z), un MP3 con Whisper (SRT/VTT), un .xlsm/.ods, un .gpx, il tool Blur su una foto, e i target Pandoc con `brew install pandoc`
+
 ### ISSUE-007 · limitation · Funzioni wave 1 (hold-to-open, watch folders, recipes, undo) provate solo con test
 - Date: 2026-12-15
 - Status: open
@@ -34,12 +41,11 @@
 
 ## Non-goals dichiarati (parità 1.0.4)
 
-- **3D / vettori / geo** (STL OBJ PLY GLB GLTF 3MF DAE FBX, SVG↔DXF, GPX/KML/GeoJSON): richiede un renderer mesh e conversione vettoriale, non esistono crate Rust maturi equivalenti al motore Windows.
+- **3D mesh e vettori** (STL OBJ PLY GLB GLTF 3MF DAE FBX, SVG↔DXF): richiede un renderer mesh e conversione vettoriale, non esistono crate Rust maturi equivalenti al motore Windows. (GPX/KML/GeoJSON invece ora supportati in wave 3.)
 - **Ebook Calibre** (MOBI, AZW3, KEPUB, LIT, LRF, PDB): dipende da Calibre installato dall'utente, non incluso nel port.
-- **Office legacy / LibreOffice** (DOC, XLS, XLSM, XLTX, XLSB, ODT/ODS/ODP, PPT, PUB, WPS e conversioni Office→XLSX): richiede LibreOffice come motore esterno; il port non lo integra.
+- **Output Office / LibreOffice** (Office→DOCX/ODP/ODS/ODT/PPTX/RTF/XLSX, DOC, XLSB, PPT, PUB, WPS): richiede LibreOffice come motore esterno; il port non lo integra. Da wave 3 il port **legge** XLS/XLSM/XLTX/ODS come sorgenti dati (→ CSV/JSON/YAML/XLSX/…).
 - **AMR in scrittura**: questo FFmpeg non compila un encoder AMR; resta solo in lettura.
-- **Repack archivio→archivio** (es. ZIP→TAR): non offerto; estrazione UNZIP sì.
-- **Pandoc-only** (ADOC, IPYNB, ORG, TEX, TYP, PPTX) e conversioni via Whisper verso SRT/VTT: opzionali, richiedono Pandoc/Whisper installati e il routing non è ancora nel port.
+- **AMR/APE in scrittura**: nessun encoder in questo FFmpeg (restano in lettura). Da wave 3: repack archivio→archivio (ZIP/TAR/TGZ/GZ/7Z), Pandoc-only (ADOC/IPYNB/ORG/TEX/TYP/PPTX) e SRT/VTT da audio con Whisper **sono implementati** (richiedono Pandoc o Whisper installati).
 
 ## History
 

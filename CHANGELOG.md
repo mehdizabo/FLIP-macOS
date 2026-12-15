@@ -4,6 +4,20 @@ All notable changes to **FLIP for macOS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Pandoc-only document formats** (parity with the original FLIP 1.0.x, needs `pandoc`): sources `tex`, `typ`, `adoc`, `org`, `ipynb`, `pptx`, and targets `ADOC`, `IPYNB`, `ORG`, `TEX`, `TYP`, `PPTX` from every document the port already reads. Reader/writer names are mapped (tex→latex, typ→typst, adoc→asciidoc); PDF and image targets from a Pandoc-only source go Pandoc→HTML→native bridge, EPUB goes Pandoc→HTML→native EPUB 3 writer, and without Pandoc these edges fail with a clear `Unsupported` message instead of an empty result.
+- **Archive repacking**: an archive source now offers `ZIP`, `TAR`, `TGZ`, `GZ` and `7Z` next to `UNZIP` (the same-format target is filtered out). Extraction keeps the existing guards (no `..`/absolute paths, no links, 4,096-entry and 256 MiB limits) and nested trees keep their relative entry paths. `GZ` refuses multi-file archives with a clear message. Each new output is checked by its header (tar `ustar`, gzip `1F 8B`, 7z magic) before delivery.
+- **Subtitle cues from audio with Whisper**: audio files that already offered `TRANSCRIBE` now also offer `SRT` and `VTT`; the output keeps whisper's cue timings and rejects placeholder-only transcripts. Video sources keep extracting their embedded subtitle track with FFmpeg.
+- **Geo formats**: `GPX`, `KML` and `GeoJSON` convert into each other (point/waypoint level: name, coordinates, optional elevation), with XML escaping, coordinate validation and a clear error on malformed input.
+- **Spreadsheet variants**: `XLSM` and `XLTX` reuse the OOXML reader, `ODS` is read from `content.xml` (value types, repeats, covered cells), and `XLS` gets a minimal BIFF8 reader (OLE/CFB container plus SST/LABELSST/NUMBER/RK/FORMULA records, first worksheet). All four join the data targets (CSV, JSON, YAML, TOML, XML, TSV, INI, JSONL, XLSX, TXT, HTML, MD, PDF, PDF/A).
+- **Blur (privacy) image tool**: like Redact, it finds the sensitive regions with on-device OCR, but Gaussian-blurs those boxes instead of covering them in black, writing `<name>-blurred.<ext>` in the source format with no EXIF; nothing recognised means an error and no file. EN/IT strings, icon and the Rust↔TypeScript token lock-step test included.
+- **Parity ledger wave 3**: gaps against the original FLIP 1.0.4 down from 624 to **390** missing conversions (84 source extensions). The remainder is dominated by declared non-goals (3D mesh, Calibre e-books, LibreOffice Office outputs, AMR writing).
+
+
+
 ## [0.7.0] - 2026-12-15
 
 ### Added

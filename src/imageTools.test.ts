@@ -52,6 +52,7 @@ describe("image tool tokens: Rust and TypeScript stay in lock-step", () => {
       expect(RUST_SOURCE).toContain(`"${toolOutputSuffix(token)}"`);
     }
     expect(toolOutputSuffix("REDACT")).toBe("-redacted");
+    expect(toolOutputSuffix("BLUR")).toBe("-blurred");
   });
 
   test("every token is recognised and groups only contain known tokens", () => {
@@ -113,6 +114,9 @@ describe("tool availability and first-page entries", () => {
     expect(toolOutputExtension("REDACT", "jpg")).toBe("jpg");
     expect(toolOutputExtension("REDACT", "HEIC")).toBe("jpg");
     expect(toolOutputExtension("REDACT", "webp")).toBe("webp");
+    expect(toolOutputExtension("BLUR", "jpg")).toBe("jpg");
+    expect(toolOutputExtension("BLUR", "HEIC")).toBe("jpg");
+    expect(toolOutputExtension("BLUR", "webp")).toBe("webp");
     expect(toolOutputExtension("PALETTE", "jpg")).toBe("png");
   });
 
@@ -131,7 +135,7 @@ describe("tool availability and first-page entries", () => {
     expect(withGif).toContain("CROP_1_1");
   });
 
-  test("first page: Crop, Rotate, Scale, Remove BG, Redact, Palette, EXIF, ZIP in original-FLIP order", () => {
+  test("first page: Crop, Rotate, Scale, Remove BG, Redact, Blur, Palette, EXIF, ZIP in original-FLIP order", () => {
     const entries = buildToolEntries([...IMAGE_TOOL_TOKENS], ["PNG", "REMOVE_BG"], ["ZIP"]);
     expect(
       entries.map((e) => (e.kind === "group" ? `group:${e.id}` : `leaf:${e.token}`)),
@@ -141,6 +145,7 @@ describe("tool availability and first-page entries", () => {
       "group:scale",
       "leaf:REMOVE_BG",
       "leaf:REDACT",
+      "leaf:BLUR",
       "leaf:PALETTE",
       "leaf:STRIP_EXIF",
       "leaf:ZIP",
@@ -151,6 +156,14 @@ describe("tool availability and first-page entries", () => {
     const withoutRedact = IMAGE_TOOL_TOKENS.filter((t) => t !== "REDACT");
     const entries = buildToolEntries([...withoutRedact], ["PNG"], []);
     expect(entries.some((e) => e.kind === "leaf" && e.token === "REDACT")).toBe(false);
+  });
+
+  test("first page omits Blur when the selection cannot use it", () => {
+    const withoutBlur = IMAGE_TOOL_TOKENS.filter((t) => t !== "BLUR");
+    const entries = buildToolEntries([...withoutBlur], ["PNG"], []);
+    expect(entries.some((e) => e.kind === "leaf" && e.token === "BLUR")).toBe(false);
+    const withBlur = buildToolEntries([...IMAGE_TOOL_TOKENS], ["PNG"], []);
+    expect(withBlur.some((e) => e.kind === "leaf" && e.token === "BLUR")).toBe(true);
   });
 
   test("first page omits what the selection cannot use", () => {
