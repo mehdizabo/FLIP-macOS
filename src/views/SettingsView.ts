@@ -24,6 +24,8 @@ import {
   getPreferences,
   getQuickActionsStatus,
   getRecentConversions,
+  installEngine,
+  type InstallableEngine,
   installFinderQuickActions,
   isTauriRuntime,
   normalizeHapticIntensity,
@@ -122,6 +124,11 @@ export function mountSettingsView(root: HTMLElement): () => void {
   let diagCopiedState: "idle" | "copied" | "manual" = "idle";
   let diagFallbackText = "";
   let diagCopyTimer: number | null = null;
+
+  const engineInstalling = new Set<InstallableEngine>();
+  const engineInstallResults: Partial<
+    Record<InstallableEngine, { ok: boolean; log: string }>
+  > = {};
 
   const lang = () => normalizeLanguage(prefs.language);
 
@@ -940,6 +947,74 @@ export function mountSettingsView(root: HTMLElement): () => void {
       ghostscriptBin !== null
         ? escapeHtml(ghostscriptBin)
         : t(l, "settings.engines.installGhostscript");
+    const installableEngines: Array<{
+      engine: InstallableEngine;
+      name: string;
+      path: string | null;
+      unlocksKey: TranslationKey;
+    }> = [
+      {
+        engine: "pandoc",
+        name: "Pandoc",
+        path: engines?.pandoc ?? null,
+        unlocksKey: "settings.engines.engineUnlocksPandoc",
+      },
+      {
+        engine: "ffmpeg",
+        name: "FFmpeg",
+        path: engines?.ffmpeg ?? null,
+        unlocksKey: "settings.engines.engineUnlocksFfmpeg",
+      },
+      {
+        engine: "ghostscript",
+        name: "Ghostscript",
+        path: engines?.ghostscript ?? null,
+        unlocksKey: "settings.engines.engineUnlocksGhostscript",
+      },
+    ];
+    const installableEnginesHtml = installableEngines
+      .map((item) => {
+        const installed = item.path !== null;
+        const installing = engineInstalling.has(item.engine);
+        const result = engineInstallResults[item.engine];
+        return `
+          <div class="setting-row-block">
+            <div class="engine-install-row-head">
+              <div class="setting-row-copy">
+                <div class="setting-label">
+                  <span>${escapeHtml(item.name)}</span>
+                  ${renderStatusInline(
+                    installed,
+                    installed
+                      ? t(l, "settings.engines.engineInstalled")
+                      : t(l, "settings.engines.engineMissing"),
+                  )}
+                </div>
+                <div class="setting-desc">${escapeHtml(t(l, item.unlocksKey))}</div>
+                ${installed ? `<div class="setting-desc">${escapeHtml(item.path ?? "")}</div>` : ""}
+              </div>
+              <div class="setting-row-actions">
+                ${
+                  installed
+                    ? ""
+                    : `<button type="button" class="btn btn-primary btn-sm" data-install-engine="${item.engine}" ${installing ? "disabled" : ""}>${escapeHtml(installing ? t(l, "settings.engines.engineInstalling") : t(l, "settings.engines.engineInstall"))}</button>`
+                }
+              </div>
+            </div>
+            ${
+              result
+                ? `<div class="engine-install-result">${renderStatusInline(result.ok, result.ok ? t(l, "settings.engines.engineInstallOk") : t(l, "settings.engines.engineInstallFailed"))}</div>`
+                : ""
+            }
+            ${
+              result?.log
+                ? `<div class="setting-desc engine-install-log-label">${escapeHtml(t(l, "settings.engines.engineInstallLog"))}</div><pre class="engine-install-log">${escapeHtml(result.log)}</pre>`
+                : ""
+            }
+          </div>
+        `;
+      })
+      .join("");
 
     return `
       <section class="settings-section">
@@ -1009,6 +1084,16 @@ export function mountSettingsView(root: HTMLElement): () => void {
           </div>
         </div>
         <p class="settings-group-footer">${escapeHtml(t(l, "settings.engines.nativeSub"))}</p>
+      </section>
+
+      <section class="settings-section">
+        <div class="settings-section-header">
+          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.engines.installTitle"))}</h2>
+        </div>
+        <div class="settings-group">
+          ${installableEnginesHtml}
+        </div>
+        <p class="settings-group-footer">${escapeHtml(t(l, "settings.engines.installSub"))}</p>
       </section>
 
       <section class="settings-section">
@@ -1615,6 +1700,12 @@ export function mountSettingsView(root: HTMLElement): () => void {
         d.pandocPath = val || null;
       }).then(refreshDiagnostics);
     });
+    mainEl.querySelectorAll<HTMLButtonElement>("[data-install-engine]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const engine = btn.dataset.installEngine as InstallableEngine | undefined;
+        if (engine) void runEngineInstall(engine);
+      });
+    });
     mainEl.querySelector("#btn-install-quick-actions")?.addEventListener("click", async () => {
       try {
         quickActions = await installFinderQuickActions(false);
@@ -2064,6 +2155,26 @@ export function mountSettingsView(root: HTMLElement): () => void {
         showSavedToast(t(lang(), "common.errorPrefix", { msg: formatError(err) }), true);
       }
     }
+  }
+
+  async function runEngineInstall(engine: InstallableEngine): Promise<void> {
+    if (engineInstalling.has(engine) || disposed) return;
+    engineInstalling.add(engine);
+    delete engineInstallResults[engine];
+    if (activeTab === "engines") renderMain();
+    try {
+      const res = await installEngine(engine);
+      engineInstalling.delete(engine);
+      engineInstallResults[engine] = { ok: res.ok, log: res.log ?? "" };
+      if (res.ok) {
+        const status = await getEngineStatus().catch(() => null);
+        if (!disposed && status) engines = status;
+      }
+    } catch (err) {
+      engineInstalling.delete(engine);
+      engineInstallResults[engine] = { ok: false, log: formatError(err) };
+    }
+    if (!disposed && activeTab === "engines") renderMain();
   }
 
   async function refreshDiagnostics(): Promise<void> {

@@ -150,4 +150,39 @@ describe("EN/IT i18n dictionary and formatter", () => {
     expect(t("en", "settings.general.auraDesc")).toContain("Breathing orange");
     expect(t("it", "settings.general.auraDesc")).toContain("Respiro luminoso arancione");
   });
+
+  test("localizes installable engine strings in en and it", () => {
+    expect(t("en", "settings.engines.installTitle")).toBe("Engines");
+    expect(t("it", "settings.engines.installTitle")).toBe("Motori");
+    expect(t("en", "settings.engines.engineMissing")).toBe("Missing");
+    expect(t("it", "settings.engines.engineMissing")).toBe("Mancante");
+    expect(t("en", "settings.engines.engineInstalled")).toBe("Installed");
+    expect(t("it", "settings.engines.engineInstalled")).toBe("Installato");
+    expect(t("en", "settings.engines.engineInstall")).toBe("Install");
+    expect(t("it", "settings.engines.engineInstall")).toBe("Installa");
+    expect(t("en", "settings.engines.engineInstalling")).toBe("Installing…");
+    expect(t("it", "settings.engines.engineInstalling")).toBe("Installo…");
+    expect(t("en", "settings.engines.engineInstallOk")).toBe("Installed successfully.");
+    expect(t("it", "settings.engines.engineInstallOk")).toBe("Installazione riuscita.");
+    expect(t("en", "settings.engines.engineInstallFailed")).toBe("Install failed.");
+    expect(t("it", "settings.engines.engineInstallFailed")).toBe("Installazione non riuscita.");
+    expect(t("en", "settings.engines.engineInstallLog")).toBe("Install log");
+    expect(t("it", "settings.engines.engineInstallLog")).toBe("Log di installazione");
+    expect(t("en", "settings.engines.engineUnlocksPandoc")).toBe(
+      "Unlocks TeX, Typst, AsciiDoc, Org and Notebook documents.",
+    );
+    expect(t("it", "settings.engines.engineUnlocksPandoc")).toBe(
+      "Sblocca documenti TeX, Typst, AsciiDoc, Org e Notebook.",
+    );
+    expect(t("en", "settings.engines.engineUnlocksFfmpeg")).toBe(
+      "Unlocks audio and video transcoding.",
+    );
+    expect(t("it", "settings.engines.engineUnlocksFfmpeg")).toBe(
+      "Sblocca transcodifica audio e video.",
+    );
+    expect(t("en", "settings.engines.engineUnlocksGhostscript")).toBe("Unlocks PDF/A export.");
+    expect(t("it", "settings.engines.engineUnlocksGhostscript")).toBe(
+      "Sblocca l'esportazione PDF/A.",
+    );
+  });
 });
