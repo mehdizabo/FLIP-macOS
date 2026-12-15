@@ -14,6 +14,15 @@ export type FormatFamily =
   | "iwork"
   | "archive";
 
+/** One file-type group of a (possibly mixed) selection; mirrors Rust `FileGroup` (`policy.rs`). */
+export interface FileGroup {
+  family?: FormatFamily | null;
+  label: string;
+  extensions: string[];
+  count: number;
+  targets: string[];
+}
+
 export type FeedbackKind =
   | "tick"
   | "sound"
@@ -182,6 +191,8 @@ export interface InspectFilesResult {
   batchActions: string[];
   /** Image tool tokens (crop, rotate, scale, palette, ...) valid for every selected file. */
   toolActions?: string[];
+  /** The selection split by file family ("Group by type"), each with its own target intersection. */
+  groups?: FileGroup[];
   availabilityMessage: string;
   family?: FormatFamily | null;
   imageWidth?: number | null;
@@ -196,6 +207,14 @@ export interface ThumbnailResult {
   error: string | null;
 }
 
+export interface AudioPeaksResult {
+  ok: boolean;
+  peaks: number[];
+  durationSeconds: number;
+  buckets: number;
+  error: string | null;
+}
+
 export interface WheelStatePayload {
   mode: WheelMode;
   files: string[];
@@ -204,6 +223,7 @@ export interface WheelStatePayload {
   compatibleFormats: string[];
   batchActions: string[];
   toolActions?: string[];
+  groups?: FileGroup[];
   originX: number;
   originY: number;
   availabilityMessage?: string;

@@ -291,6 +291,309 @@ pub fn gz_file(
     Ok(())
 }
 
+/// One entry of a folder tree being archived: the filesystem path plus its archive name
+/// (relative to the folder's parent, slash-separated). Directories carry their own entry
+/// (`is_dir`) so empty folders survive a round-trip.
+struct DirectoryEntry {
+    path: PathBuf,
+    entry_name: String,
+    is_dir: bool,
+}
+
+/// Validates a folder tree for archiving and collects its entries: the folder itself first,
+/// then every regular file and subdirectory beneath it, sorted at every depth so the output
+/// is deterministic. Entry names keep paths relative to the folder's parent, i.e. the archive
+/// holds a top-level entry named after the folder. Symlinks, special files and unsafe names
+/// (`..`, absolute, backslash, NUL) refuse, and the shared container budgets apply
+/// (4096 entries, 256 MiB of file bytes). Returns the total file bytes for ZIP64 sizing.
+fn collect_directory_entries(dir: &Path, cancel: &Arc<AtomicBool>) -> Result<(Vec<DirectoryEntry>, u64), EngineError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|_| PolicyError::MissingFile(dir.display().to_string()))?;
+    if meta.file_type().is_symlink() {
+        return Err(PolicyError::SymlinkRefused(dir.display().to_string()).into());
+    }
+    if !meta.is_dir() {
+        return Err(PolicyError::InvalidPath(dir.display().to_string()).into());
+    }
+    let folder_name = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains('\0') && *s != "." && *s != "..")
+        .ok_or_else(|| PolicyError::InvalidPath(dir.display().to_string()))?;
+    let parent = dir.parent().ok_or_else(|| {
+        PolicyError::InvalidPath(dir.display().to_string())
+    })?;
+
+    let mut entries: Vec<DirectoryEntry> = vec![DirectoryEntry {
+        path: dir.to_path_buf(),
+        entry_name: folder_name.to_string(),
+        is_dir: true,
+    }];
+    let mut total_bytes: u64 = 0;
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), folder_name.to_string())];
+
+    while let Some((current, current_name)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        let mut children: Vec<PathBuf> = Vec::new();
+        for item in fs::read_dir(&current)? {
+            children.push(item?.path());
+        }
+        children.sort();
+        // Push in reverse so the pop order (and thus `entries`) stays sorted at every depth.
+        for path in children.into_iter().rev() {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let child_meta = fs::symlink_metadata(&path)?;
+            if child_meta.file_type().is_symlink() || is_finder_alias_path(&path) {
+                return Err(PolicyError::SymlinkRefused(path.display().to_string()).into());
+            }
+            let rel = path.strip_prefix(parent).map_err(|_| {
+                PolicyError::InvalidContainer(format!(
+                    "Entry escaped its folder while archiving: `{}`",
+                    path.display()
+                ))
+            })?;
+            let mut entry_name = String::new();
+            for comp in rel.components() {
+                match comp {
+                    Component::Normal(seg) => {
+                        if !entry_name.is_empty() {
+                            entry_name.push('/');
+                        }
+                        let seg_str = seg.to_str().ok_or_else(|| {
+                            PolicyError::InvalidContainer(format!(
+                                "Non-UTF-8 entry name while archiving: `{}`",
+                                path.display()
+                            ))
+                        })?;
+                        if seg_str.contains('\\') || seg_str.contains('\0') {
+                            return Err(PolicyError::InvalidContainer(format!(
+                                "Unsafe entry name while archiving: `{}`",
+                                path.display()
+                            ))
+                            .into());
+                        }
+                        entry_name.push_str(seg_str);
+                    }
+                    Component::CurDir => {}
+                    _ => {
+                        return Err(PolicyError::InvalidContainer(format!(
+                            "Unsafe entry path while archiving: `{}`",
+                            path.display()
+                        ))
+                        .into());
+                    }
+                }
+            }
+            if entry_name.is_empty() {
+                return Err(PolicyError::InvalidContainer(format!(
+                    "Empty entry path while archiving: `{}`",
+                    path.display()
+                ))
+                .into());
+            }
+            if entries.len() >= MAX_CONTAINER_ENTRIES {
+                return Err(PolicyError::ContainerTooManyEntries.into());
+            }
+            if child_meta.is_dir() {
+                entries.push(DirectoryEntry {
+                    path: path.clone(),
+                    entry_name: entry_name.clone(),
+                    is_dir: true,
+                });
+                stack.push((path, entry_name));
+            } else if child_meta.is_file() {
+                total_bytes = total_bytes
+                    .checked_add(child_meta.len())
+                    .ok_or(PolicyError::ContainerBombDetected)?;
+                if total_bytes > MAX_CONTAINER_EXPANDED_BYTES {
+                    return Err(PolicyError::ContainerBombDetected.into());
+                }
+                entries.push(DirectoryEntry {
+                    path,
+                    entry_name,
+                    is_dir: false,
+                });
+            } else {
+                return Err(PolicyError::InvalidPath(path.display().to_string()).into());
+            }
+        }
+        let _ = current_name;
+    }
+    Ok((entries, total_bytes))
+}
+
+/// Finder-alias check used while walking a folder tree: an alias file inside the tree is
+/// refused exactly like a symlink, per the shared archive-source rules.
+fn is_finder_alias_path(path: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cstr) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let mut buf = [0u8; 32];
+        let rc = unsafe {
+            libc::getxattr(
+                cstr.as_ptr(),
+                c"com.apple.FinderInfo".as_ptr(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                0,
+                libc::XATTR_NOFOLLOW,
+            )
+        };
+        rc >= 9 && (buf[8] & 0x80) != 0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn archive_safe_mode(meta: &fs::Metadata) -> u32 {
+    let mode = meta.permissions().mode();
+    if (mode & 0o111) != 0 { 0o755 } else { 0o644 }
+}
+
+/// Writes a ZIP archive of a whole folder tree: entries keep their paths relative to the
+/// folder's parent, so the archive carries a top-level entry named after the folder.
+/// Symlinks and oversized trees refuse, and an existing output is never overwritten.
+pub fn zip_directory(dir: &Path, out: &Path, cancel: &Arc<AtomicBool>) -> Result<(), EngineError> {
+    let (entries, total_bytes) = collect_directory_entries(dir, cancel)?;
+    let use_zip64 = total_bytes >= ZIP64_THRESHOLD_BYTES;
+    let out_file = OpenOptions::new().create_new(true).write(true).open(out)?;
+    let mut writer = ZipWriter::new(out_file);
+    let mut buf = vec![0u8; ZIP_COPY_CHUNK_BYTES];
+    for entry in &entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        let meta = fs::symlink_metadata(&entry.path)?;
+        let safe_mode = archive_safe_mode(&meta);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .unix_permissions(safe_mode)
+            .large_file(use_zip64);
+        if entry.is_dir {
+            writer.add_directory(&entry.entry_name, opts).map_err(|e| {
+                EngineError::ConversionFailed(format!(
+                    "Failed to add `{}` to zip: {e}",
+                    entry.entry_name
+                ))
+            })?;
+            continue;
+        }
+        writer
+            .start_file(&entry.entry_name, opts)
+            .map_err(|e| EngineError::ConversionFailed(format!(
+                "Failed to add `{}` to zip: {e}",
+                entry.entry_name
+            )))?;
+        let mut in_f = File::open(&entry.path)?;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(EngineError::Cancelled);
+            }
+            let n = in_f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+        }
+    }
+    let finished = writer
+        .finish()
+        .map_err(|e| EngineError::ConversionFailed(format!("Failed to finalize zip archive: {e}")))?;
+    finished.sync_all()?;
+    Ok(())
+}
+
+fn write_tar_directory_entries<W: Write>(
+    entries: &[DirectoryEntry],
+    writer: W,
+    cancel: &Arc<AtomicBool>,
+) -> Result<W, EngineError> {
+    let mut builder = tar::Builder::new(writer);
+    for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        let meta = fs::symlink_metadata(&entry.path)?;
+        let safe_mode = archive_safe_mode(&meta);
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut header = tar::Header::new_gnu();
+        header.set_mode(safe_mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(mtime);
+        if entry.is_dir {
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_size(0);
+            builder
+                .append_data(&mut header, &entry.entry_name, io::empty())
+                .map_err(|e| {
+                    EngineError::ConversionFailed(format!(
+                        "Failed to add `{}` to tar archive: {e}",
+                        entry.entry_name
+                    ))
+                })?;
+            continue;
+        }
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(meta.len());
+        let reader = CancelReader::new(File::open(&entry.path)?, cancel);
+        builder
+            .append_data(&mut header, &entry.entry_name, reader)
+            .map_err(|e| {
+                if is_cancel_io(&e) {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::ConversionFailed(format!(
+                        "Failed to add `{}` to tar archive: {e}",
+                        entry.entry_name
+                    ))
+                }
+            })?;
+    }
+    builder.into_inner().map_err(EngineError::Io)
+}
+
+/// Writes a plain TAR archive of a whole folder tree; see `zip_directory` for the rules.
+pub fn tar_directory(dir: &Path, out: &Path, cancel: &Arc<AtomicBool>) -> Result<(), EngineError> {
+    let (entries, _) = collect_directory_entries(dir, cancel)?;
+    let out_file = OpenOptions::new().create_new(true).write(true).open(out)?;
+    let finished = write_tar_directory_entries(&entries, out_file, cancel)?;
+    finished.sync_all()?;
+    Ok(())
+}
+
+/// Writes a gzip-compressed TAR of a whole folder tree; see `zip_directory` for the rules.
+pub fn tgz_directory(dir: &Path, out: &Path, cancel: &Arc<AtomicBool>) -> Result<(), EngineError> {
+    let (entries, _) = collect_directory_entries(dir, cancel)?;
+    let out_file = OpenOptions::new().create_new(true).write(true).open(out)?;
+    let encoder = GzEncoder::new(out_file, Compression::default());
+    let finished = write_tar_directory_entries(&entries, encoder, cancel)?;
+    let file = finished
+        .finish()
+        .map_err(|e| EngineError::ConversionFailed(format!("Failed to finalize tgz archive: {e}")))?;
+    file.sync_all()?;
+    Ok(())
+}
+
 fn validate_safe_zip_relative_path(raw: &str) -> Result<PathBuf, PolicyError> {
     if raw.is_empty() || raw.contains('\0') || raw.contains('\\') || raw.starts_with('/') {
         return Err(PolicyError::InvalidContainer(format!(
@@ -1703,5 +2006,91 @@ mod tests {
             fs::read(sevenz_out.join("nested/deep/file.txt")).unwrap(),
             b"nested-data"
         );
+    }
+
+    #[test]
+    fn zip_directory_roundtrips_nested_tree_with_top_level_folder() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("Trip");
+        fs::create_dir_all(folder.join("sub/deep")).unwrap();
+        fs::create_dir_all(folder.join("empty")).unwrap();
+        fs::write(folder.join("notes.txt"), b"hello").unwrap();
+        fs::write(folder.join("sub/photo.txt"), b"photo-data").unwrap();
+        fs::write(folder.join("sub/deep/blob.bin"), vec![9u8; 3000]).unwrap();
+
+        let out = dir.path().join("Trip.zip");
+        zip_directory(&folder, &out, &no_cancel()).unwrap();
+        assert!(out.is_file());
+
+        let extract = dir.path().join("out");
+        unzip_archive(&out, &extract, &no_cancel()).unwrap();
+        // The archive carries a top-level entry named after the folder.
+        assert_eq!(fs::read(extract.join("Trip/notes.txt")).unwrap(), b"hello");
+        assert_eq!(fs::read(extract.join("Trip/sub/photo.txt")).unwrap(), b"photo-data");
+        assert_eq!(
+            fs::read(extract.join("Trip/sub/deep/blob.bin")).unwrap(),
+            vec![9u8; 3000]
+        );
+        // An empty subfolder inside the tree survives the round-trip.
+        assert!(extract.join("Trip/empty").is_dir());
+
+        // Existing destination is never overwritten.
+        assert!(zip_directory(&folder, &out, &no_cancel()).is_err());
+    }
+
+    #[test]
+    fn tar_and_tgz_directory_roundtrip_tree() {
+        let dir = tempdir().unwrap();
+        let folder = dir.path().join("Bundle");
+        fs::create_dir_all(folder.join("inner")).unwrap();
+        fs::write(folder.join("a.txt"), b"alpha").unwrap();
+        fs::write(folder.join("inner/b.txt"), b"bravo").unwrap();
+
+        let tar = dir.path().join("Bundle.tar");
+        tar_directory(&folder, &tar, &no_cancel()).unwrap();
+        let tar_out = dir.path().join("tar-out");
+        untar_archive(&tar, &tar_out, &no_cancel()).unwrap();
+        assert_eq!(fs::read(tar_out.join("Bundle/a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(tar_out.join("Bundle/inner/b.txt")).unwrap(), b"bravo");
+
+        let tgz = dir.path().join("Bundle.tgz");
+        tgz_directory(&folder, &tgz, &no_cancel()).unwrap();
+        let raw = fs::read(&tgz).unwrap();
+        assert_eq!(&raw[..2], &[0x1f, 0x8b], "tgz must start with gzip magic");
+        let tgz_out = dir.path().join("tgz-out");
+        untgz_archive(&tgz, &tgz_out, &no_cancel()).unwrap();
+        assert_eq!(fs::read(tgz_out.join("Bundle/inner/b.txt")).unwrap(), b"bravo");
+    }
+
+    #[test]
+    fn directory_refuses_symlink_inside_tree_and_oversized_tree() {
+        let dir = tempdir().unwrap();
+
+        // A symlink anywhere in the tree refuses the whole archive, before output creation.
+        let linked = dir.path().join("Linked");
+        fs::create_dir_all(&linked).unwrap();
+        fs::write(linked.join("real.txt"), b"real").unwrap();
+        std::os::unix::fs::symlink(linked.join("real.txt"), linked.join("alias.txt")).unwrap();
+        let out = dir.path().join("Linked.zip");
+        let res = zip_directory(&linked, &out, &no_cancel());
+        assert!(
+            matches!(res, Err(EngineError::Policy(PolicyError::SymlinkRefused(_)))),
+            "expected symlink refusal, got: {res:?}"
+        );
+        assert!(!out.exists(), "refused folder archive must not create output");
+
+        // More than 4096 entries refuses with the shared container budget error.
+        let huge = dir.path().join("Huge");
+        fs::create_dir_all(&huge).unwrap();
+        for i in 0..(MAX_CONTAINER_ENTRIES + 2) {
+            fs::write(huge.join(format!("f{i:04}.txt")), b"x").unwrap();
+        }
+        let huge_out = dir.path().join("Huge.zip");
+        let res = zip_directory(&huge, &huge_out, &no_cancel());
+        assert!(
+            matches!(res, Err(EngineError::Policy(PolicyError::ContainerTooManyEntries))),
+            "expected entry-budget refusal, got: {res:?}"
+        );
+        assert!(!huge_out.exists(), "refused oversized folder must not create output");
     }
 }

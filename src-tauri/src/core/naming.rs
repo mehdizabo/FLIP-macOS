@@ -23,7 +23,7 @@ pub fn format_extension(format: &str) -> String {
         "AIF" => "aiff".to_string(),
         "SSA" => "ass".to_string(),
         "REMOVE_BG" => "png".to_string(),
-        "OPTIMIZE_PDF" | "PDFA" => "pdf".to_string(),
+        "OPTIMIZE_PDF" | "PDFA" | "STRIP_METADATA" => "pdf".to_string(),
         "TRANSCRIBE" => "txt".to_string(),
         "ZIP" => "zip".to_string(),
         "UNZIP" => String::new(),

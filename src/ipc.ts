@@ -17,6 +17,7 @@ import type {
   DetectedTools,
   EngineStatus,
   FeedbackKind,
+  FileGroup,
   FormatFamily,
   HapticIntensity,
   InspectFilesResult,
@@ -34,6 +35,7 @@ import type {
   WheelMode,
   WheelPointerMovePayload,
   WheelPointerReleasePayload,
+  AudioPeaksResult,
   WheelStatePayload,
 } from "./types";
 
@@ -145,6 +147,7 @@ export function defaultPreferences(): AppPreferences {
         "TXT",
         "DOCX",
         "OPTIMIZE_PDF",
+        "STRIP_METADATA",
         "PDFA",
         "MD",
         "HTML",
@@ -279,6 +282,15 @@ let mockWheelState: WheelStatePayload = {
   compatibleFormats: ["PNG", "JPG", "WEBP", "PDF", "REMOVE_BG", "TIFF", "GIF", "BMP", "ZIP"],
   batchActions: [],
   toolActions: toolActionsForExtensions(["heic"], IMAGE_EXTS),
+  groups: [
+    {
+      family: "image",
+      label: "Images",
+      extensions: ["heic"],
+      count: 1,
+      targets: ["PNG", "JPG", "WEBP", "HEIC", "PDF", "REMOVE_BG", "TIFF", "GIF", "BMP", "ICO", "ICNS", "TXT"],
+    },
+  ],
   originX: 220,
   originY: 220,
   family: "image",
@@ -341,6 +353,29 @@ export const DOC_NATIVE_EXTS = new Set([
   "rst",
 ]);
 export const DOC_PANDOC_ONLY_EXTS = new Set(["tex", "typ", "adoc", "org", "ipynb", "pptx"]);
+
+// Every extension the mock policy knows as a *file*; a lone trailing-dotted name outside
+// this set is treated as a folder (the mock cannot stat the real filesystem).
+export const KNOWN_FILE_EXTS = new Set([
+  ...IMAGE_EXTS,
+  ...DATA_EXTS,
+  ...AUDIO_EXTS,
+  ...VIDEO_EXTS,
+  ...ARCHIVE_EXTS,
+  ...DOC_NATIVE_EXTS,
+  ...DOC_PANDOC_ONLY_EXTS,
+  "pdf",
+  "pages",
+  "numbers",
+  "key",
+  "gpx",
+  "kml",
+  "geojson",
+  "srt",
+  "vtt",
+  "ass",
+  "ssa",
+]);
 
 function canonicalForExt(ext: string): string {
   switch (ext) {
@@ -440,6 +475,7 @@ function mockTargetsForExt(
       "HEIC",
       "TIFF",
       "OPTIMIZE_PDF",
+      "STRIP_METADATA",
       "PDFA",
       "TXT",
       "DOCX",
@@ -494,13 +530,38 @@ export function inspectFilesLocally(
   paths: string[],
   caps: { pandoc?: boolean; ffmpeg?: boolean; whisper?: boolean } = {},
 ): InspectFilesResult {
-  if (paths.length === 0) {
+  if (paths.length === 0 || paths.length > 128) {
     return {
-      files: [],
+      files: paths,
       compatibleFormats: [],
       batchActions: [],
       toolActions: [],
-      availabilityMessage: "Drop local files here",
+      groups: [],
+      availabilityMessage: paths.length === 0 ? "Drop local files here" : "Select between 1 and 128 files.",
+      family: null,
+      imageWidth: null,
+      imageHeight: null,
+    };
+  }
+
+  // A lone folder-shaped path archives as ZIP next to the folder (same rule as the
+  // Rust policy: a folder extension like `.pages` stays an iWork package, not a folder).
+  // The mock cannot stat the filesystem, so "folder-shaped" means: extension-less, or a
+  // trailing slash, or a dotted name that is not a known file extension.
+  const IWORK_EXTS = new Set(["pages", "numbers", "key"]);
+  const isFolderPath = (p: string): boolean => {
+    const ext = extLower(p);
+    if (IWORK_EXTS.has(ext)) return false;
+    if (ext === "" || p.endsWith("/")) return true;
+    return !KNOWN_FILE_EXTS.has(ext);
+  };
+  if (paths.length === 1 && isFolderPath(paths[0] ?? "")) {
+    return {
+      files: paths,
+      compatibleFormats: ["ZIP"],
+      batchActions: ["ZIP"],
+      toolActions: [],
+      availabilityMessage: "",
       family: null,
       imageWidth: null,
       imageHeight: null,
@@ -542,11 +603,74 @@ export function inspectFilesLocally(
       ? `${paths.length === 1 ? "1 file selected" : `${paths.length} files selected`}\nNo common output format`
       : "";
 
+  // "Group by type": one bucket per family present, each with the targets `outputs()`
+  // would offer for just that bucket (a lone non-archive file also gains ZIP).
+  const groupLabel = (family: FormatFamily | null): string => {
+    switch (family) {
+      case "image":
+        return "Images";
+      case "pdf":
+        return "PDF";
+      case "document":
+        return "Documents";
+      case "data":
+        return "Data";
+      case "audio":
+        return "Audio";
+      case "video":
+        return "Video";
+      case "iwork":
+        return "iWork";
+      case "archive":
+        return "Archives";
+      default:
+        return "Other";
+    }
+  };
+  const buckets = new Map<string, { family: FormatFamily | null; members: string[] }>();
+  for (const p of paths) {
+    const { family } = mockTargetsForExt(extLower(p), caps);
+    const key = family ?? "__other__";
+    const bucket = buckets.get(key) ?? { family, members: [] };
+    bucket.members.push(p);
+    buckets.set(key, bucket);
+  }
+  const groups: FileGroup[] = Array.from(buckets.values()).map(({ family, members }) => {
+    let targets: string[] | null = null;
+    const memberExts: string[] = [];
+    for (const member of members) {
+      const ext = extLower(member);
+      if (ext && !memberExts.includes(ext)) memberExts.push(ext);
+      const same = canonicalForExt(ext);
+      const filtered = mockTargetsForExt(ext, caps).targets.filter(
+        (tg) => tg !== same && (members.length === 1 || tg !== "UNZIP"),
+      );
+      targets = targets === null ? filtered : targets.filter((tg) => filtered.includes(tg));
+    }
+    const groupTargets = targets ?? [];
+    if (
+      members.length === 1 &&
+      !ARCHIVE_EXTS.has(extLower(members[0] ?? "")) &&
+      !groupTargets.includes("ZIP")
+    ) {
+      groupTargets.push("ZIP");
+    }
+    memberExts.sort();
+    return {
+      family,
+      label: groupLabel(family),
+      extensions: memberExts,
+      count: members.length,
+      targets: groupTargets,
+    };
+  });
+
   return {
     files: paths,
     compatibleFormats,
     batchActions,
     toolActions: toolActionsForExtensions(exts, IMAGE_EXTS),
+    groups,
     availabilityMessage,
     family: primaryFamily,
     imageWidth: primaryFamily === "image" ? 4032 : null,
@@ -590,6 +714,7 @@ export async function getWheelState(): Promise<WheelStatePayload> {
         compatibleFormats: inspected.compatibleFormats,
         batchActions: inspected.batchActions,
         toolActions: inspected.toolActions,
+        groups: inspected.groups,
         availabilityMessage: inspected.availabilityMessage,
         family: inspected.family,
         imageWidth: inspected.imageWidth ?? null,
@@ -602,6 +727,7 @@ export async function getWheelState(): Promise<WheelStatePayload> {
         files: [],
         compatibleFormats: [],
         batchActions: [],
+        groups: [],
         imageWidth: null,
         imageHeight: null,
       };
@@ -615,6 +741,7 @@ export async function getWheelState(): Promise<WheelStatePayload> {
         compatibleFormats: inspected.compatibleFormats,
         batchActions: inspected.batchActions,
         toolActions: inspected.toolActions,
+        groups: inspected.groups,
         availabilityMessage: inspected.availabilityMessage,
         family: inspected.family,
         imageWidth: inspected.imageWidth ?? null,
@@ -627,6 +754,7 @@ export async function getWheelState(): Promise<WheelStatePayload> {
         files: [],
         compatibleFormats: [],
         batchActions: [],
+        groups: [],
         availabilityMessage: "Drop local files here",
         imageWidth: null,
         imageHeight: null,
@@ -647,6 +775,7 @@ export async function openWheelMode(mode: WheelMode, files: string[]): Promise<W
       compatibleFormats: inspected.compatibleFormats,
       batchActions: inspected.batchActions,
       toolActions: inspected.toolActions,
+      groups: inspected.groups,
       availabilityMessage: inspected.availabilityMessage,
       family: inspected.family,
       imageWidth: inspected.imageWidth ?? null,
@@ -678,11 +807,108 @@ export async function inspectFiles(paths: string[]): Promise<InspectFilesResult>
     compatibleFormats: raw.compatibleFormats ?? raw.formats ?? [],
     batchActions: raw.batchActions ?? [],
     toolActions: raw.toolActions ?? [],
+    groups: raw.groups ?? [],
     availabilityMessage: raw.availabilityMessage ?? "",
     family: raw.family ?? null,
     imageWidth: raw.imageWidth ?? null,
     imageHeight: raw.imageHeight ?? null,
   };
+}
+
+/** Audio extensions that can produce a waveform preview in the Space QuickLook. */
+export const AUDIO_WAVEFORM_EXTS: ReadonlySet<string> = new Set([
+  "mp3",
+  "wav",
+  "flac",
+  "ogg",
+  "m4a",
+  "aac",
+  "wma",
+  "opus",
+  "aiff",
+  "aif",
+  "alac",
+  "caf",
+  "ac3",
+  "eac3",
+  "dts",
+  "ape",
+  "wv",
+  "mp2",
+  "amr",
+  "au",
+  "voc",
+  "mka",
+  "ra",
+]);
+
+export function isAudioWaveformPath(filePath: string): boolean {
+  return AUDIO_WAVEFORM_EXTS.has(extLower(filePath));
+}
+
+function mockAudioPeaks(buckets: number): number[] {
+  const n = Math.min(1024, Math.max(1, Math.floor(buckets)));
+  const peaks: number[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const t = n <= 1 ? 0 : i / (n - 1);
+    peaks.push(Math.round(1000 * (0.35 + 0.6 * Math.abs(Math.sin(t * Math.PI * 3)))) / 1000);
+  }
+  return peaks;
+}
+
+export async function getAudioPeaks(
+  path: string,
+  buckets = 120,
+): Promise<AudioPeaksResult> {
+  const n = Math.min(1024, Math.max(1, Math.floor(buckets) || 120));
+  if (!isTauriRuntime()) {
+    return {
+      ok: true,
+      peaks: mockAudioPeaks(n),
+      durationSeconds: 42,
+      buckets: n,
+      error: null,
+    };
+  }
+  try {
+    const raw = await invoke<{
+      ok?: boolean;
+      peaks?: number[];
+      durationSeconds?: number;
+      duration_seconds?: number;
+      buckets?: number;
+      error?: string | null;
+    }>("get_audio_peaks", { path, buckets: n });
+    const peaks = raw.peaks ?? [];
+    const valid =
+      raw.ok !== false &&
+      peaks.length > 0 &&
+      peaks.every((p) => Number.isFinite(p));
+    if (!valid) {
+      return {
+        ok: false,
+        peaks: [],
+        durationSeconds: 0,
+        buckets: 0,
+        error: raw.error ?? "Invalid audio peaks",
+      };
+    }
+    return {
+      ok: true,
+      peaks: peaks.map((p) => Math.min(1, Math.max(0, p))),
+      durationSeconds: raw.durationSeconds ?? raw.duration_seconds ?? 0,
+      buckets: raw.buckets ?? peaks.length,
+      error: null,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      peaks: [],
+      durationSeconds: 0,
+      buckets: 0,
+      error: formatError(err),
+    };
+  }
 }
 
 export async function getThumbnail(path: string, size = 128): Promise<ThumbnailResult> {
@@ -711,7 +937,7 @@ export async function getThumbnail(path: string, size = 128): Promise<ThumbnailR
 export async function executeConversion(
   paths: string[],
   formats: string[],
-  options?: { rawMode?: boolean },
+  options?: { rawMode?: boolean; mergePageSize?: string; mergeOrientation?: string },
 ): Promise<ConversionCompletePayload> {
   if (!isTauriRuntime()) {
     mockCancelRequested = false;
@@ -745,7 +971,12 @@ export async function executeConversion(
     for (const fmt of formats) {
       if (fmt === "COMBINE_PDF" || fmt === "ANIMATE_GIF" || fmt === "MERGE_PDF" || fmt === "ZIP") {
         const first = paths[0] ?? "/Users/demo/Desktop/file";
-        const stem = basename(first).replace(/\.[^.]+$/, "") || "archive";
+        // A lone folder archives to `<FolderName>.zip` next to it, keeping its full name.
+        const folderName = basename(first);
+        const stem =
+          paths.length === 1 && folderName && !ARCHIVE_EXTS.has(extLower(first))
+            ? folderName
+            : basename(first).replace(/\.[^.]+$/, "") || "archive";
         const ext = fmt === "ZIP" ? "zip" : fmt === "ANIMATE_GIF" ? "gif" : "pdf";
         const targetFormat = fmt === "ZIP" ? "ZIP" : fmt === "ANIMATE_GIF" ? "GIF" : "PDF";
         const out = `${dirname(first)}/${stem}.${ext}`;
@@ -768,7 +999,7 @@ export async function executeConversion(
             out = `${dirname(src)}/${stem}${toolOutputSuffix(token)}.${toolOutputExtension(token, srcExt)}`;
           } else if (fmt === "REMOVE_BG") {
             out = srcExt === "png" ? `${dirname(src)}/${stem} 2.png` : `${dirname(src)}/${stem}.png`;
-          } else if (fmt === "OPTIMIZE_PDF" || fmt === "PDFA") {
+          } else if (fmt === "OPTIMIZE_PDF" || fmt === "PDFA" || fmt === "STRIP_METADATA") {
             out = `${dirname(src)}/${stem} 2.pdf`;
           } else if (fmt === "TRANSCRIBE") {
             out = `${dirname(src)}/${stem}.txt`;
@@ -793,10 +1024,16 @@ export async function executeConversion(
   }
 
   const rawMode = Boolean(options?.rawMode);
+  const mergePageSize = options?.mergePageSize?.trim() ? options.mergePageSize : undefined;
+  const mergeOrientation = options?.mergeOrientation?.trim()
+    ? options.mergeOrientation
+    : undefined;
   const res = await invoke<ConversionCompletePayload | ConversionResult[]>("execute_conversion", {
     paths,
     formats,
     rawMode,
+    mergePageSize,
+    mergeOrientation,
   });
   if (Array.isArray(res)) {
     const failed = res.find((r) => Boolean(r.error));
@@ -1403,6 +1640,10 @@ export const events = {
     subscribeEvent<Record<string, unknown>>("wheel:toggle-raw", () => cb()),
   onWheelToggleFace: (cb: () => void) =>
     subscribeEvent<Record<string, unknown>>("wheel:toggle-face", () => cb()),
+  onWheelCycleMergeSize: (cb: () => void) =>
+    subscribeEvent<Record<string, unknown>>("wheel:cycle-merge-size", () => cb()),
+  onWheelToggleGroup: (cb: () => void) =>
+    subscribeEvent<Record<string, unknown>>("wheel:toggle-group", () => cb()),
   onWheelSpace: (cb: () => void) =>
     subscribeEvent<Record<string, unknown>>("wheel:space", () => cb()),
   onConversionProgress: (cb: (p: ConversionProgressPayload) => void) =>

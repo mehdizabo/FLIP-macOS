@@ -6,8 +6,8 @@ pub mod watch;
 use crate::core::input_gate::{ShortcutOrderGate, ShortcutPressGate};
 use crate::core::logging::log_event;
 use crate::core::policy::{
-    availability_message, batch_actions, ext_lower, family_for_ext, order_formats, outputs,
-    validate_input_files, FormatFamily, PolicyError,
+    availability_message, batch_actions, ext_lower, family_for_ext, groups_for_paths, order_formats,
+    outputs, validate_input_files, FileGroup, FormatFamily, PolicyError,
 };
 use crate::core::preferences::AppPreferences;
 use crate::engines::{bridge, detect_tools};
@@ -246,6 +246,10 @@ pub struct WheelStatePayload {
     /// Image tool tokens (crop, rotate, scale, palette, ...) that apply to every selected file.
     #[serde(default)]
     pub tool_actions: Vec<String>,
+    /// The selection split by file family ("Group by type"): one entry per kind present, each
+    /// with that group's own target intersection. Empty for an empty/invalid selection.
+    #[serde(default)]
+    pub groups: Vec<FileGroup>,
     pub origin_x: f64,
     pub origin_y: f64,
     pub availability_message: String,
@@ -264,6 +268,7 @@ impl WheelStatePayload {
         self.compatible_formats = inspected.compatible_formats;
         self.batch_actions = inspected.batch_actions;
         self.tool_actions = inspected.tool_actions;
+        self.groups = inspected.groups;
         self.availability_message = inspected.availability_message;
         self.family = inspected.family;
         self.image_width = inspected.image_width;
@@ -280,6 +285,10 @@ pub struct InspectFilesResult {
     /// Image tool tokens (crop, rotate, scale, palette, ...) that apply to every selected file.
     #[serde(default)]
     pub tool_actions: Vec<String>,
+    /// The selection split by file family ("Group by type"): one entry per kind present, each
+    /// with that group's own target intersection. Empty for an empty/invalid selection.
+    #[serde(default)]
+    pub groups: Vec<FileGroup>,
     pub availability_message: String,
     pub family: Option<FormatFamily>,
     #[serde(default)]
@@ -344,6 +353,7 @@ impl HostState {
                     compatible_formats: Vec::new(),
                     batch_actions: Vec::new(),
                     tool_actions: Vec::new(),
+                    groups: Vec::new(),
                     origin_x: (WHEEL_WINDOW_SIZE / 2) as f64,
                     origin_y: (WHEEL_WINDOW_SIZE / 2) as f64,
                     availability_message: "Drop local files here".to_string(),
@@ -485,6 +495,7 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
             compatible_formats: Vec::new(),
             batch_actions: Vec::new(),
             tool_actions: Vec::new(),
+            groups: Vec::new(),
             availability_message: "Drop local files here".to_string(),
             family: None,
             image_width: None,
@@ -515,6 +526,7 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
                 } else {
                     (None, None)
                 };
+            let groups = groups_for_paths(&valid, &caps);
             let msg = availability_message(&valid, &caps);
             InspectFilesResult {
                 files: valid
@@ -524,6 +536,7 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
                 compatible_formats: ordered,
                 batch_actions: batches,
                 tool_actions,
+                groups,
                 availability_message: msg,
                 family,
                 image_width,
@@ -535,6 +548,7 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
             compatible_formats: Vec::new(),
             batch_actions: Vec::new(),
             tool_actions: Vec::new(),
+            groups: Vec::new(),
             availability_message: PolicyError::InvalidBatchCount.to_string(),
             family: None,
             image_width: None,
@@ -545,6 +559,7 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
             compatible_formats: Vec::new(),
             batch_actions: Vec::new(),
             tool_actions: Vec::new(),
+            groups: Vec::new(),
             availability_message: err.to_string(),
             family: None,
             image_width: None,
@@ -703,6 +718,7 @@ pub fn present_wheel_at(
             compatible_formats: Vec::new(),
             batch_actions: Vec::new(),
             tool_actions: Vec::new(),
+            groups: Vec::new(),
             availability_message: "Drop local files here".to_string(),
             family: None,
             image_width: None,
@@ -737,6 +753,7 @@ pub fn present_wheel_at(
         compatible_formats: inspected.compatible_formats,
         batch_actions: inspected.batch_actions,
         tool_actions: inspected.tool_actions,
+        groups: inspected.groups,
         origin_x,
         origin_y,
         availability_message: inspected.availability_message,
@@ -889,7 +906,7 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn inspect_paths_validates_local_files_and_rejects_directories() {
+    fn inspect_paths_validates_local_files_and_offers_zip_for_a_lone_folder() {
         let dir = tempdir().unwrap();
         let prefs = AppPreferences::default();
 
@@ -906,9 +923,10 @@ mod tests {
         assert_eq!(res.family, Some(FormatFamily::Image));
         assert!(res.availability_message.is_empty());
 
+        // A lone folder is archivable: the wheel offers ZIP next to the folder, no refusal.
         let dir_res = inspect_paths_with_prefs(&[dir.path().to_string_lossy().into_owned()], &prefs);
-        assert!(dir_res.compatible_formats.is_empty());
-        assert!(dir_res.availability_message.contains("Directories cannot be converted"));
+        assert_eq!(dir_res.compatible_formats, vec!["ZIP".to_string()]);
+        assert!(dir_res.availability_message.is_empty());
     }
 
     fn empty_payload() -> WheelStatePayload {
@@ -920,6 +938,7 @@ mod tests {
             compatible_formats: Vec::new(),
             batch_actions: Vec::new(),
             tool_actions: Vec::new(),
+            groups: Vec::new(),
             origin_x: 220.0,
             origin_y: 220.0,
             availability_message: "Drop local files here".to_string(),

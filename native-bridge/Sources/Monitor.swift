@@ -1159,6 +1159,8 @@ final class MonitorController {
     private var dragKeyConsumed = false
     private var rawToggleKeyConsumed = false
     private var faceToggleKeyConsumed = false
+    private var mergeSizeKeyConsumed = false
+    private var groupKeyConsumed = false
     private var spaceToggleKeyConsumed = false
     private var settingsShortcutConsumed = false
     private var mouseTriggerHeld = false
@@ -1304,6 +1306,8 @@ final class MonitorController {
                             self.dragWheelTriggeredForDrag = false
                             self.rawToggleKeyConsumed = false
                             self.faceToggleKeyConsumed = false
+                            self.mergeSizeKeyConsumed = false
+                            self.groupKeyConsumed = false
                             self.spaceToggleKeyConsumed = false
                             self.settingsShortcutConsumed = false
                             self.lastEmittedX = -9999
@@ -1509,6 +1513,9 @@ final class MonitorController {
         var seen = Set<String>()
         var result: [String] = []
         result.reserveCapacity(candidateURLs.count)
+        // A plain folder is only convertible when it is the whole drag: FLIP archives it next to
+        // itself. Folders mixed with files stay out (the policy refuses directories in a batch).
+        var deferredFolders: [String] = []
 
         for url in candidateURLs {
             let nsURL = url as NSURL
@@ -1533,16 +1540,22 @@ final class MonitorController {
             let isDir = rv?.isDirectory ?? false
             let isPkg = (rv?.isPackage ?? false) || NSWorkspace.shared.isFilePackage(atPath: path)
             let ext = resolvedURL.pathExtension.lowercased()
+            let stdPath = (path as NSString).standardizingPath
             if isDir && !(isPkg && ["pages", "numbers", "key"].contains(ext)) {
+                if seen.insert(stdPath).inserted && !deferredFolders.contains(stdPath) {
+                    deferredFolders.append(stdPath)
+                }
                 continue
             }
-            let stdPath = (path as NSString).standardizingPath
             if seen.insert(stdPath).inserted {
                 result.append(stdPath)
             }
             if result.count > 128 {
                 return []
             }
+        }
+        if result.isEmpty && deferredFolders.count == 1 {
+            return deferredFolders
         }
         return result
     }
@@ -1639,6 +1652,8 @@ final class MonitorController {
         dragKeyConsumed = false
         rawToggleKeyConsumed = false
         faceToggleKeyConsumed = false
+        mergeSizeKeyConsumed = false
+        groupKeyConsumed = false
         spaceToggleKeyConsumed = false
         settingsShortcutConsumed = false
         mouseTriggerHeld = false
@@ -1907,6 +1922,46 @@ final class MonitorController {
             }
         }
 
+        // A (keyCode 0) cycles the MERGE_PDF page size, like R toggles Raw and T switches faces.
+        if (dragModifierOnly != nil || dragKeyCode != 0) && keyCode == 0 {
+            let disallowedMods: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
+            if type == .keyDown {
+                if !isRepeat {
+                    if wheelOpen && flags.intersection(disallowedMods).isEmpty {
+                        mergeSizeKeyConsumed = true
+                        writeJSON(["event": "cycle_merge_size"])
+                        return nil
+                    }
+                    mergeSizeKeyConsumed = false
+                } else if mergeSizeKeyConsumed {
+                    return nil
+                }
+            } else if type == .keyUp && mergeSizeKeyConsumed {
+                mergeSizeKeyConsumed = false
+                return nil
+            }
+        }
+
+        // G (keyCode 5) toggles the Group-by-type face of a mixed selection, like A/T above.
+        if (dragModifierOnly != nil || dragKeyCode != 0) && keyCode == 5 {
+            let disallowedMods: CGEventFlags = [.maskCommand, .maskAlternate, .maskControl]
+            if type == .keyDown {
+                if !isRepeat {
+                    if wheelOpen && flags.intersection(disallowedMods).isEmpty {
+                        groupKeyConsumed = true
+                        writeJSON(["event": "toggle_group"])
+                        return nil
+                    }
+                    groupKeyConsumed = false
+                } else if groupKeyConsumed {
+                    return nil
+                }
+            } else if type == .keyUp && groupKeyConsumed {
+                groupKeyConsumed = false
+                return nil
+            }
+        }
+
         // Cmd+, (keyCode 43) opens FLIP Settings when the wheel is open.
         if keyCode == 43 {
             if type == .keyDown {
@@ -2057,6 +2112,22 @@ final class MonitorController {
             let modFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             if modFlags.intersection([.command, .option, .control]).isEmpty {
                 writeJSON(["event": "toggle_face"])
+                return
+            }
+        }
+
+        if event.type == .keyDown && !event.isARepeat && event.keyCode == 0 && wheelOpen && (dragModifierOnly != nil || dragKeyCode != 0) {
+            let modFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if modFlags.intersection([.command, .option, .control]).isEmpty {
+                writeJSON(["event": "cycle_merge_size"])
+                return
+            }
+        }
+
+        if event.type == .keyDown && !event.isARepeat && event.keyCode == 5 && wheelOpen && (dragModifierOnly != nil || dragKeyCode != 0) {
+            let modFlags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if modFlags.intersection([.command, .option, .control]).isEmpty {
+                writeJSON(["event": "toggle_group"])
                 return
             }
         }

@@ -213,6 +213,10 @@ export const UI_ICONS = {
     `<g ${STROKE_ATTRS}><path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/><path d="M4 4l16 16"/></g>`,
     18,
   ),
+  stripMetadataPdf: svg(
+    `<g ${STROKE_ATTRS}><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/><path d="M9 9h6M9 13h6M9 17h4"/></g>`,
+    18,
+  ),
   redact: svg(
     `<g ${STROKE_ATTRS}><rect x="4" y="3" width="16" height="18" rx="3"/><rect x="7.5" y="7.5" width="9" height="2.2" rx="1.1" fill="currentColor" stroke="none"/><rect x="7.5" y="11.5" width="6" height="2.2" rx="1.1" fill="currentColor" stroke="none"/><rect x="7.5" y="15.5" width="8" height="2.2" rx="1.1" fill="currentColor" stroke="none"/></g>`,
     18,
@@ -322,6 +326,13 @@ export function getFormatMeta(format: string, lang = "en"): FormatMeta {
         title: t(lang, "wheel.actionOptimizePdf"),
         accent: "#FF9F0A",
         iconSvg: UI_ICONS.optimizePdf,
+      };
+    case "STRIP_METADATA":
+      return {
+        shortLabel: "No meta",
+        title: t(lang, "wheel.actionStripMetadata"),
+        accent: "#FF9F0A",
+        iconSvg: UI_ICONS.stripMetadataPdf,
       };
     case "PDFA":
       return {

@@ -19,6 +19,10 @@ import {
   getSectorAtPoint,
   getSectorCenter,
   moveFormatToIndex,
+  mergePageSizeFlags,
+  MERGE_PAGE_SIZE_CYCLE,
+  nextMergePageSizeOption,
+  normalizeMergePageSizeOption,
   orderFormats,
   paginateWheelItems,
   polarToCartesian,
@@ -262,7 +266,7 @@ describe("router and IPC policy/escaping helpers", () => {
     expect(resolveRoute("#unknown")).toBe("settings");
   });
 
-  test("inspectFilesLocally enforces batch intersection, ZIP/UNZIP, REMOVE_BG, and OPTIMIZE_PDF", () => {
+  test("inspectFilesLocally enforces batch intersection, ZIP/UNZIP, REMOVE_BG, OPTIMIZE_PDF, and STRIP_METADATA", () => {
     const imgs = inspectFilesLocally(["/tmp/a.png", "/tmp/b.webp"]);
     expect(imgs.compatibleFormats).toContain("JPG");
     expect(imgs.compatibleFormats).toContain("ICO");
@@ -278,6 +282,7 @@ describe("router and IPC policy/escaping helpers", () => {
 
     const pdfs = inspectFilesLocally(["/tmp/a.pdf", "/tmp/b.pdf"]);
     expect(pdfs.compatibleFormats).toContain("OPTIMIZE_PDF");
+    expect(pdfs.compatibleFormats).toContain("STRIP_METADATA");
     expect(pdfs.batchActions).toEqual(["MERGE_PDF", "ZIP"]);
 
     const mixed = inspectFilesLocally(["/tmp/a.png", "/tmp/b.mp3"]);
@@ -292,6 +297,52 @@ describe("router and IPC policy/escaping helpers", () => {
 
     const singleOther = inspectFilesLocally(["/tmp/notes.bin"]);
     expect(singleOther.compatibleFormats).toEqual(["ZIP"]);
+  });
+
+  test("inspectFilesLocally groups a mixed selection by file type with per-group targets", () => {
+    const mixedGroups = inspectFilesLocally([
+      "/tmp/a.png",
+      "/tmp/b.jpg",
+      "/tmp/report.pdf",
+      "/tmp/data.json",
+    ]);
+    // The whole-selection intersection is the shared formats only (TXT here).
+    expect(mixedGroups.compatibleFormats).toEqual(["TXT"]);
+    expect(mixedGroups.groups?.length).toBe(3);
+
+    const images = mixedGroups.groups?.[0];
+    expect(images?.family).toBe("image");
+    expect(images?.count).toBe(2);
+    expect(images?.extensions).toEqual(["jpg", "png"]);
+    // Each file drops its own format, so JPG (from the .jpg) and PNG are both absent.
+    expect(images?.targets).toContain("WEBP");
+    expect(images?.targets).toContain("ICO");
+    expect(images?.targets).not.toContain("PNG");
+    expect(images?.targets).not.toContain("JPG");
+    expect(images?.targets).not.toContain("OPTIMIZE_PDF");
+
+    const pdf = mixedGroups.groups?.[1];
+    expect(pdf?.family).toBe("pdf");
+    expect(pdf?.count).toBe(1);
+    expect(pdf?.extensions).toEqual(["pdf"]);
+    expect(pdf?.targets).toContain("OPTIMIZE_PDF");
+    expect(pdf?.targets).toContain("PNG");
+
+    const data = mixedGroups.groups?.[2];
+    expect(data?.family).toBe("data");
+    expect(data?.count).toBe(1);
+    expect(data?.targets).toContain("YAML");
+    expect(data?.targets).not.toContain("JSON");
+
+    // Homogeneous selections stay a single group; unknown extensions form "Other".
+    const homogeneous = inspectFilesLocally(["/tmp/a.png", "/tmp/b.webp"]);
+    expect(homogeneous.groups?.length).toBe(1);
+    expect(homogeneous.groups?.[0]?.count).toBe(2);
+
+    const withUnknown = inspectFilesLocally(["/tmp/a.png", "/tmp/mystery.xyz"]);
+    expect(withUnknown.groups?.length).toBe(2);
+    expect(withUnknown.groups?.[1]?.family).toBe(null);
+    expect(withUnknown.groups?.[1]?.label).toBe("Other");
   });
 
   test("escapeHtml escapes special HTML characters safely", () => {
@@ -468,5 +519,50 @@ describe("VoiceOver live announcement formatters", () => {
         createdLabel: "notes.md",
       }),
     ).toBe("Created notes.md.");
+  });
+});
+
+describe("MERGE_PDF page-size cycle", () => {
+  test("nextMergePageSizeOption cycles ORIGINAL -> A4/A3 portrait/landscape -> ORIGINAL", () => {
+    expect(MERGE_PAGE_SIZE_CYCLE).toEqual([
+      "ORIGINAL",
+      "A4_PORTRAIT",
+      "A4_LANDSCAPE",
+      "A3_PORTRAIT",
+      "A3_LANDSCAPE",
+    ]);
+    expect(nextMergePageSizeOption("ORIGINAL")).toBe("A4_PORTRAIT");
+    expect(nextMergePageSizeOption("A4_PORTRAIT")).toBe("A4_LANDSCAPE");
+    expect(nextMergePageSizeOption("A4_LANDSCAPE")).toBe("A3_PORTRAIT");
+    expect(nextMergePageSizeOption("A3_PORTRAIT")).toBe("A3_LANDSCAPE");
+    expect(nextMergePageSizeOption("A3_LANDSCAPE")).toBe("ORIGINAL");
+    expect(nextMergePageSizeOption(null)).toBe("ORIGINAL");
+    expect(nextMergePageSizeOption("bogus")).toBe("ORIGINAL");
+  });
+
+  test("mergePageSizeFlags maps to bridge flags with ORIGINAL as the default", () => {
+    expect(normalizeMergePageSizeOption("a4_landscape")).toBe("A4_LANDSCAPE");
+    expect(normalizeMergePageSizeOption("  ")).toBe("ORIGINAL");
+    expect(normalizeMergePageSizeOption(undefined)).toBe("ORIGINAL");
+    expect(mergePageSizeFlags("ORIGINAL")).toEqual({
+      pageSize: "original",
+      orientation: "portrait",
+    });
+    expect(mergePageSizeFlags("A4_PORTRAIT")).toEqual({
+      pageSize: "a4",
+      orientation: "portrait",
+    });
+    expect(mergePageSizeFlags("A4_LANDSCAPE")).toEqual({
+      pageSize: "a4",
+      orientation: "landscape",
+    });
+    expect(mergePageSizeFlags("A3_PORTRAIT")).toEqual({
+      pageSize: "a3",
+      orientation: "portrait",
+    });
+    expect(mergePageSizeFlags("A3_LANDSCAPE")).toEqual({
+      pageSize: "a3",
+      orientation: "landscape",
+    });
   });
 });

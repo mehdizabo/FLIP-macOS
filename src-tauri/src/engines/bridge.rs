@@ -70,6 +70,82 @@ pub struct ThumbnailResult {
     pub error: Option<String>,
 }
 
+/// Smallest peak-bucket count accepted for an audio waveform preview.
+pub const AUDIO_PEAKS_MIN_BUCKETS: u32 = 1;
+/// Largest peak-bucket count accepted for an audio waveform preview.
+pub const AUDIO_PEAKS_MAX_BUCKETS: u32 = 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPeaksResult {
+    pub ok: bool,
+    pub peaks: Vec<f64>,
+    #[serde(rename = "durationSeconds", alias = "duration_seconds")]
+    pub duration_seconds: f64,
+    pub buckets: u32,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+pub fn clamp_audio_peaks_buckets(buckets: u32) -> u32 {
+    buckets.clamp(AUDIO_PEAKS_MIN_BUCKETS, AUDIO_PEAKS_MAX_BUCKETS)
+}
+
+/// Validates a bridge `audio-peaks` payload: peaks must be a non-empty array of finite
+/// numbers (each clamped into 0...1) and the duration finite and non-negative.
+pub fn parse_audio_peaks(value: &Value) -> Result<AudioPeaksResult, BridgeError> {
+    if value.get("ok").and_then(|v| v.as_bool()) == Some(false) {
+        let msg = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("audio-peaks failed")
+            .to_string();
+        return Err(BridgeError::InvalidOutput(msg));
+    }
+    let raw_peaks = value
+        .get("peaks")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| BridgeError::InvalidOutput("Missing peaks array".into()))?;
+    if raw_peaks.is_empty() {
+        return Err(BridgeError::InvalidOutput("Empty peaks array".into()));
+    }
+    if raw_peaks.len() > AUDIO_PEAKS_MAX_BUCKETS as usize {
+        return Err(BridgeError::InvalidOutput(
+            "Too many peaks".into(),
+        ));
+    }
+    let mut peaks = Vec::with_capacity(raw_peaks.len());
+    for item in raw_peaks {
+        let peak = item
+            .as_f64()
+            .ok_or_else(|| BridgeError::InvalidOutput("Peak is not a finite number".into()))?;
+        if !peak.is_finite() {
+            return Err(BridgeError::InvalidOutput(
+                "Peak is not a finite number".into(),
+            ));
+        }
+        peaks.push(peak.clamp(0.0, 1.0));
+    }
+    let duration_seconds = value
+        .get("duration_seconds")
+        .or_else(|| value.get("durationSeconds"))
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| BridgeError::InvalidOutput("Missing duration_seconds".into()))?;
+    if !duration_seconds.is_finite() || duration_seconds < 0.0 {
+        return Err(BridgeError::InvalidOutput(
+            "Invalid duration_seconds".into(),
+        ));
+    }
+    let buckets = peaks.len() as u32;
+    Ok(AudioPeaksResult {
+        ok: true,
+        peaks,
+        duration_seconds,
+        buckets,
+        error: None,
+    })
+}
+
 /// Repository checkout (`src-tauri/`) used as a development-only fallback for the bridge and the
 /// tick sound. It is `None` in release builds, so a shipped binary neither embeds the build
 /// machine's absolute path nor consults a working copy; unbundled release runs can point at the
@@ -365,6 +441,16 @@ pub fn thumbnail(path: &Path, size: u32) -> Result<ThumbnailResult, BridgeError>
     serde_json::from_value(val).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
 }
 
+pub fn audio_peaks(path: &Path, buckets: u32) -> Result<AudioPeaksResult, BridgeError> {
+    let args = vec![
+        "audio-peaks".to_string(),
+        path.to_string_lossy().into_owned(),
+        clamp_audio_peaks_buckets(buckets).to_string(),
+    ];
+    let val = run_bridge_json(&args, 15, None)?;
+    parse_audio_peaks(&val)
+}
+
 pub fn ocr(
     image_path: &Path,
     out_txt_path: Option<&Path>,
@@ -425,6 +511,19 @@ pub fn optimize_pdf(
 ) -> Result<Value, BridgeError> {
     let args = vec![
         "optimize-pdf".to_string(),
+        input.to_string_lossy().into_owned(),
+        output_pdf.to_string_lossy().into_owned(),
+    ];
+    run_bridge_json(&args, 120, cancel)
+}
+
+pub fn strip_pdf_metadata(
+    input: &Path,
+    output_pdf: &Path,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Value, BridgeError> {
+    let args = vec![
+        "strip-metadata".to_string(),
         input.to_string_lossy().into_owned(),
         output_pdf.to_string_lossy().into_owned(),
     ];
@@ -499,8 +598,20 @@ pub fn convert_pdf_from_images(
 pub fn convert_pdf_merge(
     out_pdf: &Path,
     pdfs: &[PathBuf],
+    page_size: Option<&str>,
+    orientation: Option<&str>,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    let args = build_convert_pdf_merge_args(out_pdf, pdfs, page_size, orientation);
+    run_bridge_json(&args, 90, cancel)
+}
+
+fn build_convert_pdf_merge_args(
+    out_pdf: &Path,
+    pdfs: &[PathBuf],
+    page_size: Option<&str>,
+    orientation: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "convert-pdf".to_string(),
         "merge".to_string(),
@@ -509,7 +620,15 @@ pub fn convert_pdf_merge(
     for pdf in pdfs {
         args.push(pdf.to_string_lossy().into_owned());
     }
-    run_bridge_json(&args, 90, cancel)
+    if let Some(size) = page_size.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--page-size".to_string());
+        args.push(size.to_string());
+    }
+    if let Some(orient) = orientation.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("--orientation".to_string());
+        args.push(orient.to_string());
+    }
+    args
 }
 
 pub fn convert_doc(
@@ -601,6 +720,91 @@ pub fn restore_from_trash(items: &serde_json::Value) -> Result<Value, BridgeErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_peaks_buckets_are_clamped() {
+        assert_eq!(clamp_audio_peaks_buckets(0), 1);
+        assert_eq!(clamp_audio_peaks_buckets(1), 1);
+        assert_eq!(clamp_audio_peaks_buckets(120), 120);
+        assert_eq!(clamp_audio_peaks_buckets(1024), 1024);
+        assert_eq!(clamp_audio_peaks_buckets(999_999), 1024);
+    }
+
+    #[test]
+    fn parse_audio_peaks_clamps_peaks_and_reads_duration() {
+        let value = serde_json::json!({
+            "ok": true,
+            "peaks": [-0.5, 0.25, 1.7],
+            "duration_seconds": 12.5,
+            "buckets": 3,
+        });
+        let result = parse_audio_peaks(&value).expect("valid peaks payload");
+        assert_eq!(result.peaks, vec![0.0, 0.25, 1.0]);
+        assert_eq!(result.duration_seconds, 12.5);
+        assert_eq!(result.buckets, 3);
+    }
+
+    #[test]
+    fn parse_audio_peaks_rejects_empty_and_non_finite_peaks() {
+        let empty = serde_json::json!({"ok": true, "peaks": [], "duration_seconds": 1.0});
+        assert!(parse_audio_peaks(&empty).is_err(), "empty peaks rejected");
+
+        // serde_json turns a NaN f64 into null, which must be rejected as non-finite.
+        let nan = serde_json::json!({"ok": true, "peaks": [f64::NAN], "duration_seconds": 1.0});
+        assert!(parse_audio_peaks(&nan).is_err(), "NaN peak rejected");
+
+        let negative_duration =
+            serde_json::json!({"ok": true, "peaks": [0.5], "duration_seconds": -1.0});
+        assert!(
+            parse_audio_peaks(&negative_duration).is_err(),
+            "negative duration rejected"
+        );
+
+        let failed = serde_json::json!({"ok": false, "error": "boom"});
+        assert!(parse_audio_peaks(&failed).is_err(), "ok:false rejected");
+    }
+
+    #[test]
+    fn convert_pdf_merge_args_keep_current_argv_without_options_and_append_flags_when_set() {
+        let out = Path::new("/tmp/merged.pdf");
+        let pdfs = vec![PathBuf::from("/tmp/a.pdf"), PathBuf::from("/tmp/b.pdf")];
+
+        assert_eq!(
+            build_convert_pdf_merge_args(out, &pdfs, None, None),
+            vec![
+                "convert-pdf",
+                "merge",
+                "/tmp/merged.pdf",
+                "/tmp/a.pdf",
+                "/tmp/b.pdf"
+            ]
+        );
+        assert_eq!(
+            build_convert_pdf_merge_args(out, &pdfs, Some("a4"), Some("landscape")),
+            vec![
+                "convert-pdf",
+                "merge",
+                "/tmp/merged.pdf",
+                "/tmp/a.pdf",
+                "/tmp/b.pdf",
+                "--page-size",
+                "a4",
+                "--orientation",
+                "landscape"
+            ]
+        );
+        // Blank options are treated as absent so callers can pass an unset UI value.
+        assert_eq!(
+            build_convert_pdf_merge_args(out, &pdfs, Some("  "), Some("")),
+            vec![
+                "convert-pdf",
+                "merge",
+                "/tmp/merged.pdf",
+                "/tmp/a.pdf",
+                "/tmp/b.pdf"
+            ]
+        );
+    }
 
     #[test]
     fn poll_delay_starts_short_grows_and_caps_at_the_old_fixed_tick() {

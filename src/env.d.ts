@@ -2,9 +2,11 @@
 
 declare module "bun:test" {
   export function describe(name: string, fn: () => void): void;
-  export function test(name: string, fn: () => void | Promise<void>): void;
-  export function it(name: string, fn: () => void | Promise<void>): void;
+  export function test(name: string, fn: () => void | Promise<void>, timeoutMs?: number): void;
+  export function it(name: string, fn: () => void | Promise<void>, timeoutMs?: number): void;
   export function beforeEach(fn: () => void | Promise<void>): void;
+  /** Per-file default per-test budget, in milliseconds (bun's default is 5 000). */
+  export function setDefaultTimeout(timeoutMs: number): void;
 
   interface Matchers<T> {
     toBe(expected: T): void;

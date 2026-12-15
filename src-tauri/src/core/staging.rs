@@ -81,7 +81,19 @@ impl JobStaging {
         page_suffix: Option<&str>,
         format: &str,
     ) -> Result<PathBuf, StagingError> {
-        let stem = conversion_stem(source);
+        // A directory source keeps its full name as the stem: a folder's output is
+        // `<FolderName>.<ext>` next to it, even when the folder name contains dots.
+        let stem = if source.is_dir() {
+            source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .unwrap_or_else(|| conversion_stem(source))
+        } else {
+            conversion_stem(source)
+        };
         let staged_meta = fs::symlink_metadata(staged)?;
         if staged_meta.file_type().is_symlink() {
             return Err(StagingError::SymlinkRefused(staged.display().to_string()));

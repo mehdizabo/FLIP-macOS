@@ -304,6 +304,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
                 "FB2",
                 "RST",
                 "OPTIMIZE_PDF",
+                "STRIP_METADATA",
             ];
             // PDF/A needs Ghostscript, so it is offered only when the capability is complete.
             if caps.ghostscript {
@@ -377,15 +378,16 @@ pub fn outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<St
         let single = paths[0].as_ref();
         if single.is_dir() {
             let ext = ext_lower(single);
-            if !IWORK_EXTS.contains(&ext.as_str()) {
-                return Vec::new();
+            if IWORK_EXTS.contains(&ext.as_str()) {
+                let same = canonical_format_for_ext(&ext);
+                return targets_for_single_ext(&ext, caps)
+                    .into_iter()
+                    .filter(|t| *t != same)
+                    .map(String::from)
+                    .collect();
             }
-            let same = canonical_format_for_ext(&ext);
-            return targets_for_single_ext(&ext, caps)
-                .into_iter()
-                .filter(|t| *t != same)
-                .map(String::from)
-                .collect();
+            // A plain folder can only be archived, next to the folder itself.
+            return vec!["ZIP".to_string()];
         }
         let ext = ext_lower(single);
         let same = canonical_format_for_ext(&ext);
@@ -429,7 +431,83 @@ pub fn outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<St
     shared.unwrap_or_default()
 }
 
+/// One file-type group of a (possibly mixed) selection: every file of a family, with the
+/// targets that selection of just those files would offer. Serialized to the frontend as
+/// `{ family, label, extensions, count, targets }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileGroup {
+    pub family: Option<FormatFamily>,
+    pub label: String,
+    pub extensions: Vec<String>,
+    pub count: usize,
+    pub targets: Vec<String>,
+}
+
+fn family_group_label(family: Option<FormatFamily>) -> &'static str {
+    match family {
+        Some(FormatFamily::Image) => "Images",
+        Some(FormatFamily::Pdf) => "PDF",
+        Some(FormatFamily::Document) => "Documents",
+        Some(FormatFamily::Data) => "Data",
+        Some(FormatFamily::Audio) => "Audio",
+        Some(FormatFamily::Video) => "Video",
+        Some(FormatFamily::IWork) => "iWork",
+        Some(FormatFamily::Archive) => "Archives",
+        None => "Other",
+    }
+}
+
+/// Groups a selection by file family so a mixed selection can be converted one type at a
+/// time ("Group by type"). One entry per family present, in first-appearance order; files
+/// with an unknown extension form the `None` ("Other") group. Each group's `targets` is
+/// exactly `outputs()` for that group's files alone, so the whole-selection intersection
+/// (`compatible_formats`) is untouched.
+pub fn groups_for_paths<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<FileGroup> {
+    if paths.is_empty() || paths.len() > MAX_BATCH_FILES {
+        return Vec::new();
+    }
+    let mut buckets: Vec<(Option<FormatFamily>, Vec<&Path>)> = Vec::new();
+    for p in paths {
+        let path = p.as_ref();
+        let family = family_for_ext(&ext_lower(path));
+        match buckets.iter_mut().find(|(fam, _)| *fam == family) {
+            Some((_, members)) => members.push(path),
+            None => buckets.push((family, vec![path])),
+        }
+    }
+    buckets
+        .into_iter()
+        .map(|(family, members)| {
+            let targets = outputs(&members, caps);
+            let mut extensions: Vec<String> = Vec::new();
+            for member in &members {
+                let ext = ext_lower(member);
+                if !ext.is_empty() && !extensions.contains(&ext) {
+                    extensions.push(ext);
+                }
+            }
+            extensions.sort();
+            FileGroup {
+                family,
+                label: family_group_label(family).to_string(),
+                extensions,
+                count: members.len(),
+                targets,
+            }
+        })
+        .collect()
+}
+
 pub fn batch_actions<P: AsRef<Path>>(paths: &[P]) -> Vec<String> {
+    // A single folder is offered ZIP as its per-file format (see `outputs`); the ZIP
+    // batch path then archives the whole tree next to the folder.
+    if paths.len() == 1 && paths[0].as_ref().is_dir() {
+        let ext = ext_lower(paths[0].as_ref());
+        if !IWORK_EXTS.contains(&ext.as_str()) {
+            return vec!["ZIP".to_string()];
+        }
+    }
     if paths.len() < 2 || paths.len() > MAX_BATCH_FILES {
         return Vec::new();
     }
@@ -681,8 +759,11 @@ pub fn validate_input_files<P: AsRef<Path>>(paths: &[P]) -> Result<Vec<PathBuf>,
         }
         let ext = ext_lower(p);
         let is_iwork_package = matches!(ext.as_str(), "pages" | "numbers" | "key");
+        // A lone plain folder is a valid input: the engine archives it next to the
+        // folder (ZIP format). Folders in larger selections stay refused, as before.
+        let is_single_folder = paths.len() == 1 && meta.is_dir() && !is_iwork_package;
         if meta.is_dir() {
-            if !is_iwork_package {
+            if !is_iwork_package && !is_single_folder {
                 return Err(PolicyError::DirectoryNotAllowed(p.display().to_string()));
             }
         } else if !meta.is_file() {
@@ -804,12 +885,14 @@ mod tests {
             vec!["ZIP".to_string()]
         );
 
-        // Non-iWork directory triggers explicit availability warning message
+        // A lone folder is archivable: ZIP is offered as its only format.
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("myfolder");
         std::fs::create_dir(&folder).unwrap();
+        assert_eq!(outputs(&[&folder], &caps), vec!["ZIP".to_string()]);
+        assert_eq!(batch_actions(&[&folder]), vec!["ZIP".to_string()]);
         let dir_msg = availability_message(&[&folder], &caps);
-        assert!(dir_msg.contains("Unsupported"), "dir_msg was: {dir_msg}");
+        assert!(dir_msg.is_empty(), "folder archive must be available, got: {dir_msg}");
 
         // Pure intersection: image + mp4 shares GIF on macOS
         assert_eq!(outputs(&["image.png", "video.mp4"], &caps), vec!["GIF".to_string()]);
@@ -856,6 +939,60 @@ mod tests {
         );
 
         assert_eq!(availability_message(&["image.png"], &caps), "");
+    }
+
+    #[test]
+    fn groups_split_a_mixed_selection_by_family() {
+        let caps = EngineCapabilities::native_only();
+        let paths = ["a.png", "b.jpg", "report.pdf", "data.json"];
+        let groups = groups_for_paths(&paths, &caps);
+
+        assert_eq!(groups.len(), 3, "{groups:?}");
+        let images = &groups[0];
+        assert_eq!(images.family, Some(FormatFamily::Image));
+        assert_eq!(images.label, "Images");
+        assert_eq!(images.count, 2);
+        assert_eq!(images.extensions, vec!["jpg".to_string(), "png".to_string()]);
+        // The group's targets are the intersection of the two images alone:
+        // each file drops its own format, so JPG/PNG are absent but WEBP/ICO stay.
+        assert!(images.targets.contains(&"WEBP".to_string()), "{images:?}");
+        assert!(images.targets.contains(&"ICO".to_string()), "{images:?}");
+        assert!(!images.targets.contains(&"PNG".to_string()), "{images:?}");
+        assert!(!images.targets.contains(&"JPG".to_string()), "{images:?}");
+        assert!(!images.targets.contains(&"OPTIMIZE_PDF".to_string()), "{images:?}");
+
+        let pdfs = &groups[1];
+        assert_eq!(pdfs.family, Some(FormatFamily::Pdf));
+        assert_eq!(pdfs.count, 1);
+        assert_eq!(pdfs.extensions, vec!["pdf".to_string()]);
+        assert!(pdfs.targets.contains(&"OPTIMIZE_PDF".to_string()), "{pdfs:?}");
+        assert!(pdfs.targets.contains(&"PNG".to_string()), "{pdfs:?}");
+
+        let data = &groups[2];
+        assert_eq!(data.family, Some(FormatFamily::Data));
+        assert_eq!(data.count, 1);
+        assert_eq!(data.extensions, vec!["json".to_string()]);
+        assert!(data.targets.contains(&"YAML".to_string()), "{data:?}");
+        assert!(!data.targets.contains(&"JSON".to_string()), "{data:?}");
+
+        // The whole-selection intersection is untouched by grouping: images/PDF/data
+        // share only TXT (see the mock-policy test for the same expectation).
+        assert_eq!(outputs(&paths, &caps), vec!["TXT".to_string()]);
+
+        // Unknown extensions land in the trailing "Other" group.
+        let with_unknown = groups_for_paths(&["a.png", "mystery.xyz"], &caps);
+        assert_eq!(with_unknown.len(), 2, "{with_unknown:?}");
+        assert_eq!(with_unknown[1].family, None);
+        assert_eq!(with_unknown[1].label, "Other");
+        assert_eq!(with_unknown[1].count, 1);
+
+        // A homogeneous selection is a single group; empty and over-batch inputs group to nothing.
+        let homogeneous = groups_for_paths(&["a.png", "b.webp"], &caps);
+        assert_eq!(homogeneous.len(), 1, "{homogeneous:?}");
+        assert_eq!(homogeneous[0].count, 2);
+        assert!(groups_for_paths::<&str>(&[], &caps).is_empty());
+        let too_many: Vec<PathBuf> = (0..129).map(|i| PathBuf::from(format!("/tmp/file_{i}.txt"))).collect();
+        assert!(groups_for_paths(&too_many, &caps).is_empty());
     }
 
     #[test]
@@ -1177,10 +1314,12 @@ mod tests {
             "PDFA offered without Ghostscript: {off:?}"
         );
         assert!(on.contains(&"PDFA".to_string()), "PDFA missing with Ghostscript: {on:?}");
-        // It sits right after OPTIMIZE_PDF and changes nothing else.
+        // It sits two slots after OPTIMIZE_PDF (STRIP_METADATA is between them) and changes
+        // nothing else once the new token is set aside.
         let optimize = on.iter().position(|f| f == "OPTIMIZE_PDF").unwrap();
         let pdfa = on.iter().position(|f| f == "PDFA").unwrap();
-        assert_eq!(pdfa, optimize + 1, "on={on:?}");
+        assert_eq!(on[optimize + 1], "STRIP_METADATA", "on={on:?}");
+        assert_eq!(pdfa, optimize + 2, "on={on:?}");
         let mut base = on.clone();
         base.retain(|f| f != "PDFA");
         assert_eq!(base, off, "the other PDF targets changed");
@@ -1227,13 +1366,17 @@ mod tests {
         assert!(two_off.contains(&"OPTIMIZE_PDF".to_string()), "{two_off:?}");
         assert!(!two_off.contains(&"PDFA".to_string()), "{two_off:?}");
 
-        // A PDF and an image: PDF-only tokens are dropped, OPTIMIZE_PDF included. PDFA stays,
+        // A PDF and an image: STRIP_METADATA is now dropped too, OPTIMIZE_PDF included. PDFA stays,
         // because images reach it too through an intermediate PDF.
         let mixed = outputs(&["a.pdf", "photo.jpg"], &with);
         assert!(mixed.contains(&"PDFA".to_string()), "mixed selection missing PDFA: {mixed:?}");
         assert!(
             !mixed.contains(&"OPTIMIZE_PDF".to_string()),
             "mixed selection offered OPTIMIZE_PDF: {mixed:?}"
+        );
+        assert!(
+            !mixed.contains(&"STRIP_METADATA".to_string()),
+            "mixed selection offered STRIP_METADATA: {mixed:?}"
         );
         let mixed_all = outputs(&["a.pdf", "photo.jpg"], &EngineCapabilities::all());
         assert!(mixed_all.contains(&"PDFA".to_string()), "{mixed_all:?}");
@@ -1265,6 +1408,44 @@ mod tests {
     }
 
     #[test]
+    fn strip_metadata_is_offered_for_pdf_only() {
+        for caps in [EngineCapabilities::native_only(), EngineCapabilities::all()] {
+            assert!(outputs(&["report.pdf"], &caps).contains(&"STRIP_METADATA".to_string()));
+            // Several PDFs share the token; a mixed selection drops it (PDF-only).
+            assert!(outputs(&["a.pdf", "b.pdf"], &caps).contains(&"STRIP_METADATA".to_string()));
+            assert!(
+                !outputs(&["a.pdf", "photo.jpg"], &caps).contains(&"STRIP_METADATA".to_string())
+            );
+            for ext in ["png", "jpg", "txt", "docx", "mp3", "mp4", "zip", "json"] {
+                let file = format!("file.{ext}");
+                assert!(
+                    !outputs(&[file.as_str()], &caps).contains(&"STRIP_METADATA".to_string()),
+                    "{file} must never offer STRIP_METADATA"
+                );
+            }
+        }
+        // It sits right after OPTIMIZE_PDF without Ghostscript, and still before PDFA with it.
+        let off = outputs(&["report.pdf"], &EngineCapabilities::native_only());
+        let on = outputs(
+            &["report.pdf"],
+            &EngineCapabilities {
+                ghostscript: true,
+                ..Default::default()
+            },
+        );
+        let strip_off = off.iter().position(|f| f == "STRIP_METADATA").unwrap();
+        let optimize_off = off.iter().position(|f| f == "OPTIMIZE_PDF").unwrap();
+        assert_eq!(strip_off, optimize_off + 1, "off={off:?}");
+        let strip_on = on.iter().position(|f| f == "STRIP_METADATA").unwrap();
+        let pdfa_on = on.iter().position(|f| f == "PDFA").unwrap();
+        assert_eq!(pdfa_on, strip_on + 1, "on={on:?}");
+        // With Ghostscript the only change over the native-only list is PDFA itself.
+        let mut base = on.clone();
+        base.retain(|f| f != "PDFA");
+        assert_eq!(base, off, "the other PDF targets changed");
+    }
+
+    #[test]
     fn batch_bounds_and_symlinks_rejected() {
         let caps = EngineCapabilities::all();
         let empty: Vec<&str> = Vec::new();
@@ -1293,8 +1474,11 @@ mod tests {
             validate_input_files(&[&link]),
             Err(PolicyError::SymlinkRefused(_))
         ));
+        // A lone folder validates (it is archived as ZIP); a folder inside a larger
+        // selection is still refused.
+        assert_eq!(validate_input_files(&[dir.path()]).unwrap(), vec![dir.path().to_path_buf()]);
         assert!(matches!(
-            validate_input_files(&[dir.path()]),
+            validate_input_files(&[&real, dir.path()]),
             Err(PolicyError::DirectoryNotAllowed(_))
         ));
         assert_eq!(validate_input_files(&[&real]).unwrap(), vec![real]);

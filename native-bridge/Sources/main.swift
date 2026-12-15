@@ -11,6 +11,7 @@ func printUsage() {
       clipboard-save <output-path>
       permissions [--prompt-ax] [--open-ax] [--open-automation] [--open-input-monitoring]
       thumbnail <path> [size]
+      audio-peaks <path> [buckets]
       ocr <image-path> [out-txt-path]
       ocr-boxes <image-path>
       convert-pdf render <pdf> <out-dir> <format> [dpi]
@@ -21,6 +22,7 @@ func printUsage() {
       convert-image <input> <format> <output> [quality] [preserve-exif:true|false] [strip-gps:true|false]
       remove-bg <input-image> <output-png>
       optimize-pdf <input-pdf> <output-pdf>
+      strip-metadata <input-pdf> <output-pdf>
       pdf-printable <input-pdf> <output-pdf>
       pdfa-inspect <pdf>
       convert-av <input> <format> <output>
@@ -118,6 +120,15 @@ func runCLI() {
         writeJSON(res)
         if (res["ok"] as? Bool) != true { exit(1) }
 
+    case "audio-peaks":
+        guard args.count >= 2 else { failExit("audio-peaks requires <path> [buckets]") }
+        let buckets = args.count >= 3 ? (Int(args[2]) ?? 120) : 120
+        do {
+            writeJSON(try MediaAndDocs.audioPeaks(path: args[1], buckets: buckets))
+        } catch {
+            failExit(error.localizedDescription)
+        }
+
     case "ocr":
         guard args.count >= 2 else { failExit("ocr requires <image-path> [out-txt-path]") }
         do {
@@ -151,8 +162,27 @@ func runCLI() {
                 guard args.count >= 4 else { failExit("convert-pdf from-images <out-pdf> <img1>...") }
                 writeJSON(try MediaAndDocs.imagesToPDF(outPdfPath: args[2], imagePaths: Array(args.dropFirst(3))))
             case "merge":
-                guard args.count >= 4 else { failExit("convert-pdf merge <out-pdf> <pdf1> <pdf2>...") }
-                writeJSON(try MediaAndDocs.mergePDFs(outPdfPath: args[2], pdfPaths: Array(args.dropFirst(3))))
+                guard args.count >= 4 else { failExit("convert-pdf merge <out-pdf> <pdf1> <pdf2>... [--page-size original|a4|a3] [--orientation portrait|landscape]") }
+                var pageSize = "original"
+                if let idx = args.firstIndex(of: "--page-size"), idx + 1 < args.count {
+                    pageSize = args[idx + 1]
+                }
+                var orientation = "portrait"
+                if let idx = args.firstIndex(of: "--orientation"), idx + 1 < args.count {
+                    orientation = args[idx + 1]
+                }
+                let flags: Set<String> = ["--page-size", "--orientation"]
+                var mergePaths: [String] = []
+                var rest = Array(args.dropFirst(3))
+                while !rest.isEmpty {
+                    if flags.contains(rest[0]) {
+                        rest.removeFirst(2)
+                    } else {
+                        mergePaths.append(rest.removeFirst())
+                    }
+                }
+                guard !mergePaths.isEmpty else { failExit("convert-pdf merge <out-pdf> <pdf1> <pdf2>... [--page-size original|a4|a3] [--orientation portrait|landscape]") }
+                writeJSON(try MediaAndDocs.mergePDFs(outPdfPath: args[2], pdfPaths: mergePaths, pageSize: pageSize, orientation: orientation))
             default:
                 failExit("Unknown convert-pdf submode: \(sub)")
             }
@@ -202,6 +232,14 @@ func runCLI() {
         guard args.count >= 3 else { failExit("optimize-pdf <input-pdf> <output-pdf>") }
         do {
             writeJSON(try MediaAndDocs.optimizePDF(inputPath: args[1], outputPath: args[2]))
+        } catch {
+            failExit(error.localizedDescription)
+        }
+
+    case "strip-metadata":
+        guard args.count >= 3 else { failExit("strip-metadata <input-pdf> <output-pdf>") }
+        do {
+            writeJSON(try MediaAndDocs.stripPDFMetadata(inputPath: args[1], outputPath: args[2]))
         } catch {
             failExit(error.localizedDescription)
         }

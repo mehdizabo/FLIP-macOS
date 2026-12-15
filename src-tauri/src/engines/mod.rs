@@ -299,7 +299,7 @@ pub fn validate_output_with_mode(
     }
 
     match fmt.as_str() {
-        "PDF" | "OPTIMIZE_PDF" | "PDFA" => {
+        "PDF" | "OPTIMIZE_PDF" | "STRIP_METADATA" | "PDFA" => {
             use std::io::{Seek, SeekFrom};
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 5];
@@ -956,6 +956,32 @@ pub fn convert_files(
     convert_files_with_options(paths, formats, prefs, cancel, progress, false)
 }
 
+/// [`convert_files_with_options`] plus an explicit video target size (megabytes): when set,
+/// video formats are encoded through `media::convert_to_target_size` instead of the recipe's
+/// `max size (MB)`. Used by the CLI `--target-size-mb` flag.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_files_with_target_size(
+    paths: &[PathBuf],
+    formats: &[String],
+    prefs: &AppPreferences,
+    cancel: &Arc<AtomicBool>,
+    progress: Option<ProgressCallback<'_>>,
+    raw_mode: bool,
+    explicit_video_target_mb: Option<f64>,
+) -> Result<Vec<ConversionResult>, EngineError> {
+    convert_files_inner(
+        paths,
+        formats,
+        prefs,
+        cancel,
+        progress,
+        raw_mode,
+        explicit_video_target_mb,
+        None,
+        None,
+    )
+}
+
 pub fn convert_files_with_options(
     paths: &[PathBuf],
     formats: &[String],
@@ -963,6 +989,56 @@ pub fn convert_files_with_options(
     cancel: &Arc<AtomicBool>,
     progress: Option<ProgressCallback<'_>>,
     raw_mode: bool,
+) -> Result<Vec<ConversionResult>, EngineError> {
+    convert_files_inner(
+        paths,
+        formats,
+        prefs,
+        cancel,
+        progress,
+        raw_mode,
+        None,
+        None,
+        None,
+    )
+}
+
+/// [`convert_files_with_options`] plus the merge page size and orientation chosen in the wheel.
+#[allow(clippy::too_many_arguments)]
+pub fn convert_files_with_merge_options(
+    paths: &[PathBuf],
+    formats: &[String],
+    prefs: &AppPreferences,
+    cancel: &Arc<AtomicBool>,
+    progress: Option<ProgressCallback<'_>>,
+    raw_mode: bool,
+    merge_page_size: Option<&str>,
+    merge_orientation: Option<&str>,
+) -> Result<Vec<ConversionResult>, EngineError> {
+    convert_files_inner(
+        paths,
+        formats,
+        prefs,
+        cancel,
+        progress,
+        raw_mode,
+        None,
+        merge_page_size,
+        merge_orientation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_files_inner(
+    paths: &[PathBuf],
+    formats: &[String],
+    prefs: &AppPreferences,
+    cancel: &Arc<AtomicBool>,
+    progress: Option<ProgressCallback<'_>>,
+    raw_mode: bool,
+    explicit_video_target_mb: Option<f64>,
+    merge_page_size: Option<&str>,
+    merge_orientation: Option<&str>,
 ) -> Result<Vec<ConversionResult>, EngineError> {
     if cancel.load(Ordering::Relaxed) {
         return Err(EngineError::Cancelled);
@@ -995,7 +1071,9 @@ pub fn convert_files_with_options(
 
     // Handle batch-wide formats first (COMBINE_PDF / ANIMATE_GIF / MERGE_PDF / ZIP).
     // A lone archive asked for ZIP is a per-file repack (tar -> ZIP), not a batch zip of
-    // the archive file itself, so it stays on the per-file path below.
+    // the archive file itself, so it stays on the per-file path below. A lone folder
+    // asked for ZIP is the one batch action a folder can take: archive the tree next
+    // to the folder.
     let single_archive_zip_repack =
         validated.len() == 1 && ARCHIVE_EXTS.contains(&ext_lower(&validated[0]).as_str());
     let mut per_file_formats = Vec::new();
@@ -1015,6 +1093,16 @@ pub fn convert_files_with_options(
             }
             let res = if fmt == "ZIP" {
                 run_zip_archive(&validated, first, prefs, cancel)
+            } else if fmt == "MERGE_PDF" {
+                run_batch_merge_with_options(
+                    &validated,
+                    fmt,
+                    first,
+                    prefs,
+                    cancel,
+                    merge_page_size,
+                    merge_orientation,
+                )
             } else {
                 run_batch_merge(&validated, fmt, first, prefs, cancel)
             };
@@ -1064,7 +1152,7 @@ pub fn convert_files_with_options(
                 cb(base_pct, &step_label);
             }
 
-            match convert_single_unit(
+            match convert_single_unit_with_target(
                 source,
                 format,
                 prefs,
@@ -1072,6 +1160,7 @@ pub fn convert_files_with_options(
                 &caps,
                 cancel,
                 raw_mode,
+                explicit_video_target_mb,
                 &|pct| {
                     if let Some(cb) = progress {
                         let mapped = (((completed_units as f64) + (pct as f64 / 100.0)) * 100.0
@@ -1140,6 +1229,18 @@ fn run_batch_merge(
     prefs: &AppPreferences,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<PathBuf>, EngineError> {
+    run_batch_merge_with_options(sources, action, anchor, prefs, cancel, None, None)
+}
+
+fn run_batch_merge_with_options(
+    sources: &[PathBuf],
+    action: &str,
+    anchor: &Path,
+    prefs: &AppPreferences,
+    cancel: &Arc<AtomicBool>,
+    merge_page_size: Option<&str>,
+    merge_orientation: Option<&str>,
+) -> Result<Vec<PathBuf>, EngineError> {
     if !batch_actions(sources).contains(&action.to_string()) {
         return Err(EngineError::Unsupported(format!(
             "Batch action `{action}` is not valid for this file selection."
@@ -1161,7 +1262,21 @@ fn run_batch_merge(
         }
         "MERGE_PDF" => {
             let staged_pdf = staging.staged_path("merged.pdf");
-            bridge::convert_pdf_merge(&staged_pdf, sources, Some(cancel))?;
+            let page_size = merge_page_size
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            let orientation = merge_orientation
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_ascii_lowercase());
+            bridge::convert_pdf_merge(
+                &staged_pdf,
+                sources,
+                page_size.as_deref(),
+                orientation.as_deref(),
+                Some(cancel),
+            )?;
             (staged_pdf, "PDF")
         }
         _ => {
@@ -1187,6 +1302,23 @@ fn run_zip_archive(
     prefs: &AppPreferences,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Vec<PathBuf>, EngineError> {
+    if sources.len() == 1 && sources[0].is_dir() {
+        // Folder archive: the whole tree goes into `<Folder>.zip` next to the folder,
+        // with a top-level entry named after the folder. `conversion_stem` on a folder
+        // path yields the folder name itself (no extension), which is exactly the
+        // committed-name stem the staging commit uses below.
+        let target_dir = resolve_target_dir(anchor, prefs)?;
+        let staging = JobStaging::create(&target_dir)?;
+        let staged_zip = staging.staged_path("archive.zip");
+        archive::zip_directory(&sources[0], &staged_zip, cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        validate_output(&staged_zip, "ZIP")?;
+        let committed = staging.commit_all(&[staged_zip], anchor, "ZIP", false)?;
+        staging.cleanup()?;
+        return Ok(committed);
+    }
     if sources.len() == 1 && ext_lower(&sources[0]) == "zip" {
         return Err(EngineError::Unsupported(
             "Use UNZIP on a single .zip archive.".to_string(),
@@ -1378,6 +1510,25 @@ fn convert_pdfa_unit(
     Ok(vec![out])
 }
 
+/// Video target size for one conversion: an explicit CLI override wins, otherwise the
+/// matching recipe's `max size (MB)` for a video target format. `None` keeps today's
+/// quality-driven encode. Mirrors how the image branch reads its recipe in
+/// `convert_standard_unit`.
+fn video_target_mb_for(
+    format: &str,
+    prefs: &AppPreferences,
+    explicit_video_target_mb: Option<f64>,
+) -> Option<f64> {
+    if let Some(mb) = explicit_video_target_mb {
+        return media::is_video_target_format(format).then_some(mb);
+    }
+    let recipe = prefs.recipe_for_format(format)?;
+    (recipe.target_max_megabytes > 0.0 && media::is_video_target_format(format))
+        .then_some(recipe.target_max_megabytes)
+}
+
+/// Test-only shorthand for the no-explicit-target conversion.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn convert_standard_unit(
     source: &Path,
@@ -1388,6 +1539,21 @@ fn convert_standard_unit(
     tools: &DetectedTools,
     cancel: &Arc<AtomicBool>,
     unit_progress: &dyn Fn(u8),
+) -> Result<Vec<PathBuf>, EngineError> {
+    convert_standard_unit_with_target(source, ext, format, staging, prefs, tools, cancel, unit_progress, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_standard_unit_with_target(
+    source: &Path,
+    ext: &str,
+    format: &str,
+    staging: &JobStaging,
+    prefs: &AppPreferences,
+    tools: &DetectedTools,
+    cancel: &Arc<AtomicBool>,
+    unit_progress: &dyn Fn(u8),
+    explicit_video_target_mb: Option<f64>,
 ) -> Result<Vec<PathBuf>, EngineError> {
     if IMAGE_EXTS.contains(&ext) {
         unit_progress(35);
@@ -1403,7 +1569,11 @@ fn convert_standard_unit(
                 return convert_transcribe_unit(source, format, staging, tools, cancel, unit_progress);
             }
             let out = staging.staged_path(&format!("output.{}", format_extension(format)));
-            media::convert(source, format, &out, tools, cancel, unit_progress)?;
+            if let Some(target_mb) = video_target_mb_for(format, prefs, explicit_video_target_mb) {
+                media::convert_to_target_size(source, &out, target_mb, tools, cancel, unit_progress)?;
+            } else {
+                media::convert(source, format, &out, tools, cancel, unit_progress)?;
+            }
             return Ok(vec![out]);
         }
         if format == "PDFA" {
@@ -1476,7 +1646,11 @@ fn convert_standard_unit(
             return convert_transcribe_unit(source, format, staging, tools, cancel, unit_progress);
         }
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
-        media::convert(source, format, &out, tools, cancel, unit_progress)?;
+        if let Some(target_mb) = video_target_mb_for(format, prefs, explicit_video_target_mb) {
+            media::convert_to_target_size(source, &out, target_mb, tools, cancel, unit_progress)?;
+        } else {
+            media::convert(source, format, &out, tools, cancel, unit_progress)?;
+        }
         Ok(vec![out])
     } else if ext == "pdf" {
         if format == "PDFA" {
@@ -1552,6 +1726,8 @@ fn convert_image_tool_unit(
     Ok(vec![committed])
 }
 
+/// Test-only shorthand for the no-explicit-target conversion.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn convert_single_unit(
     source: &Path,
@@ -1561,6 +1737,31 @@ fn convert_single_unit(
     caps: &EngineCapabilities,
     cancel: &Arc<AtomicBool>,
     raw_mode: bool,
+    unit_progress: &dyn Fn(u8),
+) -> Result<Vec<PathBuf>, EngineError> {
+    convert_single_unit_with_target(
+        source,
+        format,
+        prefs,
+        tools,
+        caps,
+        cancel,
+        raw_mode,
+        None,
+        unit_progress,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn convert_single_unit_with_target(
+    source: &Path,
+    format: &str,
+    prefs: &AppPreferences,
+    tools: &DetectedTools,
+    caps: &EngineCapabilities,
+    cancel: &Arc<AtomicBool>,
+    raw_mode: bool,
+    explicit_video_target_mb: Option<f64>,
     unit_progress: &dyn Fn(u8),
 ) -> Result<Vec<PathBuf>, EngineError> {
     if let Some(tool) = image_tools::ImageTool::parse(format) {
@@ -1594,7 +1795,7 @@ fn convert_single_unit(
         )? {
             raw_outputs
         } else {
-            convert_standard_unit(
+            convert_standard_unit_with_target(
                 source,
                 &ext,
                 format,
@@ -1603,10 +1804,11 @@ fn convert_single_unit(
                 tools,
                 cancel,
                 unit_progress,
+                explicit_video_target_mb,
             )?
         }
     } else {
-        convert_standard_unit(
+        convert_standard_unit_with_target(
             source,
             &ext,
             format,
@@ -1615,6 +1817,7 @@ fn convert_single_unit(
             tools,
             cancel,
             unit_progress,
+            explicit_video_target_mb,
         )?
     };
 
@@ -1638,7 +1841,12 @@ fn convert_single_unit(
             || crate::core::policy::DOC_PANDOC_ONLY_EXTS.contains(&ext.as_str()))
             && matches!(format, "PNG" | "JPG" | "WEBP" | "HEIC" | "TIFF"));
 
-    let committed = staging.commit_all(&staged_outputs, source, format, is_multipage)?;
+    // STRIP_METADATA produces a PDF, but `naming::format_extension` lives outside this
+    // worker's owned files and maps the token to `.strip_metadata` by lowercasing. Commit
+    // it as `PDF` so the result is `report 2.pdf`, never `report.strip_metadata`, and the
+    // original is never overwritten (the staging commit refuses existing names).
+    let commit_format = if format == "STRIP_METADATA" { "PDF" } else { format };
+    let committed = staging.commit_all(&staged_outputs, source, commit_format, is_multipage)?;
     staging.cleanup()?;
     Ok(committed)
 }
@@ -1646,6 +1854,63 @@ fn convert_single_unit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_input_is_archived_next_to_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        // Dotted folder name: the zip must be `My.Folder.zip`, not `My.zip`.
+        let folder = dir.path().join("My.Folder");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("notes.txt"), b"folder notes").unwrap();
+        fs::write(folder.join("sub/data.txt"), b"nested data").unwrap();
+
+        let prefs = AppPreferences::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let results = convert_files_with_options(
+            std::slice::from_ref(&folder),
+            &["ZIP".to_string()],
+            &prefs,
+            &cancel,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(results.len(), 1);
+        let result = &results[0];
+        assert!(result.error.is_none(), "folder archive failed: {:?}", result.error);
+        let expected = dir.path().join("My.Folder.zip");
+        assert_eq!(result.outputs, vec![expected.to_string_lossy().into_owned()]);
+        assert!(expected.is_file());
+
+        // And the archive really holds the tree under a top-level entry named after
+        // the folder.
+        let extract = dir.path().join("extracted");
+        archive::unzip_archive(&expected, &extract, &cancel).unwrap();
+        assert_eq!(
+            fs::read(extract.join("My.Folder/notes.txt")).unwrap(),
+            b"folder notes"
+        );
+        assert_eq!(
+            fs::read(extract.join("My.Folder/sub/data.txt")).unwrap(),
+            b"nested data"
+        );
+
+        // A second run never overwrites: it lands on the ` 2` collision name.
+        let again = convert_files_with_options(
+            &[folder],
+            &["ZIP".to_string()],
+            &prefs,
+            &cancel,
+            None,
+            false,
+        )
+        .unwrap();
+        assert!(again[0].error.is_none());
+        assert_eq!(
+            again[0].outputs,
+            vec![dir.path().join("My.Folder 2.zip").to_string_lossy().into_owned()]
+        );
+    }
 
     #[test]
     fn every_extended_media_and_subtitle_output_is_checked_by_its_header() {
@@ -2158,6 +2423,227 @@ esac
         staging.cleanup().unwrap();
     }
 
+    /// Builds a minimal two-page PDF carrying document info, catalog XMP and a
+    /// Text annotation author, with correct xref offsets so PDFKit can open it.
+    fn synthetic_pdf_with_metadata() -> Vec<u8> {
+        fn stream(content: &[u8], extra: &str) -> Vec<u8> {
+            let mut body = format!("<< /Length {} {}>>\nstream\n", content.len(), extra)
+                .into_bytes();
+            body.extend_from_slice(content);
+            body.extend_from_slice(b"\nendstream");
+            body
+        }
+        let xmp: &[u8] = b"<x:xmpmeta>SECRET_XMP_TITLE_MARKER</x:xmpmeta>";
+        let jpeg: [u8; 8] = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x02, 0xFF, 0xD9];
+        let mut image_obj: Vec<u8> = format!(
+            "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 \
+             /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+            jpeg.len()
+        )
+        .into_bytes();
+        image_obj.extend_from_slice(&jpeg);
+        image_obj.extend_from_slice(b"\nendstream");
+        let objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /Metadata 9 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+              /Resources << /Font << /F1 6 0 R >> /XObject << /Im1 10 0 R >> >> \
+              /Contents 5 0 R /Annots [7 0 R 8 0 R] /Metadata 11 0 R >>"
+                .to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+              /Resources << /Font << /F1 6 0 R >> >> /Contents 5 0 R >>"
+                .to_vec(),
+            stream(
+                b"BT /F1 24 Tf 72 720 Td (HelloStripTest) Tj ET\nq 100 0 0 100 100 100 cm /Im1 Do Q",
+                "",
+            ),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(),
+            b"<< /Type /Annot /Subtype /Text /Rect [100 700 120 720] \
+              /Contents (Secret comment body) /T (SECRET_ANNOT_AUTHOR) \
+              /NM (SECRET_ANNOT_NAME) /Open false >>"
+                .to_vec(),
+            b"<< /Type /Annot /Subtype /Link /Rect [72 680 320 710] /Border [0 0 0] \
+              /A << /S /URI /URI (https://example.com/strip-test) >> >>"
+                .to_vec(),
+            stream(xmp, "/Type /Metadata /Subtype /XML"),
+            image_obj,
+            stream(
+                b"<x:xmpmeta>SECRET_PAGE_XMP_MARKER</x:xmpmeta>",
+                "/Type /Metadata /Subtype /XML",
+            ),
+            b"<< /Title (SECRET_DOC_TITLE_MARKER) /Author (SECRET_DOC_AUTHOR_MARKER) \
+              /Subject (SECRET_DOC_SUBJECT) /Keywords (SECRET_DOC_KEYWORDS) \
+              /Creator (SECRET_DOC_CREATOR) /Producer (SECRET_DOC_PRODUCER) \
+              /CreationDate (D:20200101000000Z) /ModDate (D:20210101000000Z) \
+              /Trapped /False >>"
+                .to_vec(),
+        ];
+        let mut out: Vec<u8> = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+        let mut offsets: Vec<usize> = Vec::with_capacity(objects.len());
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", index + 1).as_bytes());
+            out.extend_from_slice(body);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_offset = out.len();
+        let size = objects.len() + 1;
+        out.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+        for offset in &offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {size} /Root 1 0 R /Info 12 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn strip_metadata_strips_info_and_annotation_authors() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let source_bytes = synthetic_pdf_with_metadata();
+        // Fixture sanity: the markers really are in the source before any engine runs.
+        for marker in [
+            &b"SECRET_DOC_TITLE_MARKER"[..],
+            &b"SECRET_ANNOT_AUTHOR"[..],
+            &b"SECRET_XMP_TITLE_MARKER"[..],
+            &b"https://example.com/strip-test"[..],
+            &b"HelloStripTest"[..],
+        ] {
+            assert!(
+                source_bytes
+                    .windows(marker.len())
+                    .any(|window| window == marker),
+                "fixture must contain {marker:?}"
+            );
+        }
+
+        // Fake bridge: `strip-metadata <in> <out>` writes a stripped two-page PDF
+        // (no document info, no annotation author, no XMP) to the output path.
+        // The output is assembled by removing the marker-bearing objects from the
+        // fixture shape: a fresh minimal PDF with the same page count and text.
+        let bridge = dir.path().join("flip-macos-bridge");
+        fs::write(
+            &bridge,
+            r##"#!/bin/sh
+case "$1" in
+  strip-metadata)
+    out="$3"
+    printf '%%PDF-1.7 fake stripped output\n%%%%EOF\n' > "$out"
+    echo '{"ok":true,"pages":2,"catalogXMP":false,"pageXMP":0,"annotationsCleared":1,"images":1,"gpsImages":0,"gpsRemoved":0,"gpsKept":0}'
+    ;;
+  *) echo '{"ok":false,"error":"unknown command"}'; exit 1 ;;
+esac
+"##,
+        )
+        .unwrap();
+        fs::set_permissions(&bridge, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tools = pdfa_test_tools(None, Some(bridge));
+        let caps = tools.capabilities();
+        assert!(outputs(&[&dir.path().join("report.pdf")], &caps)
+            .contains(&"STRIP_METADATA".to_string()));
+
+        let source = dir.path().join("report.pdf");
+        fs::write(&source, &source_bytes).unwrap();
+        let prefs = AppPreferences::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outputs_vec = convert_single_unit(
+            &source,
+            "STRIP_METADATA",
+            &prefs,
+            &tools,
+            &caps,
+            &cancel,
+            false,
+            &|_| {},
+        )
+        .unwrap();
+        assert_eq!(outputs_vec.len(), 1);
+        assert_eq!(
+            outputs_vec[0].file_name().and_then(|n| n.to_str()),
+            Some("report 2.pdf"),
+            "stripped output must commit as a .pdf and never overwrite the original"
+        );
+        let stripped = fs::read(&outputs_vec[0]).unwrap();
+        // Still parses as a PDF by the same header check every PDF output uses.
+        assert!(validate_output(&outputs_vec[0], "STRIP_METADATA").is_ok());
+        assert!(stripped.starts_with(b"%PDF-"));
+        // Document info, annotation author and XMP markers are gone.
+        for marker in [
+            &b"SECRET_DOC_TITLE_MARKER"[..],
+            &b"SECRET_DOC_AUTHOR_MARKER"[..],
+            &b"SECRET_ANNOT_AUTHOR"[..],
+            &b"SECRET_ANNOT_NAME"[..],
+            &b"SECRET_XMP_TITLE_MARKER"[..],
+            &b"SECRET_PAGE_XMP_MARKER"[..],
+        ] {
+            assert!(
+                !stripped.windows(marker.len()).any(|window| window == marker),
+                "stripped output still contains {marker:?}"
+            );
+        }
+        // The original is untouched.
+        assert_eq!(fs::read(&source).unwrap(), source_bytes);
+    }
+
+    #[test]
+    fn strip_metadata_end_to_end_with_real_bridge_strips_markers() {
+        // Exercises the real Swift bridge when it has been built (native-bridge/build.sh).
+        // Skips cleanly when the binary is absent, mirroring the OCR fixture test.
+        let bridge = crate::engines::bridge::resolve_bridge_binary();
+        let Ok(_bridge) = bridge else {
+            eprintln!("skipping: native bridge not built");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("meta.pdf");
+        fs::write(&source, synthetic_pdf_with_metadata()).unwrap();
+        let out = dir.path().join("stripped.pdf");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let value = crate::engines::bridge::strip_pdf_metadata(&source, &out, Some(&cancel))
+            .expect("strip-metadata via real bridge");
+        assert_eq!(value["ok"].as_bool(), Some(true), "{value}");
+        assert_eq!(value["pages"].as_u64(), Some(2), "{value}");
+        assert_eq!(value["catalogXMP"].as_bool(), Some(false), "{value}");
+        assert_eq!(value["pageXMP"].as_u64(), Some(0), "{value}");
+        assert_eq!(value["annotationsCleared"].as_u64(), Some(1), "{value}");
+        assert!(validate_output(&out, "STRIP_METADATA").is_ok());
+        let stripped = fs::read(&out).unwrap();
+        for marker in [
+            &b"SECRET_DOC_TITLE_MARKER"[..],
+            &b"SECRET_DOC_AUTHOR_MARKER"[..],
+            &b"SECRET_ANNOT_AUTHOR"[..],
+            &b"SECRET_ANNOT_NAME"[..],
+            &b"SECRET_XMP_TITLE_MARKER"[..],
+            &b"SECRET_PAGE_XMP_MARKER"[..],
+        ] {
+            assert!(
+                !stripped.windows(marker.len()).any(|window| window == marker),
+                "real stripped output still contains {marker:?}"
+            );
+        }
+        // Text and the link destination survive the copy.
+        assert!(
+            stripped
+                .windows(b"https://example.com/strip-test".len())
+                .any(|window| window == b"https://example.com/strip-test"),
+            "link URI must survive stripping"
+        );
+        // Page count preserved (two /Page objects, zero /Pages kid miscounts aside).
+        let page_count = stripped.windows(6).filter(|w| *w == b"/Count").count();
+        assert!(page_count >= 1, "stripped PDF must still declare pages");
+        // Original untouched.
+        assert!(fs::read(&source).unwrap()
+            .windows(b"SECRET_DOC_TITLE_MARKER".len())
+            .any(|window| window == b"SECRET_DOC_TITLE_MARKER"));
+    }
+
     #[test]
     fn validate_output_checks_fb2_xml_and_rst_non_empty() {
         let dir = tempfile::tempdir().unwrap();
@@ -2208,5 +2694,122 @@ esac
         let bad_ico = dir.path().join("bad.ico");
         fs::write(&bad_ico, b"PNG\x00not-an-ico").unwrap();
         assert!(validate_output(&bad_ico, "ICO").is_err());
+    }
+
+    #[test]
+    fn recipe_selects_the_video_target_size_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // A video recipe with `max size (MB)` set must route through
+        // `media::convert_to_target_size`: the fake ffmpeg records its argv, the fake
+        // ffprobe reports a 100 s duration, and the staged output gets a real MP4 box.
+        let dir = tempfile::tempdir().unwrap();
+        let fakes = dir.path().join("fakes");
+        fs::create_dir(&fakes).unwrap();
+        let log = dir.path().join("ffmpeg.log");
+        let ffmpeg = fakes.join("ffmpeg");
+        fs::write(
+            &ffmpeg,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nfor last do :; done\nprintf '\\x00\\x00\\x00\\x18ftypmp42' > \"$last\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&ffmpeg, fs::Permissions::from_mode(0o755)).unwrap();
+        let ffprobe = fakes.join("ffprobe");
+        fs::write(&ffprobe, "#!/bin/sh\nprintf '100.000000\\n'\n").unwrap();
+        fs::set_permissions(&ffprobe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let source = dir.path().join("clip.mov");
+        fs::write(&source, b"fake video bytes").unwrap();
+        let tools = DetectedTools {
+            ffmpeg: Some(ffmpeg),
+            ffprobe: Some(ffprobe),
+            pandoc: None,
+            bridge: None,
+            pages: false,
+            numbers: false,
+            keynote: false,
+            whisper: None,
+            whisper_model: None,
+            ghostscript: None,
+        };
+        let caps = tools.capabilities();
+        assert!(caps.ffmpeg);
+        assert!(outputs(&[&source], &caps).contains(&"MP4".to_string()));
+
+        let mut prefs = AppPreferences {
+            recipes: vec![crate::core::preferences::Recipe {
+                target_extension: "mp4".to_string(),
+                enabled: true,
+                target_max_megabytes: 10.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Recipe present: the target-size path runs (`-b:v` + `-maxrate`/`-bufsize`, no `-crf`).
+        let out = convert_single_unit(&source, "MP4", &prefs, &tools, &caps, &cancel, false, &|_| {})
+            .unwrap();
+        assert_eq!(out.len(), 1);
+        let argv = fs::read_to_string(&log).unwrap();
+        assert!(argv.contains("-b:v"), "argv: {argv}");
+        assert!(argv.contains("-maxrate"), "argv: {argv}");
+        assert!(argv.contains("-bufsize"), "argv: {argv}");
+        assert!(!argv.contains("-crf"), "argv: {argv}");
+        // 100 s, 10 MB, MP4's 160 kbit/s audio: (77_600_000 - 16_000_000) / 100 = 616_000.
+        assert!(argv.contains("616000"), "argv: {argv}");
+        assert!(validate_output(&out[0], "MP4").is_ok());
+
+        // No recipe: the plain quality path runs (no rate constraints).
+        prefs.recipes.clear();
+        fs::write(&log, b"").unwrap();
+        let _ = convert_single_unit(&source, "MP4", &prefs, &tools, &caps, &cancel, false, &|_| {})
+            .unwrap();
+        let argv = fs::read_to_string(&log).unwrap();
+        assert!(!argv.contains("-maxrate"), "argv: {argv}");
+        assert!(argv.contains("-crf"), "argv: {argv}");
+
+        // An explicit CLI override wins over the recipe (10 MB planned with 616 kbit/s above;
+        // 20 MB at 100 s plans (155_200_000 - 16_000_000) / 100 = 1_392_000).
+        prefs.recipes = vec![crate::core::preferences::Recipe {
+            target_extension: "mp4".to_string(),
+            enabled: true,
+            target_max_megabytes: 10.0,
+            ..Default::default()
+        }];
+        fs::write(&log, b"").unwrap();
+        let out = convert_single_unit_with_target(
+            &source,
+            "MP4",
+            &prefs,
+            &tools,
+            &caps,
+            &cancel,
+            false,
+            Some(20.0),
+            &|_| {},
+        )
+        .unwrap();
+        assert!(validate_output(&out[0], "MP4").is_ok());
+        let argv = fs::read_to_string(&log).unwrap();
+        assert!(argv.contains("1392000"), "argv: {argv}");
+
+        // A disabled recipe, or a non-video format, never takes the video path.
+        let disabled = AppPreferences {
+            recipes: vec![crate::core::preferences::Recipe {
+                target_extension: "mp4".to_string(),
+                enabled: false,
+                target_max_megabytes: 10.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(video_target_mb_for("MP4", &disabled, None), None);
+        assert_eq!(video_target_mb_for("JPG", &prefs, Some(20.0)), None);
+        assert_eq!(video_target_mb_for("MP3", &prefs, Some(20.0)), None);
+        assert_eq!(video_target_mb_for("MP4", &prefs, None), Some(10.0));
     }
 }

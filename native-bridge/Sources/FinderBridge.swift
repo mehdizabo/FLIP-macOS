@@ -129,6 +129,7 @@ enum FinderBridge {
 
         var targetFolder = ""
         var selectedFiles: [String] = []
+        var deferredFolders: [String] = []
 
         if let desc = desc, desc.numberOfItems >= 2 {
             if let folderStr = desc.atIndex(1)?.stringValue, !folderStr.isEmpty {
@@ -151,10 +152,17 @@ enum FinderBridge {
                         let isIWorkPackage = exists && NSWorkspace.shared.isFilePackage(atPath: cleaned) && ["pages", "numbers", "key"].contains(ext)
                         if exists && (!isDir.boolValue || isIWorkPackage) {
                             selectedFiles.append(cleaned)
+                        } else if exists && isDir.boolValue && !deferredFolders.contains(cleaned) {
+                            // A lone folder is archivable: FLIP writes `<folder>.zip` next to it.
+                            deferredFolders.append(cleaned)
                         }
                     }
                 }
             }
+        }
+
+        if selectedFiles.isEmpty && deferredFolders.count == 1 {
+            selectedFiles = deferredFolders
         }
 
         return [

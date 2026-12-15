@@ -427,6 +427,39 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
                 }
             }
         }
+        // `A`: cycle the MERGE_PDF page size (Original -> A4/A3 portrait/landscape). Mirrors `R`/`T`:
+        // the host only checks a convert-mode wheel is open; the frontend decides whether it applies.
+        // `G`: toggle the Group-by-type face for a mixed selection. Same gating as `A`/`R`/`T`.
+        "toggle_group" => {
+            if state.is_converting.load(Ordering::Relaxed) {
+                return;
+            }
+            let can_toggle = state
+                .wheel
+                .lock()
+                .map(|g| g.is_open && g.payload.mode == "convert")
+                .unwrap_or(false);
+            if can_toggle {
+                if let Some(win) = app.get_webview_window("wheel") {
+                    let _ = win.emit("wheel:toggle-group", json!({}));
+                }
+            }
+        }
+        "cycle_merge_size" => {
+            if state.is_converting.load(Ordering::Relaxed) {
+                return;
+            }
+            let can_cycle = state
+                .wheel
+                .lock()
+                .map(|g| g.is_open && g.payload.mode == "convert")
+                .unwrap_or(false);
+            if can_cycle {
+                if let Some(win) = app.get_webview_window("wheel") {
+                    let _ = win.emit("wheel:cycle-merge-size", json!({}));
+                }
+            }
+        }
         "wheel_space" => {
             if state.is_converting.load(Ordering::Relaxed) {
                 return;

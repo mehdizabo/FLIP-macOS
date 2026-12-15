@@ -281,6 +281,8 @@ export function mountBatchView(root: HTMLElement): () => void {
           return t(l, "wheel.actionRemoveBg");
         case "OPTIMIZE_PDF":
           return t(l, "wheel.actionOptimizePdf");
+        case "STRIP_METADATA":
+          return t(l, "wheel.actionStripMetadata");
         case "PDFA":
           return t(l, "wheel.actionPdfA");
         case "TRANSCRIBE":

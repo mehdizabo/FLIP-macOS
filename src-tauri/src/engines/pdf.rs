@@ -24,6 +24,13 @@ pub fn convert(
         return Ok(vec![out_pdf]);
     }
 
+    if fmt == "STRIP_METADATA" {
+        unit_progress(35);
+        let out_pdf = staging_dir.join("stripped.pdf");
+        bridge::strip_pdf_metadata(source, &out_pdf, Some(cancel))?;
+        return Ok(vec![out_pdf]);
+    }
+
     if matches!(fmt.as_str(), "PNG" | "JPG" | "HEIC" | "TIFF") {
         unit_progress(35);
         let render_dir = staging_dir.join("pdf-pages");

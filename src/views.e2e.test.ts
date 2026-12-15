@@ -1903,6 +1903,106 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     });
   });
 
+  test("WheelView: Merge PDF page-size pill (#wheel-merge-size-toggle, A key, wheel:cycle-merge-size) passes mergePageSize/mergeOrientation", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+    const harness = installTauriHarness(win);
+    const dispose = mountWheelView(root);
+    cleanups.push(dispose);
+    await flushMicrotasks();
+
+    const sizeBtn = root.querySelector<HTMLButtonElement>("#wheel-merge-size-toggle")!;
+    expect(sizeBtn).not.toBeNull();
+
+    const emitPdfs = async (isDrag: boolean) => {
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/a.pdf", "/tmp/b.pdf"],
+        isDrag,
+        compatibleFormats: ["PDF", "PNG", "OPTIMIZE_PDF"],
+        batchActions: ["MERGE_PDF", "ZIP"],
+        availabilityMessage: "",
+        family: "pdf",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+    };
+
+    // A single PDF (default harness state) has no MERGE_PDF: pill hidden, A is inert
+    expect(sizeBtn.style.display).toBe("none");
+    win.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+    await flushMicrotasks();
+    expect(sizeBtn.textContent).toContain(t("en", "wheel.mergeSize.original"));
+
+    // Two PDFs: pill appears at ORIGINAL (default = today's behaviour)
+    await emitPdfs(false);
+    expect(sizeBtn.style.display).toBe("inline-flex");
+    expect(sizeBtn.textContent).toContain(t("en", "wheel.mergeSize.original"));
+    expect(sizeBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // A cycles ORIGINAL -> A4 Portrait -> A4 Landscape -> A3 Portrait -> A3 Landscape -> ORIGINAL
+    const labels = [
+      t("en", "wheel.mergeSize.a4Portrait"),
+      t("en", "wheel.mergeSize.a4Landscape"),
+      t("en", "wheel.mergeSize.a3Portrait"),
+      t("en", "wheel.mergeSize.a3Landscape"),
+      t("en", "wheel.mergeSize.original"),
+    ];
+    for (const label of labels) {
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+      await flushMicrotasks();
+      expect(sizeBtn.textContent).toContain(label);
+    }
+    expect(sizeBtn.getAttribute("aria-pressed")).toBe("false");
+
+    // One more A -> A4 Portrait; clicking MERGE_PDF passes a4/portrait to the backend
+    win.dispatchEvent(new KeyboardEvent("keydown", { key: "A" }));
+    await flushMicrotasks();
+    expect(sizeBtn.textContent).toContain(t("en", "wheel.mergeSize.a4Portrait"));
+    expect(sizeBtn.classList.contains("is-merge-size")).toBe(true);
+
+    const sectorLabels = () =>
+      Array.from(root.querySelectorAll(".wheel-sector-group")).map(
+        (el) => el.querySelector(".wheel-sector-label")?.textContent ?? "",
+      );
+    const mergeSlot = sectorLabels().indexOf("MERGE");
+    expect(mergeSlot).toBeGreaterThanOrEqual(0);
+    const mergeSector = root.querySelector(
+      `.wheel-sector-group[data-slot-index="${mergeSlot}"]`,
+    ) as unknown as ShimElement;
+    mergeSector.dispatchEvent(
+      new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }),
+    );
+    await flushMicrotasks();
+    const mergeExec = harness.calls.filter((c) => c.cmd === "execute_conversion").pop();
+    expect(mergeExec?.args.formats).toEqual(["MERGE_PDF"]);
+    expect(mergeExec?.args.mergePageSize).toBe("a4");
+    expect(mergeExec?.args.mergeOrientation).toBe("portrait");
+
+    // Drag path: wheel:cycle-merge-size advances the cycle without window focus.
+    // Re-emitting the same file list keeps the current choice (no wasClosing/filesChanged reset),
+    // so from A4 Portrait two cycles land on A3 Portrait.
+    await emitPdfs(true);
+    expect(sizeBtn.textContent).toContain(t("en", "wheel.mergeSize.a4Portrait"));
+    harness.emitEvent("wheel:cycle-merge-size", {});
+    await flushMicrotasks();
+    expect(sizeBtn.textContent).toContain(t("en", "wheel.mergeSize.a4Landscape"));
+    harness.emitEvent("wheel:cycle-merge-size", {});
+    await flushMicrotasks();
+    expect(sizeBtn.textContent).toContain(t("en", "wheel.mergeSize.a3Portrait"));
+
+    harness.emitEvent("wheel:pointer-release", { button: 0, localX: 220, localY: 96 });
+    await flushMicrotasks();
+    const dragExec = harness.calls.filter((c) => c.cmd === "execute_conversion").pop();
+    // Slot 0 at 12 o'clock is MERGE_PDF here only if it happens to be first; assert flags when it is.
+    if (dragExec?.args.formats?.[0] === "MERGE_PDF") {
+      expect(dragExec.args.mergePageSize).toBe("a3");
+      expect(dragExec.args.mergeOrientation).toBe("portrait");
+    }
+    });
+  });
+
   test("WheelView: Tools face (T key, #wheel-face-toggle, wheel:toggle-face) opens Crop/Rotate/Scale sub-pages and runs a tool token", async () => {
     await withDomEnv(async ({ win, root, cleanups }) => {
     const harness = installTauriHarness(win);
@@ -3155,6 +3255,158 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       });
       await flushMicrotasks();
       expect(sectorLabels().some((label) => label.includes("PDF/A"))).toBe(false);
+    });
+  });
+
+  test("WheelView: Group by type pill shows only for mixed selections and converts the picked kind only", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const mixedState: WheelStatePayload = {
+        mode: "convert",
+        isDrag: false,
+        files: ["/tmp/a.png", "/tmp/b.jpg", "/tmp/report.pdf"],
+        compatibleFormats: [],
+        batchActions: ["ZIP"],
+        toolActions: [],
+        groups: [
+          {
+            family: "image",
+            label: "Images",
+            extensions: ["jpg", "png"],
+            count: 2,
+            targets: ["PNG", "JPG", "WEBP", "HEIC", "PDF", "ICO"],
+          },
+          {
+            family: "pdf",
+            label: "PDF",
+            extensions: ["pdf"],
+            count: 1,
+            targets: ["PNG", "JPG", "TXT", "DOCX", "OPTIMIZE_PDF"],
+          },
+        ],
+        availabilityMessage: "",
+        family: "image",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      };
+      const homogeneousState: WheelStatePayload = {
+        ...mixedState,
+        files: ["/tmp/a.png", "/tmp/b.jpg"],
+        groups: [
+          {
+            family: "image",
+            label: "Images",
+            extensions: ["jpg", "png"],
+            count: 2,
+            targets: ["PNG", "JPG", "WEBP", "HEIC", "PDF", "ICO"],
+          },
+        ],
+      };
+      harness.setCommandOverride("get_wheel_state", () => mixedState);
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      const groupPill = () =>
+        root.querySelector<HTMLElement>("#wheel-group-toggle")!;
+      const groupBar = () =>
+        root.querySelector<HTMLElement>("#wheel-group-bar")!;
+      const sectorLabels = () =>
+        Array.from(root.querySelectorAll(".wheel-sector-group")).map(
+          (el) => el.textContent ?? "",
+        );
+
+      // Mixed selection: the pill is shown; the ring keeps the whole-selection targets.
+      expect(groupPill().style.display).toBe("inline-flex");
+      expect(groupPill().textContent).toContain(t("en", "wheel.groupByType"));
+      expect(sectorLabels().some((label) => label.includes("ZIP"))).toBe(true);
+
+      // Pressing G turns grouping on: the ring lists one slot per kind, bar shows options.
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "g" }));
+      await flushMicrotasks();
+      expect(groupPill().classList.contains("is-grouped")).toBe(true);
+      expect(groupBar().style.display).toBe("inline-flex");
+      expectgroupBarOptions(groupBar());
+      expect(sectorLabels().some((label) => label.includes("Images"))).toBe(true);
+      expect(sectorLabels().some((label) => label.includes("PDF"))).toBe(true);
+
+      function expectgroupBarOptions(bar: HTMLElement): void {
+        const labels = Array.from(bar.querySelectorAll(".wheel-group-opt")).map(
+          (el) => el.textContent ?? "",
+        );
+        expect(labels.some((label) => label.includes(t("en", "wheel.groupAllFiles")))).toBe(true);
+        expect(labels.some((label) => label.includes("Images (2)"))).toBe(true);
+        expect(labels.some((label) => label.includes("PDF (1)"))).toBe(true);
+      }
+
+      // Pick the Images kind from the options pill: the ring lists only its targets.
+      const imagesOpt = Array.from(groupBar().querySelectorAll(".wheel-group-opt")).find(
+        (el) => (el.textContent ?? "").includes("Images (2)"),
+      ) as unknown as ShimElement;
+      imagesOpt.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await flushMicrotasks();
+      expect(sectorLabels().some((label) => label.includes("WEBP"))).toBe(true);
+      expect(sectorLabels().some((label) => label.includes("Opt PDF"))).toBe(false);
+
+      // Converting the first grouped target sends only the image files.
+      // Hold the conversion open with a deferred promise so the wheel stays usable below.
+      let resolveExec!: (v: ConversionCompletePayload) => void;
+      harness.setCommandOverride(
+        "execute_conversion",
+        () => new Promise<ConversionCompletePayload>((resolve) => { resolveExec = resolve; }),
+      );
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "1" }));
+      await flushMicrotasks();
+      const exec = harness.calls.filter((c) => c.cmd === "execute_conversion").pop();
+      expect(exec?.args.paths).toEqual(["/tmp/a.png", "/tmp/b.jpg"]);
+      expect(exec?.args.formats).toEqual(["PNG"]);
+      resolveExec({
+        success: true,
+        results: [
+          { source: "/tmp/a.png", format: "PNG", outputs: ["/tmp/a.png"], error: null },
+          { source: "/tmp/b.jpg", format: "PNG", outputs: ["/tmp/b.png"], error: null },
+        ],
+        error: null,
+      });
+      await flushMicrotasks();
+
+      // Re-emit the mixed state with different files so applyState re-renders it fresh
+      // (grouping was reset when this selection changed).
+      harness.emitEvent("wheel:state", {
+        ...mixedState,
+        files: ["/tmp/c.png", "/tmp/d.jpg", "/tmp/other.pdf"],
+      });
+      await flushMicrotasks();
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "g" }));
+      await flushMicrotasks();
+      const imagesOpt2 = Array.from(groupBar().querySelectorAll(".wheel-group-opt")).find(
+        (el) => (el.textContent ?? "").includes("Images (2)"),
+      ) as unknown as ShimElement;
+      imagesOpt2.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await flushMicrotasks();
+      expect(sectorLabels().some((label) => label.includes("WEBP"))).toBe(true);
+
+      // Back to all files: the picker returns while grouping stays on.
+      const allOpt = Array.from(groupBar().querySelectorAll(".wheel-group-opt")).find(
+        (el) => (el.textContent ?? "").includes(t("en", "wheel.groupAllFiles")),
+      ) as unknown as ShimElement;
+      allOpt.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      await flushMicrotasks();
+      expect(groupPill().classList.contains("is-grouped")).toBe(true);
+      expect(sectorLabels().some((label) => label.includes("Images"))).toBe(true);
+
+      // Turning grouping off restores the whole-selection ring (ZIP here).
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "g" }));
+      await flushMicrotasks();
+      expect(groupPill().classList.contains("is-grouped")).toBe(false);
+      expect(sectorLabels().some((label) => label.includes("ZIP"))).toBe(true);
+
+      // A homogeneous selection hides the pill again.
+      harness.emitEvent("wheel:state", homogeneousState);
+      await flushMicrotasks();
+      expect(groupPill().style.display).toBe("none");
+      expect(groupBar().style.display).toBe("none");
     });
   });
 

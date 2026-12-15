@@ -24,7 +24,9 @@ import {
   formatError,
   getNewFileKinds,
   getPreferences,
+  getAudioPeaks,
   getThumbnail,
+  isAudioWaveformPath,
   getWheelState,
   inspectFiles,
   isTauriRuntime,
@@ -42,6 +44,7 @@ import type {
   AppPreferences,
   ConversionCompletePayload,
   ConversionResult,
+  FileGroup,
   NewFileKindInfo,
   UserTemplateInfo,
   WheelMode,
@@ -55,8 +58,13 @@ import {
   formatSectorAriaLabel,
   formatWheelOpenAnnouncement,
   getProgressMilestoneBucket,
+  GROUP_BY_TYPE_TOKEN,
   getSectorAtPoint,
   getSectorCenter,
+  mergePageSizeFlags,
+  nextMergePageSizeOption,
+  normalizeMergePageSizeOption,
+  type MergePageSizeOption,
   orderFormats,
   paginateWheelItems,
   polarToCartesian,
@@ -91,6 +99,8 @@ interface WheelActionItem {
   groupId?: ToolGroupId;
   /** Tools face: this slot returns from a sub-page to the first page of tools. */
   isUp?: boolean;
+  /** Group-by-type face: this slot carries that kind's shared targets instead of the whole selection's. */
+  groupTargets?: string[];
 }
 
 type WheelPhase = "idle" | "converting" | "success" | "error";
@@ -101,9 +111,12 @@ type WheelFace = "formats" | "tools";
 /** Where a navigation slot leads: another page of the same list, or into/out of a tool group. */
 type SlotNavigation =
   | { kind: "page"; page: number }
-  | { kind: "group"; group: ToolGroupId | null };
+  | { kind: "group"; group: ToolGroupId | null }
+  | { kind: "typeGroup"; group: FileGroup | null };
 
 const TOOLS_UP_ITEM_ID = "__tools-up__";
+/** Group-by-type face: this slot returns from a kind's targets to the kind picker. */
+const TYPE_GROUP_UP_ITEM_ID = "__type-group-up__";
 const OUTER_ARC_RADIUS = 184;
 const OUTER_ARC_STEP_DEG = 22;
 const OUTER_ARC_INNER_R = 162;
@@ -183,6 +196,64 @@ interface OuterSubItem {
   angleDeg: number;
 }
 
+
+export interface WaveformBar {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Clamps a raw peak into the drawable 0...1 range; non-finite values become 0. */
+export function clampWaveformPeak(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.min(1, Math.max(0, value));
+}
+
+/**
+ * Pure peaks-to-geometry mapping for the Space audio waveform: one centred bar per
+ * bucket, with a minimum height so silent stretches still draw. Empty/invalid input
+ * yields no bars.
+ */
+export function waveformBars(
+  peaks: readonly number[],
+  width: number,
+  height: number,
+  gap = 1,
+): WaveformBar[] {
+  const w = Number.isFinite(width) && width > 0 ? width : 0;
+  const h = Number.isFinite(height) && height > 0 ? height : 0;
+  const list = (peaks ?? []).filter((p) => Number.isFinite(p));
+  if (w <= 0 || h <= 0 || list.length === 0) return [];
+  const safeGap = Number.isFinite(gap) && gap >= 0 ? gap : 0;
+  const slot = w / list.length;
+  const barWidth = Math.max(1, Math.floor(slot) - safeGap);
+  const bars: WaveformBar[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const peak = clampWaveformPeak(list[i]);
+    const barHeight = Math.max(2, Math.round(peak * h));
+    bars.push({
+      x: i * slot + (slot - barWidth) / 2,
+      y: (h - barHeight) / 2,
+      width: barWidth,
+      height: barHeight,
+    });
+  }
+  return bars;
+}
+
+/** Formats a duration in seconds as `m:ss` (or `h:mm:ss` past an hour). */
+export function formatAudioDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0:00";
+  const total = Math.round(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const ss = String(s).padStart(2, "0");
+  if (h > 0) return `${h}:${String(m).padStart(2, "0")}:${ss}`;
+  return `${m}:${ss}`;
+}
+
 export function mountWheelView(root: HTMLElement): () => void {
   document.documentElement.dataset.route = "wheel";
   if (!isTauriRuntime()) {
@@ -204,6 +275,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     compatibleFormats: [],
     batchActions: [],
     toolActions: [],
+    groups: [],
     originX: WHEEL_CENTER,
     originY: WHEEL_CENTER,
     availabilityMessage: "",
@@ -257,7 +329,12 @@ export function mountWheelView(root: HTMLElement): () => void {
   let activeTargetFormat = "";
   let currentItemsCount = 0;
   let rawMode = false;
+  let mergePageSizeOption: MergePageSizeOption = "ORIGINAL";
   let face: WheelFace = "formats";
+  /** Group-by-type ("G"): the pill is on and the ring lists one slot per file kind. */
+  let groupByTypeOn = false;
+  /** Group-by-type: the kind whose own targets the ring currently lists (null = picker). */
+  let activeTypeGroup: FileGroup | null = null;
   let toolGroup: ToolGroupId | null = null;
   let openOuterGroupId: ToolGroupId | null = null;
   let openOuterSlotIndex = -1;
@@ -275,6 +352,8 @@ export function mountWheelView(root: HTMLElement): () => void {
   let spacePreviewOpen = false;
   let spacePreviewDataUrl: string | null = null;
   let spacePreviewFile = "";
+  let spacePreviewPeaks: number[] | null = null;
+  let spacePreviewAudioDuration: number | null = null;
   let cropModalOpen = false;
   let cropRect = { x: 0.1, y: 0.1, width: 0.8, height: 0.8 };
   let cropPreviewDataUrl: string | null = null;
@@ -315,7 +394,16 @@ export function mountWheelView(root: HTMLElement): () => void {
             <span id="wheel-face-toggle-label">${escapeHtml(t(lang(), "wheel.faceTools"))}</span>
             <kbd class="wheel-raw-kbd">T</kbd>
           </button>
+          <button type="button" class="wheel-raw-toggle wheel-merge-size-toggle" id="wheel-merge-size-toggle" aria-pressed="false" style="display:none">
+            <span id="wheel-merge-size-toggle-label">${escapeHtml(t(lang(), "wheel.mergeSize.original"))}</span>
+            <kbd class="wheel-raw-kbd">A</kbd>
+          </button>
+          <button type="button" class="wheel-raw-toggle wheel-group-toggle" id="wheel-group-toggle" aria-pressed="false" style="display:none">
+            <span id="wheel-group-toggle-label">${escapeHtml(t(lang(), "wheel.groupByType"))}</span>
+            <kbd class="wheel-raw-kbd">G</kbd>
+          </button>
         </div>
+        <div class="wheel-group-bar" id="wheel-group-bar" style="display:none"></div>
 
         <div class="wheel-glass-ring" aria-hidden="true"></div>
         <div class="wheel-chromatic-rim" aria-hidden="true"></div>
@@ -394,6 +482,13 @@ export function mountWheelView(root: HTMLElement): () => void {
   const faceToggleBtn = root.querySelector<HTMLButtonElement>("#wheel-face-toggle")!;
   const faceToggleLabelEl = root.querySelector<HTMLElement>("#wheel-face-toggle-label")!;
   const faceToggleIconEl = root.querySelector<HTMLElement>("#wheel-face-toggle-icon")!;
+  const mergeSizeToggleBtn = root.querySelector<HTMLButtonElement>("#wheel-merge-size-toggle")!;
+  const mergeSizeToggleLabelEl = root.querySelector<HTMLElement>(
+    "#wheel-merge-size-toggle-label",
+  )!;
+  const groupToggleBtn = root.querySelector<HTMLButtonElement>("#wheel-group-toggle")!;
+  const groupToggleLabelEl = root.querySelector<HTMLElement>("#wheel-group-toggle-label")!;
+  const groupBarEl = root.querySelector<HTMLElement>("#wheel-group-bar")!;
 
   let sectorGroups: SVGGElement[] = [];
   let sectorBodies: Array<SVGGElement | null> = [];
@@ -481,6 +576,93 @@ export function mountWheelView(root: HTMLElement): () => void {
     return face === "tools" && toolFaceAvailable();
   }
 
+  /** The selection's file-kind groups, when it is mixed (2+ kinds); otherwise null. */
+  function mixedGroups(): FileGroup[] | null {
+    if (state.mode !== "convert") return null;
+    const groups = state.groups ?? [];
+    return groups.length >= 2 ? groups : null;
+  }
+
+  function groupByTypeAvailable(): boolean {
+    return mixedGroups() !== null;
+  }
+
+  function isGroupFaceActive(): boolean {
+    return groupByTypeOn && groupByTypeAvailable();
+  }
+
+  /** Localized label for a kind; the payload label is the English fallback. */
+  function groupLabel(group: FileGroup): string {
+    const fam = group.family ?? "other";
+    return t(lang(), `wheel.groupLabel.${fam}` as Parameters<typeof t>[1]);
+  }
+
+  /** Files of one kind: members are matched by family via the payload's extension list. */
+  function filesOfGroup(group: FileGroup): string[] {
+    const exts = new Set((group.extensions ?? []).map((e) => e.toLowerCase()));
+    return state.files.filter((file) => exts.has(extLower(file)));
+  }
+
+  /** The kind currently picked (or null); a stale pick falls back to the picker. */
+  function currentTypeGroup(): FileGroup | null {
+    if (!activeTypeGroup) return null;
+    return (mixedGroups() ?? []).find(
+      (g) => g.family === activeTypeGroup!.family && g.label === activeTypeGroup!.label,
+    ) ?? null;
+  }
+
+  function resetGroupFace(): void {
+    groupByTypeOn = false;
+    activeTypeGroup = null;
+  }
+
+  /** Picker slots: one per kind, each carrying that kind's own targets/files. */
+  function buildTypeGroupItems(): WheelActionItem[] {
+    const l = lang();
+    return (mixedGroups() ?? []).map((group) => ({
+      id: `${GROUP_BY_TYPE_TOKEN}:${group.family ?? "other"}:${group.label}`,
+      label: groupLabel(group),
+      subtitle: t(l, "wheel.groupSubtitle", { label: groupLabel(group), count: group.count }),
+      accent: "#FF9F0A",
+      iconSvg: UI_ICONS.document,
+      enabled: true,
+      groupTargets: group.targets,
+    }));
+  }
+
+  /** A picked kind's own targets, plus an up slot back to the picker. */
+  function buildTypeGroupTargetItems(group: FileGroup): WheelActionItem[] {
+    const l = lang();
+    const preferred = group.family === "iwork" ? "document" : group.family;
+    const ordered = orderFormats(
+      group.targets,
+      preferred && prefs ? prefs.preferredFormats[preferred] : undefined,
+    );
+    return [
+      ...ordered.map((fmt) => {
+        const meta = getFormatMeta(fmt, l);
+        return {
+          id: fmt,
+          label: meta.shortLabel,
+          subtitle: meta.title,
+          accent: meta.accent,
+          iconSvg: meta.iconSvg,
+          enabled: true,
+          groupTargets: group.targets,
+        };
+      }),
+      {
+        id: TYPE_GROUP_UP_ITEM_ID,
+        label: t(l, "wheel.backSlot"),
+        subtitle: t(l, "wheel.groupByType"),
+        accent: "#FF9F0A",
+        iconSvg: UI_ICONS.back,
+        enabled: true,
+        isUp: true,
+      },
+    ];
+  }
+
   /**
    * Tools face. First page: Crop / Rotate / Scale open a sub-page of presets, the rest act directly.
    * A sub-page lists the group's presets plus an "up" slot that returns to the first page.
@@ -538,7 +720,18 @@ export function mountWheelView(root: HTMLElement): () => void {
       return { kind: "page", page: slot.targetPage };
     }
     if (slot.item.groupId) return { kind: "group", group: slot.item.groupId };
-    if (slot.item.isUp) return { kind: "group", group: null };
+    if (slot.item.isUp) {
+      return activeTypeGroup !== null
+        ? { kind: "typeGroup", group: null }
+        : { kind: "group", group: null };
+    }
+    if (slot.item.id.startsWith(`${GROUP_BY_TYPE_TOKEN}:`)) {
+      const group = (mixedGroups() ?? []).find(
+        (g) =>
+          `${GROUP_BY_TYPE_TOKEN}:${g.family ?? "other"}:${g.label}` === slot.item.id,
+      );
+      return group ? { kind: "typeGroup", group } : null;
+    }
     return null;
   }
 
@@ -589,6 +782,11 @@ export function mountWheelView(root: HTMLElement): () => void {
     }
 
     if (isToolsFaceActive()) return buildToolItems();
+
+    if (isGroupFaceActive()) {
+      const picked = currentTypeGroup();
+      return picked ? buildTypeGroupTargetItems(picked) : buildTypeGroupItems();
+    }
 
     const orderedFormats = orderFormats(
       state.compatibleFormats,
@@ -675,6 +873,108 @@ export function mountWheelView(root: HTMLElement): () => void {
     faceToggleIconEl.innerHTML = toolsActive ? UI_ICONS.convert : UI_ICONS.tools;
     faceToggleBtn.title = t(l, "wheel.faceSwitchLabel");
     faceToggleBtn.setAttribute("aria-label", t(l, "wheel.faceSwitchLabel"));
+
+    // Merge page-size pill: only for a MERGE_PDF batch. Shows the active size, `A` cycles it.
+    const mergeActive = mergePdfAvailable();
+    mergeSizeToggleBtn.style.display =
+      state.mode === "convert" && mergeActive ? "inline-flex" : "none";
+    const mergeNonOriginal = mergePageSizeOption !== "ORIGINAL";
+    mergeSizeToggleBtn.classList.toggle("is-merge-size", mergeNonOriginal);
+    mergeSizeToggleBtn.setAttribute("aria-pressed", mergeNonOriginal ? "true" : "false");
+    mergeSizeToggleLabelEl.textContent = t(l, mergeSizeLabelKey(mergePageSizeOption));
+    mergeSizeToggleBtn.title = t(l, "wheel.mergeSize.tooltip");
+    mergeSizeToggleBtn.setAttribute("aria-label", t(l, "wheel.mergeSize.tooltip"));
+
+    // Group-by-type pill: shown only for a mixed selection (2+ file kinds).
+    const groupsAvailable = groupByTypeAvailable();
+    groupToggleBtn.style.display = groupsAvailable ? "inline-flex" : "none";
+    groupToggleBtn.classList.toggle("is-grouped", groupByTypeOn && groupsAvailable);
+    groupToggleBtn.setAttribute("aria-pressed", groupByTypeOn && groupsAvailable ? "true" : "false");
+    groupToggleLabelEl.textContent = t(l, "wheel.groupByType");
+    groupToggleBtn.title = t(l, "wheel.groupByTypeTitle");
+    updateGroupBarUI();
+  }
+
+  /** MERGE_PDF is offered only for 2+ PDFs; `A` is a no-op without it. */
+  function mergePdfAvailable(): boolean {
+    return state.mode === "convert" && state.batchActions.includes("MERGE_PDF");
+  }
+
+  function mergeSizeLabelKey(
+    option: MergePageSizeOption,
+  ):
+    | "wheel.mergeSize.original"
+    | "wheel.mergeSize.a4Portrait"
+    | "wheel.mergeSize.a4Landscape"
+    | "wheel.mergeSize.a3Portrait"
+    | "wheel.mergeSize.a3Landscape" {
+    switch (option) {
+      case "A4_PORTRAIT":
+        return "wheel.mergeSize.a4Portrait";
+      case "A4_LANDSCAPE":
+        return "wheel.mergeSize.a4Landscape";
+      case "A3_PORTRAIT":
+        return "wheel.mergeSize.a3Portrait";
+      case "A3_LANDSCAPE":
+        return "wheel.mergeSize.a3Landscape";
+      default:
+        return "wheel.mergeSize.original";
+    }
+  }
+
+  /** Second-row options pill shown while the Group-by-type face is on. */
+  function updateGroupBarUI(): void {
+    const l = lang();
+    const groups = mixedGroups();
+    if (!groups || !groupByTypeOn) {
+      groupBarEl.style.display = "none";
+      groupBarEl.innerHTML = "";
+      return;
+    }
+    const picked = currentTypeGroup();
+    const option = (id: string, label: string, active: boolean): string =>
+      `<button type="button" class="wheel-group-opt ${active ? "is-active" : ""}" data-group-id="${escapeHtml(id)}" aria-pressed="${active ? "true" : "false"}">${escapeHtml(label)}</button>`;
+    groupBarEl.innerHTML = [
+      option("__all__", t(l, "wheel.groupAllFiles"), picked === null),
+      ...groups.map((g) =>
+        option(
+          `${g.family ?? "other"}:${g.label}`,
+          `${groupLabel(g)} (${g.count})`,
+          picked !== null && picked.family === g.family && picked.label === g.label,
+        ),
+      ),
+    ].join("");
+    groupBarEl.style.display = "inline-flex";
+    for (const btn of Array.from(groupBarEl.querySelectorAll<HTMLButtonElement>(".wheel-group-opt"))) {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        btn.blur();
+        pickTypeGroup(btn.dataset.groupId ?? "__all__");
+      });
+    }
+  }
+
+  function pickTypeGroup(groupId: string): void {
+    if (phase !== "idle" || !isGroupFaceActive()) return;
+    activeTypeGroup =
+      groupId === "__all__"
+        ? null
+        : (mixedGroups() ?? []).find((g) => `${g.family ?? "other"}:${g.label}` === groupId) ?? null;
+    page = 0;
+    activeIndex = -1;
+    latchedDwellSlot = -1;
+    clearDwell();
+    clearOuterArc();
+    void playWheelFeedback("level");
+    updateModePillUI();
+    renderSectors();
+    renderHub();
+    announce(
+      activeTypeGroup !== null
+        ? groupLabel(activeTypeGroup)
+        : t(lang(), "wheel.groupAllFiles"),
+      { force: true },
+    );
   }
 
   function setCssVar(el: Element, name: string, value: string): void {
@@ -1821,9 +2121,18 @@ export function mountWheelView(root: HTMLElement): () => void {
       state.imageWidth && state.imageHeight
         ? `${state.imageWidth}×${state.imageHeight}`
         : "";
-    const thumbHtml = spacePreviewDataUrl
-      ? `<img class="wheel-space-preview-img" src="${escapeHtml(spacePreviewDataUrl)}" alt="${escapeHtml(fileName)}" />`
-      : `<div class="wheel-space-preview-fallback">${UI_ICONS.image}</div>`;
+    const isAudio = isAudioWaveformPath(firstFile);
+    const hasWaveform =
+      isAudio && spacePreviewPeaks !== null && spacePreviewPeaks.length > 0;
+    const thumbHtml = hasWaveform
+      ? `<canvas class="wheel-space-preview-waveform" width="376" height="264" aria-label="${escapeHtml(fileName)}"></canvas>`
+      : spacePreviewDataUrl
+        ? `<img class="wheel-space-preview-img" src="${escapeHtml(spacePreviewDataUrl)}" alt="${escapeHtml(fileName)}" />`
+        : `<div class="wheel-space-preview-fallback">${UI_ICONS.image}</div>`;
+    const durationText =
+      isAudio && hasWaveform && spacePreviewAudioDuration !== null
+        ? formatAudioDuration(spacePreviewAudioDuration)
+        : "";
 
     spacePreviewEl.innerHTML = `
       <div class="wheel-space-preview-media">${thumbHtml}</div>
@@ -1832,16 +2141,46 @@ export function mountWheelView(root: HTMLElement): () => void {
         <div class="wheel-space-preview-badges">
           <span class="wheel-space-preview-badge">${escapeHtml(extBadge)}</span>
           ${dimsText ? `<span class="wheel-space-preview-dims">${escapeHtml(dimsText)}</span>` : ""}
+          ${durationText ? `<span class="wheel-space-preview-dims">${escapeHtml(durationText)}</span>` : ""}
         </div>
       </div>
     `;
     spacePreviewEl.style.display = "flex";
+    if (hasWaveform) {
+      const canvas =
+        spacePreviewEl.querySelector<HTMLCanvasElement>(
+          ".wheel-space-preview-waveform",
+        );
+      const ctx = canvas?.getContext("2d");
+      if (canvas && ctx && spacePreviewPeaks) {
+        const bars = waveformBars(spacePreviewPeaks, canvas.width, canvas.height, 2);
+        const styles = getComputedStyle(canvas);
+        ctx.fillStyle =
+          styles.getPropertyValue("--waveform-bar").trim() ||
+          getComputedStyle(spacePreviewEl).getPropertyValue("--apple-link-blue").trim() ||
+          "#2997ff";
+        for (const bar of bars) {
+          ctx.beginPath();
+          ctx.roundRect(bar.x, bar.y, bar.width, bar.height, Math.min(2, bar.width / 2));
+          ctx.fill();
+        }
+        const midY = canvas.height / 2;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(0, midY);
+        ctx.lineTo(canvas.width, midY);
+        ctx.stroke();
+      }
+    }
   }
 
   function closeSpacePreview(): void {
     if (!spacePreviewOpen) return;
     spacePreviewOpen = false;
     spacePreviewFile = "";
+    spacePreviewPeaks = null;
+    spacePreviewAudioDuration = null;
     spacePreviewEl.style.display = "none";
     spacePreviewEl.innerHTML = "";
   }
@@ -1856,7 +2195,21 @@ export function mountWheelView(root: HTMLElement): () => void {
     spacePreviewOpen = true;
     spacePreviewFile = firstFile;
     spacePreviewDataUrl = thumbnailDataUrl;
+    spacePreviewPeaks = null;
+    spacePreviewAudioDuration = null;
     renderSpacePreview();
+    if (isAudioWaveformPath(firstFile)) {
+      void getAudioPeaks(firstFile, 120)
+        .then((res) => {
+          if (disposed || !spacePreviewOpen || spacePreviewFile !== firstFile) return;
+          if (res.ok && res.peaks.length > 0) {
+            spacePreviewPeaks = res.peaks;
+            spacePreviewAudioDuration = res.durationSeconds;
+            renderSpacePreview();
+          }
+        })
+        .catch(() => {});
+    }
     void getThumbnail(firstFile, 512)
       .then((res) => {
         if (disposed || !spacePreviewOpen || spacePreviewFile !== firstFile) return;
@@ -2173,9 +2526,16 @@ export function mountWheelView(root: HTMLElement): () => void {
     void commitFormatConversion(token, forceRaw);
   }
 
-  async function commitFormatConversion(formatId: string, forceRaw = false): Promise<void> {
+  async function commitFormatConversion(
+    formatId: string,
+    forceRaw = false,
+    groupTargets?: readonly string[],
+  ): Promise<void> {
     if (getPhase() !== "idle" || state.files.length === 0) return;
-    const filesSnapshot = [...state.files];
+    // Group-by-type: a picked kind converts only its own files (targets are that kind's).
+    const pickedGroup = groupTargets ? currentTypeGroup() : null;
+    const filesSnapshot = pickedGroup ? filesOfGroup(pickedGroup) : [...state.files];
+    if (filesSnapshot.length === 0) return;
     const meta = getFormatMeta(formatId, lang());
     conversionInFlight = true;
     void playWheelFeedback("generic");
@@ -2184,8 +2544,14 @@ export function mountWheelView(root: HTMLElement): () => void {
     if (isImageToolToken(formatId)) stepLabel = meta.title;
 
     try {
+      const isMerge = formatId === "MERGE_PDF";
+      const mergeFlags =
+        isMerge && mergePdfAvailable() ? mergePageSizeFlags(mergePageSizeOption) : undefined;
       const res = await executeConversion(filesSnapshot, [formatId], {
         rawMode: Boolean(rawMode || forceRaw),
+        ...(mergeFlags
+          ? { mergePageSize: mergeFlags.pageSize, mergeOrientation: mergeFlags.orientation }
+          : {}),
       });
       if (disposed) return;
       if (conversionInFlight && getPhase() === "converting") {
@@ -2287,22 +2653,33 @@ export function mountWheelView(root: HTMLElement): () => void {
     }
   }
 
-  /** Turns the page, or steps into / out of a tool group, and re-renders the ring. */
+  /** Turns the page, or steps into / out of a tool group or a file-type group, and re-renders. */
   function followNavigation(navigation: SlotNavigation): void {
     activeIndex = -1;
     clearDwell();
     clearOuterArc();
     if (navigation.kind === "page") {
       page = navigation.page;
+    } else if (navigation.kind === "typeGroup") {
+      activeTypeGroup = navigation.group;
+      page = 0;
     } else {
       toolGroup = navigation.group;
       page = 0;
     }
     void playWheelFeedback("level");
+    updateModePillUI();
     renderSectors();
     renderHub();
     if (navigation.kind === "page") {
       announce(formatPageFlipAnnouncement(page, totalPages, lang()), { force: true });
+    } else if (navigation.kind === "typeGroup") {
+      announce(
+        navigation.group !== null
+          ? groupLabel(navigation.group)
+          : t(lang(), "wheel.groupByType"),
+        { force: true },
+      );
     } else {
       announce(
         navigation.group
@@ -2358,7 +2735,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     if (state.mode === "new") {
       void commitCreateNew(slot.item);
     } else {
-      void commitFormatConversion(slot.item.id, Boolean(options.forceRaw));
+      void commitFormatConversion(slot.item.id, Boolean(options.forceRaw), slot.item.groupTargets);
     }
   }
 
@@ -2499,6 +2876,12 @@ export function mountWheelView(root: HTMLElement): () => void {
     if (wasClosing || filesChanged) {
       rawMode = false;
       face = "formats";
+      resetGroupFace();
+    }
+    if (wasClosing || filesChanged) {
+      mergePageSizeOption = "ORIGINAL";
+    } else if (!mergePdfAvailable()) {
+      mergePageSizeOption = "ORIGINAL";
     }
     if (modeOrFilesChanged) {
       page = 0;
@@ -2509,6 +2892,9 @@ export function mountWheelView(root: HTMLElement): () => void {
     if (!toolFaceAvailable()) {
       face = "formats";
       toolGroup = null;
+    }
+    if (!groupByTypeAvailable()) {
+      resetGroupFace();
     }
 
     // Render immediately so stale sectors from an earlier mode/selection are cleared before async IPC fetches.
@@ -2585,6 +2971,7 @@ export function mountWheelView(root: HTMLElement): () => void {
       compatibleFormats: inspected.compatibleFormats,
       batchActions: inspected.batchActions,
       toolActions: inspected.toolActions ?? [],
+      groups: inspected.groups ?? [],
       availabilityMessage: inspected.availabilityMessage,
       family: inspected.family ?? null,
       imageWidth: inspected.imageWidth ?? null,
@@ -2627,10 +3014,22 @@ export function mountWheelView(root: HTMLElement): () => void {
     });
   }
 
+  function cycleMergePageSize(): void {
+    if (phase !== "idle" || !mergePdfAvailable()) return;
+    mergePageSizeOption = normalizeMergePageSizeOption(
+      nextMergePageSizeOption(mergePageSizeOption),
+    );
+    void playWheelFeedback("tick");
+    updateModePillUI();
+    renderHub();
+    announce(t(lang(), mergeSizeLabelKey(mergePageSizeOption)), { force: true });
+  }
+
   function toggleFace(): void {
     if (phase !== "idle" || !toolFaceAvailable()) return;
     closeSpacePreview();
     closeCropModal();
+    resetGroupFace();
     face = face === "tools" ? "formats" : "tools";
     toolGroup = null;
     page = 0;
@@ -2647,6 +3046,33 @@ export function mountWheelView(root: HTMLElement): () => void {
     });
   }
 
+  function toggleGroupByType(): void {
+    if (phase !== "idle" || !groupByTypeAvailable()) return;
+    closeSpacePreview();
+    closeCropModal();
+    if (face === "tools") {
+      face = "formats";
+      toolGroup = null;
+    }
+    groupByTypeOn = !groupByTypeOn;
+    activeTypeGroup = null;
+    page = 0;
+    activeIndex = -1;
+    latchedDwellSlot = -1;
+    clearDwell();
+    clearOuterArc();
+    void playWheelFeedback("level");
+    updateModePillUI();
+    renderSectors();
+    renderHub();
+    announce(
+      groupByTypeOn
+        ? t(lang(), "wheel.groupByType")
+        : t(lang(), "wheel.groupAllFiles"),
+      { force: true },
+    );
+  }
+
   rawToggleBtn.addEventListener("click", (ev) => {
     ev.stopPropagation();
     rawToggleBtn.blur();
@@ -2657,6 +3083,17 @@ export function mountWheelView(root: HTMLElement): () => void {
     ev.stopPropagation();
     faceToggleBtn.blur();
     toggleFace();
+  });
+
+  mergeSizeToggleBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    mergeSizeToggleBtn.blur();
+    cycleMergePageSize();
+  });
+  groupToggleBtn.addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    groupToggleBtn.blur();
+    toggleGroupByType();
   });
 
   // Mode pill listeners
@@ -2718,7 +3155,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     if (
       target instanceof Element &&
       target.closest(
-        ".wheel-top-bar, .wheel-page-dots, .wheel-preview-dock, .wheel-hub-pill-btn, .wheel-hub-face-pill",
+        ".wheel-top-bar, .wheel-group-bar, .wheel-page-dots, .wheel-preview-dock, .wheel-hub-pill-btn, .wheel-hub-face-pill",
       )
     ) {
       isHoveringControl = true;
@@ -2911,7 +3348,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     if (
       target instanceof Element &&
       target.closest(
-        "#wheel-hub, #wheel-crop-modal, #wheel-space-preview, .wheel-top-bar, .wheel-mode-pill, #wheel-raw-toggle, #wheel-face-toggle, .wheel-page-dots, .wheel-preview-dock, .wheel-sector-group, .wheel-outer-sub-item, .wheel-hub-face-pill",
+        "#wheel-hub, #wheel-crop-modal, #wheel-space-preview, .wheel-top-bar, .wheel-group-bar, .wheel-mode-pill, #wheel-raw-toggle, #wheel-face-toggle, #wheel-group-toggle, .wheel-page-dots, .wheel-preview-dock, .wheel-sector-group, .wheel-outer-sub-item, .wheel-hub-face-pill",
       )
     ) {
       return;
@@ -3018,6 +3455,33 @@ export function mountWheelView(root: HTMLElement): () => void {
     ) {
       ev.preventDefault();
       toggleFace();
+      return;
+    }
+
+    if (
+      state.mode === "convert" &&
+      !ev.repeat &&
+      !ev.metaKey &&
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      (ev.key === "a" || ev.key === "A") &&
+      mergePdfAvailable()
+    ) {
+      ev.preventDefault();
+      cycleMergePageSize();
+      return;
+    }
+
+    if (
+      !ev.repeat &&
+      !ev.metaKey &&
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      (ev.key === "g" || ev.key === "G") &&
+      groupByTypeAvailable()
+    ) {
+      ev.preventDefault();
+      toggleGroupByType();
       return;
     }
 
@@ -3288,6 +3752,14 @@ export function mountWheelView(root: HTMLElement): () => void {
       events.onWheelToggleFace(() => {
         if (disposed || closing) return;
         toggleFace();
+      }),
+      events.onWheelCycleMergeSize(() => {
+        if (disposed || closing) return;
+        cycleMergePageSize();
+      }),
+      events.onWheelToggleGroup(() => {
+        if (disposed || closing) return;
+        toggleGroupByType();
       }),
       events.onWheelSpace(() => {
         if (disposed || closing || phase !== "idle" || cropModalOpen) return;

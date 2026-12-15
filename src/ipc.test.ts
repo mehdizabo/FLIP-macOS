@@ -1,4 +1,8 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, setDefaultTimeout, test } from "bun:test";
+
+// The mock conversion flow animates four progress steps per conversion and this file
+// exercises many of them, so the per-test budget is raised from bun's 5 s default.
+setDefaultTimeout(30_000);
 import {
   cancelConversion,
   checkForUpdates,
@@ -142,6 +146,15 @@ describe("Frontend IPC surface & contract alignment", () => {
       expect(zipInspect.compatibleFormats).toEqual(["UNZIP", "TAR", "TGZ", "GZ", "7Z"]);
       expect(zipInspect.batchActions).toEqual([]);
 
+      // A lone folder archives next to itself as ZIP, keeping its full (dotted) name.
+      const folderInspect = inspectFilesLocally(["/Users/demo/Desktop/My.Folder"]);
+      expect(folderInspect.compatibleFormats).toEqual(["ZIP"]);
+      expect(folderInspect.batchActions).toEqual(["ZIP"]);
+      expect(folderInspect.availabilityMessage).toBe("");
+      const folderConv = await executeConversion(["/Users/demo/Desktop/My.Folder"], ["ZIP"]);
+      expect(folderConv.success).toBe(true);
+      expect(folderConv.results[0]?.outputs[0]).toBe("/Users/demo/Desktop/My.Folder.zip");
+
       const bgConv = await executeConversion(["/tmp/photo.jpg"], ["REMOVE_BG"]);
       expect(bgConv.success).toBe(true);
       expect(bgConv.results[0]?.outputs[0]).toBe("/tmp/photo.png");
@@ -149,6 +162,10 @@ describe("Frontend IPC surface & contract alignment", () => {
       const optConv = await executeConversion(["/tmp/report.pdf"], ["OPTIMIZE_PDF"]);
       expect(optConv.success).toBe(true);
       expect(optConv.results[0]?.outputs[0]).toBe("/tmp/report 2.pdf");
+
+      const stripConv = await executeConversion(["/tmp/report.pdf"], ["STRIP_METADATA"]);
+      expect(stripConv.success).toBe(true);
+      expect(stripConv.results[0]?.outputs[0]).toBe("/tmp/report 2.pdf");
 
       const unzipConv = await executeConversion(["/tmp/archive.zip"], ["UNZIP"]);
       expect(unzipConv.success).toBe(true);
@@ -367,6 +384,30 @@ describe("Frontend IPC surface & contract alignment", () => {
     expect(defaultPreferences().preferredFormats.pdf).toContain("TIFF");
     expect(defaultPreferences().preferredFormats.pdf.slice(0, 7)).toContain("OPTIMIZE_PDF");
     expect(defaultPreferences().preferredFormats.image.slice(0, 7)).toContain("REMOVE_BG");
+  });
+
+  test("STRIP_METADATA is offered for PDFs only and commits as a .pdf", async () => {
+    const pdf = inspectFilesLocally(["/tmp/report.pdf"]);
+    expect(pdf.compatibleFormats).toContain("STRIP_METADATA");
+    expect(pdf.compatibleFormats).toContain("OPTIMIZE_PDF");
+    // Sits right after OPTIMIZE_PDF in the mock preferred order.
+    const optIdx = pdf.compatibleFormats.indexOf("OPTIMIZE_PDF");
+    expect(pdf.compatibleFormats[optIdx + 1]).toBe("STRIP_METADATA");
+
+    const twoPdfs = inspectFilesLocally(["/tmp/a.pdf", "/tmp/b.pdf"]);
+    expect(twoPdfs.compatibleFormats).toContain("STRIP_METADATA");
+
+    const mixed = inspectFilesLocally(["/tmp/a.pdf", "/tmp/photo.jpg"]);
+    expect(mixed.compatibleFormats).not.toContain("STRIP_METADATA");
+
+    for (const p of ["/tmp/photo.png", "/tmp/notes.txt", "/tmp/track.mp3", "/tmp/data.json"]) {
+      expect(inspectFilesLocally([p]).compatibleFormats).not.toContain("STRIP_METADATA");
+    }
+
+    const conv = await executeConversion(["/tmp/report.pdf"], ["STRIP_METADATA"]);
+    expect(conv.success).toBe(true);
+    expect(conv.results[0]?.format).toBe("STRIP_METADATA");
+    expect(conv.results[0]?.outputs[0]).toBe("/tmp/report 2.pdf");
   });
 
   test("native zero-FFmpeg audio policy supports CAF and FLAC while keeping MP3/OGG/OPUS FFmpeg-gated", () => {

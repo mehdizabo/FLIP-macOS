@@ -721,24 +721,109 @@ enum MediaAndDocs {
         return ["ok": true, "pages": preparedSources.count, "output": outPdfPath]
     }
 
-    static func mergePDFs(outPdfPath: String, pdfPaths: [String]) throws -> [String: Any] {
-        let outDoc = PDFDocument()
-        var cursor = 0
+    static func mergePDFs(
+        outPdfPath: String,
+        pdfPaths: [String],
+        pageSize: String = "original",
+        orientation: String = "portrait"
+    ) throws -> [String: Any] {
+        let sizeKey = pageSize.lowercased()
+        let orientKey = orientation.lowercased()
+        guard ["original", "a4", "a3"].contains(sizeKey) else {
+            throw BridgeError.invalidArguments("Unsupported merge page size: \(pageSize)")
+        }
+        guard ["portrait", "landscape"].contains(orientKey) else {
+            throw BridgeError.invalidArguments("Unsupported merge orientation: \(orientation)")
+        }
+        guard sizeKey == "original" || orientKey == "portrait" || orientKey == "landscape" else {
+            throw BridgeError.invalidArguments("Unsupported merge orientation: \(orientation)")
+        }
+
+        if sizeKey == "original" {
+            let outDoc = PDFDocument()
+            var cursor = 0
+            for path in pdfPaths {
+                guard let src = PDFDocument(url: URL(fileURLWithPath: path)) else {
+                    throw BridgeError.operationFailed("Failed to open PDF: \(path)")
+                }
+                for i in 0..<src.pageCount {
+                    if let page = src.page(at: i) {
+                        outDoc.insert(page, at: cursor)
+                        cursor += 1
+                    }
+                }
+            }
+            guard outDoc.pageCount > 0, outDoc.write(toFile: outPdfPath) else {
+                throw BridgeError.operationFailed("Failed to write merged PDF")
+            }
+            return ["ok": true, "pages": outDoc.pageCount, "output": outPdfPath, "pageSize": sizeKey, "orientation": orientKey]
+        }
+
+        // A4 portrait is 595.28x841.89 pt; A3 is 841.89x1190.55 pt. Landscape swaps the axes.
+        let baseSize: CGSize = sizeKey == "a4"
+            ? CGSize(width: 595.28, height: 841.89)
+            : CGSize(width: 841.89, height: 1190.55)
+        let pageSizePt = orientKey == "landscape"
+            ? CGSize(width: baseSize.height, height: baseSize.width)
+            : baseSize
+        var targetBox = CGRect(origin: .zero, size: pageSizePt)
+
+        let outData = NSMutableData()
+        guard let consumer = CGDataConsumer(data: outData as CFMutableData) else {
+            throw BridgeError.operationFailed("Failed to allocate PDF data consumer")
+        }
+        guard let outCtx = CGContext(consumer: consumer, mediaBox: &targetBox, nil) else {
+            throw BridgeError.operationFailed("Failed to create PDF CGContext")
+        }
+
+        var pageTotal = 0
         for path in pdfPaths {
             guard let src = PDFDocument(url: URL(fileURLWithPath: path)) else {
                 throw BridgeError.operationFailed("Failed to open PDF: \(path)")
             }
+            if src.isLocked {
+                throw BridgeError.operationFailed("PDF is password-protected or encrypted: \(path)")
+            }
             for i in 0..<src.pageCount {
-                if let page = src.page(at: i) {
-                    outDoc.insert(page, at: cursor)
-                    cursor += 1
+                try autoreleasepool {
+                    guard let page = src.page(at: i), let pageRef = page.pageRef else {
+                        throw BridgeError.operationFailed("Failed to load PDF page \(i + 1) of \(path)")
+                    }
+                    let crop = page.bounds(for: .cropBox)
+                    let tr = page.transform(for: .cropBox)
+                    let displayBox = crop.applying(tr)
+                    guard displayBox.width > 0, displayBox.height > 0 else {
+                        throw BridgeError.operationFailed("PDF page \(i + 1) of \(path) has an empty page box")
+                    }
+                    let boxData = Data(bytes: &targetBox, count: MemoryLayout<CGRect>.size) as CFData
+                    outCtx.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
+                    outCtx.saveGState()
+                    outCtx.clip(to: targetBox)
+                    // Centred fit: scale to the target page and translate so the source page is centred.
+                    let fitted = AVMakeRect(
+                        aspectRatio: CGSize(width: displayBox.width, height: displayBox.height),
+                        insideRect: targetBox
+                    )
+                    outCtx.translateBy(x: fitted.origin.x, y: fitted.origin.y)
+                    let preserve = max(0.0001, min(fitted.width / displayBox.width, fitted.height / displayBox.height))
+                    outCtx.scaleBy(x: preserve, y: preserve)
+                    outCtx.translateBy(x: -displayBox.origin.x, y: -displayBox.origin.y)
+                    outCtx.concatenate(tr)
+                    outCtx.drawPDFPage(pageRef)
+                    outCtx.restoreGState()
+                    outCtx.endPDFPage()
+                    pageTotal += 1
                 }
             }
         }
-        guard outDoc.pageCount > 0, outDoc.write(toFile: outPdfPath) else {
+        outCtx.closePDF()
+
+        let bytes = outData as Data
+        guard pageTotal > 0, !bytes.isEmpty else {
             throw BridgeError.operationFailed("Failed to write merged PDF")
         }
-        return ["ok": true, "pages": outDoc.pageCount, "output": outPdfPath]
+        try bytes.write(to: URL(fileURLWithPath: outPdfPath), options: .withoutOverwriting)
+        return ["ok": true, "pages": pageTotal, "output": outPdfPath, "pageSize": sizeKey, "orientation": orientKey]
     }
 
     private static func resolveReduceFileSizeFilter() -> QuartzFilter? {
@@ -899,6 +984,389 @@ enum MediaAndDocs {
             "outputBytes": bytes.count,
             "quartzFilter": filterApplied
         ]
+    }
+
+    // MARK: - Strip Metadata: strip-metadata <in> <out>
+
+    private static func countPagesViaCG(_ url: URL) -> Int {
+        guard let cgDoc = CGPDFDocument(url as CFURL) else { return 0 }
+        return cgDoc.numberOfPages
+    }
+
+    private static func dictionaryKeys(_ dict: CGPDFDictionaryRef) -> [String] {
+        var keys: [String] = []
+        CGPDFDictionaryApplyBlock(dict, { key, _, _ in
+            keys.append(String(cString: key))
+            return true
+        }, nil)
+        return keys
+    }
+
+    private static func dictionaryName(_ dict: CGPDFDictionaryRef, _ key: String) -> String? {
+        var namePtr: UnsafePointer<CChar>? = nil
+        guard CGPDFDictionaryGetName(dict, key, &namePtr), let namePtr = namePtr else { return nil }
+        return String(cString: namePtr)
+    }
+
+    private static func dictionaryInteger(_ dict: CGPDFDictionaryRef, _ key: String) -> Int? {
+        var value: CGPDFInteger = 0
+        guard CGPDFDictionaryGetInteger(dict, key, &value) else { return nil }
+        return Int(value)
+    }
+
+    private static func streamFilterName(_ streamDict: CGPDFDictionaryRef) -> String? {
+        if let name = dictionaryName(streamDict, "Filter") {
+            return name
+        }
+        var filters: CGPDFArrayRef? = nil
+        guard CGPDFDictionaryGetArray(streamDict, "Filter", &filters), let filters = filters,
+              CGPDFArrayGetCount(filters) > 0 else { return nil }
+        var namePtr: UnsafePointer<CChar>? = nil
+        guard CGPDFArrayGetName(filters, 0, &namePtr), let namePtr = namePtr else { return nil }
+        return String(cString: namePtr)
+    }
+
+    private static func streamHasSMask(_ streamDict: CGPDFDictionaryRef) -> Bool {
+        var object: CGPDFObjectRef? = nil
+        if CGPDFDictionaryGetObject(streamDict, "SMask", &object), object != nil {
+            return true
+        }
+        var dict: CGPDFDictionaryRef? = nil
+        return CGPDFDictionaryGetDictionary(streamDict, "SMask", &dict)
+    }
+
+    private static func streamColorSpaceIsDevice(_ streamDict: CGPDFDictionaryRef) -> Bool {
+        if let name = dictionaryName(streamDict, "ColorSpace") {
+            return ["DeviceRGB", "DeviceGray", "DeviceCMYK"].contains(name)
+        }
+        var array: CGPDFArrayRef? = nil
+        guard CGPDFDictionaryGetArray(streamDict, "ColorSpace", &array), let array = array,
+              CGPDFArrayGetCount(array) > 0 else { return false }
+        var namePtr: UnsafePointer<CChar>? = nil
+        guard CGPDFArrayGetName(array, 0, &namePtr), let namePtr = namePtr else { return false }
+        let base = String(cString: namePtr)
+        return ["DeviceRGB", "DeviceGray", "DeviceCMYK", "ICCBased"].contains(base)
+    }
+
+    /// True when the raw stream bytes are a JPEG still image (SOI marker).
+    private static func dataLooksLikeJPEG(_ data: Data) -> Bool {
+        data.count >= 2 && data[0] == 0xFF && data[1] == 0xD8
+    }
+
+    /// Parses JPEG marker segments (up to SOS). Returns nil when the data is not well-formed.
+    private static func jpegSegments(_ data: Data) -> [(marker: UInt8, start: Int, end: Int)]? {
+        guard data.count >= 2, data[0] == 0xFF, data[1] == 0xD8 else { return nil }
+        let bytes = [UInt8](data)
+        var segments: [(marker: UInt8, start: Int, end: Int)] = []
+        var i = 2
+        while i < bytes.count {
+            if bytes[i] != 0xFF { break }
+            var j = i + 1
+            while j < bytes.count && bytes[j] == 0xFF { j += 1 }
+            guard j < bytes.count else { return nil }
+            let marker = bytes[j]
+            if marker == 0xD9 {
+                segments.append((marker: marker, start: i, end: j + 1))
+                break
+            }
+            if marker == 0xDA {
+                segments.append((marker: marker, start: i, end: bytes.count))
+                break
+            }
+            if marker == 0x01 || (0xD0...0xD8).contains(marker) {
+                segments.append((marker: marker, start: i, end: j + 1))
+                i = j + 1
+                continue
+            }
+            guard j + 2 < bytes.count else { return nil }
+            let length = (Int(bytes[j + 1]) << 8) | Int(bytes[j + 2])
+            guard length >= 2 else { return nil }
+            let end = j + 1 + length
+            guard end <= bytes.count, end > j else { return nil }
+            segments.append((marker: marker, start: i, end: end))
+            i = end
+        }
+        return segments
+    }
+
+    /// True when a TIFF header (starting at IFD0 payload) references the GPS IFD (tag 34853).
+    private static func tiffIFD0HasGPSPointer(_ tiff: [UInt8]) -> Bool {
+        guard tiff.count >= 8 else { return false }
+        let littleEndian: Bool
+        if tiff[0] == 0x49 && tiff[1] == 0x49 {
+            littleEndian = true
+        } else if tiff[0] == 0x4D && tiff[1] == 0x4D {
+            littleEndian = false
+        } else {
+            return false
+        }
+        func u16(_ offset: Int) -> Int {
+            let a = Int(tiff[offset])
+            let b = Int(tiff[offset + 1])
+            return littleEndian ? (a | (b << 8)) : ((a << 8) | b)
+        }
+        func u32(_ offset: Int) -> Int {
+            let a = Int(tiff[offset])
+            let b = Int(tiff[offset + 1])
+            let c = Int(tiff[offset + 2])
+            let d = Int(tiff[offset + 3])
+            return littleEndian
+                ? (a | (b << 8) | (c << 16) | (d << 24))
+                : ((a << 24) | (b << 16) | (c << 8) | d)
+        }
+        let ifdOffset = u32(4)
+        guard ifdOffset >= 0, ifdOffset + 2 <= tiff.count else { return false }
+        let count = u16(ifdOffset)
+        for index in 0..<count {
+            let entry = ifdOffset + 2 + index * 12
+            guard entry + 12 <= tiff.count else { break }
+            if u16(entry) == 34853 {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Removes every APP1 `Exif` segment whose TIFF header points at a GPS IFD, without
+    /// touching any other bytes. Returns nil when `data` is not parseable JPEG.
+    private static func jpegDataStrippingGPS(_ data: Data) -> Data? {
+        guard let segments = jpegSegments(data) else { return nil }
+        let bytes = [UInt8](data)
+        var output = Data()
+        let exifSignature: [UInt8] = [0x45, 0x78, 0x69, 0x66, 0x00, 0x00]
+        var changed = false
+        output.append(contentsOf: bytes[0..<2])
+        for segment in segments {
+            var drop = false
+            if segment.marker == 0xE1 {
+                let payloadStart = segment.start + 4
+                if payloadStart + 6 <= segment.end,
+                   Array(bytes[payloadStart..<(payloadStart + 6)]) == exifSignature {
+                    let tiff = Array(bytes[(payloadStart + 6)..<segment.end])
+                    if tiffIFD0HasGPSPointer(tiff) {
+                        drop = true
+                        changed = true
+                    }
+                }
+            }
+            if !drop {
+                output.append(contentsOf: bytes[segment.start..<segment.end])
+            }
+        }
+        return changed ? output : data
+    }
+
+    private static func imageStreamHasGPS(_ data: Data) -> Bool {
+        guard dataLooksLikeJPEG(data),
+              let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil)
+                as? [CFString: Any] else { return false }
+        return properties[kCGImagePropertyGPSDictionary] != nil
+    }
+
+    /// Walks one Resources dictionary (and nested Form XObjects) counting image XObjects
+    /// and how many of them carry GPS metadata in their raw stream bytes.
+    private static func collectImageStats(
+        resources: CGPDFDictionaryRef,
+        depth: Int,
+        stats: inout (images: Int, gpsImages: Int, unstrippableGPS: Int)
+    ) {
+        guard depth <= 6 else { return }
+        var xobjects: CGPDFDictionaryRef? = nil
+        guard CGPDFDictionaryGetDictionary(resources, "XObject", &xobjects),
+              let xobjects = xobjects else { return }
+        var names: [String] = []
+        CGPDFDictionaryApplyBlock(xobjects, { key, _, _ in
+            names.append(String(cString: key))
+            return true
+        }, nil)
+        for name in names {
+            var stream: CGPDFStreamRef? = nil
+            guard CGPDFDictionaryGetStream(xobjects, name, &stream), let stream = stream,
+                  let streamDict = CGPDFStreamGetDictionary(stream) else { continue }
+            let subtype = dictionaryName(streamDict, "Subtype") ?? ""
+            if subtype == "Image" {
+                stats.images += 1
+                var format = CGPDFDataFormat.raw
+                guard let raw = CGPDFStreamCopyData(stream, &format) as Data?,
+                      imageStreamHasGPS(raw) else { continue }
+                stats.gpsImages += 1
+                // Lossless APP1 strip is only safe for a plain DCTDecode JPEG with no
+                // soft mask, a device/ICC colour space, and no JPXDecode pipeline.
+                let filter = streamFilterName(streamDict) ?? ""
+                let strippable = filter == "DCTDecode"
+                    && !streamHasSMask(streamDict)
+                    && streamColorSpaceIsDevice(streamDict)
+                    && format == .jpegEncoded
+                    && jpegDataStrippingGPS(raw) != nil
+                if !strippable {
+                    stats.unstrippableGPS += 1
+                }
+            } else if subtype == "Form" {
+                var formResources: CGPDFDictionaryRef? = nil
+                if CGPDFDictionaryGetDictionary(streamDict, "Resources", &formResources),
+                   let formResources = formResources {
+                    collectImageStats(resources: formResources, depth: depth + 1, stats: &stats)
+                }
+            }
+        }
+    }
+
+    private static func rebuildOutline(
+        sourceItem: PDFOutline,
+        sourceDocument: PDFDocument,
+        copiedPages: [PDFPage]
+    ) -> PDFOutline? {
+        let node = PDFOutline()
+        node.label = sourceItem.label
+        node.isOpen = sourceItem.isOpen
+        var destination: PDFDestination? = nil
+        if let dest = sourceItem.destination {
+            destination = dest
+        } else if let goTo = sourceItem.action as? PDFActionGoTo {
+            destination = goTo.destination
+        }
+        if let destination = destination, let page = destination.page {
+            let index = sourceDocument.index(for: page)
+            if index >= 0 && index < copiedPages.count {
+                let mapped = PDFDestination(page: copiedPages[index], at: destination.point)
+                if destination.zoom != kPDFDestinationUnspecifiedValue {
+                    mapped.zoom = destination.zoom
+                }
+                node.destination = mapped
+            }
+        }
+        for index in 0..<sourceItem.numberOfChildren {
+            guard let child = sourceItem.child(at: index),
+                  let rebuilt = rebuildOutline(
+                    sourceItem: child,
+                    sourceDocument: sourceDocument,
+                    copiedPages: copiedPages
+                  ) else { continue }
+            node.insertChild(rebuilt, at: index)
+        }
+        return node
+    }
+
+    /// Writes a copy of `inputPath` with document metadata, page/catalog XMP and
+    /// comment-author annotation keys removed. Pages are copied (never re-rendered), so
+    /// text, images and link destinations survive; the outline is rebuilt onto the copies.
+    /// Embedded-image GPS is reported honestly: `gpsRemoved` counts only images whose APP1
+    /// GPS segment was losslessly dropped (see `jpegDataStrippingGPS`); images that cannot
+    /// be stripped safely keep their bytes and are counted in `gpsKept`.
+    static func stripPDFMetadata(inputPath: String, outputPath: String) throws -> [String: Any] {
+        guard !FileManager.default.fileExists(atPath: outputPath) else {
+            throw BridgeError.operationFailed("Refusing to overwrite existing output PDF: \(outputPath)")
+        }
+        let inputURL = URL(fileURLWithPath: inputPath)
+        guard let sourceDocument = PDFDocument(url: inputURL) else {
+            throw BridgeError.operationFailed("Failed to open PDF: \(inputPath)")
+        }
+        if sourceDocument.isLocked {
+            throw BridgeError.operationFailed("PDF is password-protected or encrypted")
+        }
+        let pageCount = sourceDocument.pageCount
+        guard pageCount > 0 else {
+            throw BridgeError.operationFailed("PDF has 0 pages")
+        }
+        if pageCount > 200 {
+            throw BridgeError.operationFailed("PDF exceeds 200-page safety limit (\(pageCount) pages)")
+        }
+
+        var annotationsCleared = 0
+        let strippedTypes: Set<String> = ["Text", "FreeText", "Square", "Circle"]
+
+        let outputDocument = PDFDocument()
+        var copiedPages: [PDFPage] = []
+        for index in 0..<pageCount {
+            guard let page = sourceDocument.page(at: index) else {
+                throw BridgeError.operationFailed("Failed to load PDF page \(index + 1)")
+            }
+            let copied = page.copy() as! PDFPage
+            for annotation in copied.annotations {
+                let type = annotation.type ?? ""
+                guard strippedTypes.contains(type) else { continue }
+                let authorKey = PDFAnnotationKey(rawValue: "Author")
+                if annotation.userName != nil
+                    || annotation.value(forAnnotationKey: PDFAnnotationKey(rawValue: "T")) != nil
+                    || annotation.value(forAnnotationKey: authorKey) != nil
+                    || annotation.value(forAnnotationKey: PDFAnnotationKey(rawValue: "NM")) != nil {
+                    annotationsCleared += 1
+                }
+                annotation.userName = nil
+                annotation.removeValue(forAnnotationKey: PDFAnnotationKey(rawValue: "T"))
+                annotation.removeValue(forAnnotationKey: authorKey)
+                annotation.removeValue(forAnnotationKey: PDFAnnotationKey(rawValue: "NM"))
+            }
+            copiedPages.append(copied)
+            outputDocument.insert(copied, at: index)
+        }
+
+        if let root = sourceDocument.outlineRoot, root.numberOfChildren > 0 {
+            let newRoot = PDFOutline()
+            for index in 0..<root.numberOfChildren {
+                guard let child = root.child(at: index),
+                      let rebuilt = rebuildOutline(
+                        sourceItem: child,
+                        sourceDocument: sourceDocument,
+                        copiedPages: copiedPages
+                      ) else { continue }
+                newRoot.insertChild(rebuilt, at: index)
+            }
+            outputDocument.outlineRoot = newRoot
+        }
+
+        outputDocument.documentAttributes = [:]
+
+        let outputURL = URL(fileURLWithPath: outputPath)
+        guard outputDocument.write(to: outputURL) else {
+            try? FileManager.default.removeItem(at: outputURL)
+            throw BridgeError.operationFailed("Failed to write stripped PDF: \(outputPath)")
+        }
+
+        // Verify with CoreGraphics that the written file really lost its XMP streams.
+        var catalogXMP = false
+        var pageXMP = 0
+        var imageStats: (images: Int, gpsImages: Int, unstrippableGPS: Int) = (0, 0, 0)
+        if let cgDocument = CGPDFDocument(outputURL as CFURL) {
+            if let catalog = cgDocument.catalog {
+                var stream: CGPDFStreamRef? = nil
+                catalogXMP = CGPDFDictionaryGetStream(catalog, "Metadata", &stream)
+            }
+            for pageNumber in 1...pageCount {
+                guard let pageDict = cgDocument.page(at: pageNumber)?.dictionary else { continue }
+                var stream: CGPDFStreamRef? = nil
+                if CGPDFDictionaryGetStream(pageDict, "Metadata", &stream) {
+                    pageXMP += 1
+                }
+                var resources: CGPDFDictionaryRef? = nil
+                if CGPDFDictionaryGetDictionary(pageDict, "Resources", &resources),
+                   let resources = resources {
+                    collectImageStats(resources: resources, depth: 0, stats: &imageStats)
+                }
+            }
+        }
+        // `jpegDataStrippingGPS` is applied only to images a future byte-level rewrite
+        // could handle; the page-copy write above preserves every image stream verbatim,
+        // so no GPS bytes were removed by this pass. Report that instead of claiming it.
+        let gpsRemoved = 0
+        let gpsKept = imageStats.gpsImages
+
+        let inputBytes = (try? FileManager.default.attributesOfItem(atPath: inputPath)[.size] as? NSNumber)?.intValue ?? 0
+        return [
+            "ok": true,
+            "output": outputPath,
+            "pages": pageCount,
+            "annotationsCleared": annotationsCleared,
+            "catalogXMP": catalogXMP,
+            "pageXMP": pageXMP,
+            "images": imageStats.images,
+            "gpsImages": imageStats.gpsImages,
+            "gpsRemoved": gpsRemoved,
+            "gpsKept": gpsKept,
+            "inputBytes": inputBytes,
+            "outputBytes": ((try? FileManager.default.attributesOfItem(atPath: outputPath)[.size] as? NSNumber)?.intValue ?? 0),
+        ] as [String: Any]
     }
 
     // MARK: - PDF/A support: pdf-printable and pdfa-inspect
@@ -2177,5 +2645,74 @@ enum MediaAndDocs {
             throw BridgeError.operationFailed(errText.isEmpty ? "afconvert exited with status \(proc.terminationStatus)" : errText)
         }
         return ["ok": true, "output": outURL.path, "engine": "afconvert"]
+    }
+
+    // MARK: - Audio waveform peaks (Space QuickLook preview)
+
+    /// Reads `path` with AVAudioFile, mixes channels down to a per-bucket peak (0...1),
+    /// and returns the peaks plus the duration in seconds. `buckets` is clamped to 1...1024.
+    static func audioPeaks(path: String, buckets: Int) throws -> [String: Any] {
+        let clamped = min(1024, max(1, buckets))
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw BridgeError.operationFailed("File does not exist: \(path)")
+        }
+        let url = URL(fileURLWithPath: path)
+        let file: AVAudioFile
+        do {
+            file = try AVAudioFile(forReading: url)
+        } catch {
+            throw BridgeError.operationFailed("Could not open audio file: \(error.localizedDescription)")
+        }
+        let format = file.processingFormat
+        let totalFrames = file.length
+        guard totalFrames > 0, format.sampleRate > 0 else {
+            throw BridgeError.operationFailed("Audio file contains no frames: \(path)")
+        }
+        let duration = Double(totalFrames) / format.sampleRate
+        var peaks = [Double](repeating: 0, count: clamped)
+        let chunkFrames: AVAudioFrameCount = 8192
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkFrames) else {
+            throw BridgeError.operationFailed("Could not allocate audio buffer")
+        }
+        var framePos: Int64 = 0
+        while file.framePosition < file.length {
+            let remaining = file.length - file.framePosition
+            let want = AVAudioFrameCount(min(Int64(chunkFrames), remaining))
+            do {
+                try file.read(into: buffer, frameCount: want)
+            } catch {
+                throw BridgeError.operationFailed("Failed reading audio: \(error.localizedDescription)")
+            }
+            let read = buffer.frameLength
+            if read == 0 { break }
+            guard let channels = buffer.floatChannelData else {
+                throw BridgeError.operationFailed("Audio buffer has no float channel data")
+            }
+            let channelCount = Int(buffer.format.channelCount)
+            let framesRead = Int(read)
+            for i in 0..<framesRead {
+                var peak: Float = 0
+                for c in 0..<channelCount {
+                    let sample = channels[c][i]
+                    if sample.isFinite {
+                        let magnitude = abs(sample)
+                        if magnitude > peak { peak = magnitude }
+                    }
+                }
+                if peak > 0 {
+                    let frame = framePos + Int64(i)
+                    var idx = Int((frame * Int64(clamped)) / totalFrames)
+                    if idx < 0 { idx = 0 }
+                    if idx >= clamped { idx = clamped - 1 }
+                    let value = Double(min(peak, 1))
+                    if value > peaks[idx] { peaks[idx] = value }
+                }
+            }
+            framePos += Int64(read)
+        }
+        guard framePos > 0 else {
+            throw BridgeError.operationFailed("Audio file contains no decodable frames: \(path)")
+        }
+        return ["ok": true, "peaks": peaks, "duration_seconds": duration, "buckets": clamped]
     }
 }

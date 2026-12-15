@@ -261,6 +261,85 @@ html[data-route="wheel"] body.wheel-browser-preview {
   color: #dbeafe;
 }
 
+/* Merge PDF page size (A): same capsule, violet when a non-original size is active */
+.wheel-merge-size-toggle.is-merge-size {
+  color: #ede9fe;
+  background: linear-gradient(180deg, rgba(124, 58, 237, 0.34), rgba(109, 40, 217, 0.26));
+  border-color: rgba(167, 139, 250, 0.6);
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0.5px rgba(196, 181, 253, 0.36);
+}
+
+.wheel-merge-size-toggle.is-merge-size .wheel-raw-kbd {
+  background: rgba(167, 139, 250, 0.26);
+  color: #ede9fe;
+}
+/* Group by type (G): active while the ring lists one slot per file kind */
+.wheel-group-toggle.is-grouped {
+  color: #ffedd5;
+  background: linear-gradient(180deg, rgba(255, 159, 10, 0.34), rgba(217, 119, 6, 0.26));
+  border-color: rgba(255, 170, 60, 0.6);
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.3),
+    inset 0 1px 0.5px rgba(254, 243, 199, 0.36);
+}
+
+.wheel-group-toggle.is-grouped .wheel-raw-kbd {
+  background: rgba(255, 170, 60, 0.26);
+  color: #ffedd5;
+}
+
+/* Second-row options pill under the top bar while Group by type is on */
+.wheel-group-bar {
+  position: absolute;
+  top: 38px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 20;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  pointer-events: auto;
+  padding: 3px 5px;
+  border-radius: var(--apple-radius-pill, 980px);
+  background: linear-gradient(180deg, rgba(32, 32, 36, 0.46) 0%, rgba(18, 18, 22, 0.56) 100%);
+  backdrop-filter: var(--apple-glass-blur);
+  -webkit-backdrop-filter: var(--apple-glass-blur);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow:
+    0 8px 22px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0.5px rgba(255, 255, 255, 0.26),
+    inset 0 -1px 1px rgba(255, 255, 255, 0.05);
+}
+
+.wheel-group-opt {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: rgba(245, 245, 247, 0.78);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.wheel-group-opt:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.wheel-group-opt.is-active {
+  color: #ffedd5;
+  background: rgba(255, 159, 10, 0.3);
+  border-color: rgba(255, 170, 60, 0.5);
+}
+
 .wheel-mode-btn {
   appearance: none;
   border: none;
@@ -1267,6 +1346,13 @@ html[data-route="wheel"] body.wheel-browser-preview {
   display: block;
 }
 
+.wheel-space-preview-waveform {
+  --waveform-bar: var(--apple-link-blue, #2997ff);
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
 .wheel-space-preview-fallback {
   color: rgba(245, 245, 247, 0.72);
 }
@@ -1567,6 +1653,8 @@ html[data-route="wheel"] body.wheel-browser-preview {
   .wheel-mode-pill,
   .wheel-raw-toggle,
   .wheel-face-toggle,
+  .wheel-group-toggle,
+  .wheel-group-bar,
   .wheel-outer-sub-item,
   .wheel-hub-face-pill,
   .wheel-space-preview,

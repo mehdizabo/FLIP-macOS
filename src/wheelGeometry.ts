@@ -13,6 +13,64 @@ export const WHEEL_HYSTERESIS_DEG = 3;
 export const MAX_SECTORS_PER_PAGE = 8;
 export const DRAG_DWELL_MS = 300;
 
+/**
+ * MERGE_PDF page-size cycle, advanced with `A` while a multi-PDF selection is loaded.
+ * `original` keeps today's behaviour (each source page keeps its own size).
+ */
+export type MergePageSizeOption =
+  | "ORIGINAL"
+  | "A4_PORTRAIT"
+  | "A4_LANDSCAPE"
+  | "A3_PORTRAIT"
+  | "A3_LANDSCAPE";
+
+export const MERGE_PAGE_SIZE_CYCLE: readonly MergePageSizeOption[] = [
+  "ORIGINAL",
+  "A4_PORTRAIT",
+  "A4_LANDSCAPE",
+  "A3_PORTRAIT",
+  "A3_LANDSCAPE",
+];
+
+/** Next value in the `A` cycle (wraps back to ORIGINAL); unknown input resets to ORIGINAL. */
+export function nextMergePageSizeOption(
+  current: string | null | undefined,
+): MergePageSizeOption {
+  const idx = MERGE_PAGE_SIZE_CYCLE.indexOf(
+    (current ?? "").toUpperCase() as MergePageSizeOption,
+  );
+  return MERGE_PAGE_SIZE_CYCLE[(idx + 1) % MERGE_PAGE_SIZE_CYCLE.length] ?? "ORIGINAL";
+}
+
+/** Normalizes a stored/host value to a valid cycle entry; anything unknown reads as ORIGINAL. */
+export function normalizeMergePageSizeOption(
+  value: string | null | undefined,
+): MergePageSizeOption {
+  const clean = (value ?? "").trim().toUpperCase();
+  return (MERGE_PAGE_SIZE_CYCLE as readonly string[]).includes(clean)
+    ? (clean as MergePageSizeOption)
+    : "ORIGINAL";
+}
+
+/** Bridge/engine flags for a cycle value: `original` is omitted by passing undefined size. */
+export function mergePageSizeFlags(option: string | null | undefined): {
+  pageSize: "original" | "a4" | "a3";
+  orientation: "portrait" | "landscape";
+} {
+  switch (normalizeMergePageSizeOption(option)) {
+    case "A4_PORTRAIT":
+      return { pageSize: "a4", orientation: "portrait" };
+    case "A4_LANDSCAPE":
+      return { pageSize: "a4", orientation: "landscape" };
+    case "A3_PORTRAIT":
+      return { pageSize: "a3", orientation: "portrait" };
+    case "A3_LANDSCAPE":
+      return { pageSize: "a3", orientation: "landscape" };
+    default:
+      return { pageSize: "original", orientation: "portrait" };
+  }
+}
+
 export const DEFAULT_PREFERRED_FORMATS: readonly string[] = [
   "DOCX",
   "PDF",
@@ -52,6 +110,7 @@ export const DEFAULT_PREFERRED_FORMATS: readonly string[] = [
   "M4A",
   "AAC",
   "TRANSCRIBE",
+  "GROUP_BY_TYPE",
   "AIFF",
   "ALAC",
   "CAF",
@@ -59,6 +118,7 @@ export const DEFAULT_PREFERRED_FORMATS: readonly string[] = [
   "PPTX",
   "REMOVE_BG",
   "OPTIMIZE_PDF",
+  "STRIP_METADATA",
   "PDFA",
   "COMBINE_PDF",
   "ANIMATE_GIF",
@@ -417,6 +477,9 @@ export function paginateWheelItems<T>(
     slots: pages[safePage],
   };
 }
+
+/** Token of the "Group by type" pill that filters a mixed selection to one file family. */
+export const GROUP_BY_TYPE_TOKEN = "GROUP_BY_TYPE";
 
 export interface SectorAnnouncementItem {
   subtitle: string;

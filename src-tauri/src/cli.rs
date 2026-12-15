@@ -7,7 +7,9 @@ use crate::core::quick_actions::{
 use crate::core::startup::LOGIN_ITEM_ARG;
 use crate::engines::create_new::{built_in_kinds, create_new_item};
 use crate::engines::document::xml_escape;
-use crate::engines::{convert_files_with_options, detect_tools, ConversionResult};
+use crate::engines::{
+    convert_files_with_options, convert_files_with_target_size, detect_tools, ConversionResult,
+};
 use crate::host::commands::ConversionCompletePayload;
 use serde_json::json;
 use std::ffi::OsString;
@@ -17,7 +19,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
     Gui {
         initial_url: Option<String>,
@@ -28,6 +30,7 @@ pub enum CliCommand {
         files: Vec<PathBuf>,
         formats: Vec<String>,
         raw: bool,
+        target_size_mb: Option<f64>,
     },
     New {
         kind: String,
@@ -74,8 +77,9 @@ pub fn help_text() -> String {
         "FLIP {} — Local macOS file converter & Create New File utility\n\n\
 USAGE:\n  \
   flip                                         Launch menu bar app\n  \
-  flip convert <file...> --to <FMT[,FMT2]> [--raw]
-                                               Convert file(s) locally and print JSON (--raw keeps original code/markup)\n  \
+  flip convert <file...> --to <FMT[,FMT2]> [--raw] [--target-size-mb <MB>]
+                                               Convert file(s) locally and print JSON (--raw keeps original code/markup;\n  \
+                                               --target-size-mb encodes video to about MB megabytes, from the real duration)\n  \
   flip new <kind> [--in <folder>] [--no-rename]\n                                               Create a new file/folder and print JSON\n  \
   flip wheel [--mode convert|new] [files...]   Open the radial wheel (launches FLIP if needed)\n  \
   flip settings                                Open FLIP Settings window\n  \
@@ -101,6 +105,7 @@ EXAMPLES:\n  \
   flip convert photo.heic --to PNG,JPG\n  \
   flip convert photo.jpg --to CROP_1_1,SCALE_1080P\n  \
   flip convert song.m4a --to TRANSCRIBE\n  \
+  flip convert clip.mov --to MP4 --target-size-mb 5\n  \
   flip convert report.pdf --to PDFA\n  \
   flip new md --in ~/Desktop\n  \
   flip new folder --in ~/Documents --no-rename\n  \
@@ -159,6 +164,7 @@ where
                     files: files.into_iter().map(PathBuf::from).collect(),
                     formats,
                     raw: false,
+                    target_size_mb: None,
                 }),
                 FlipUrlAction::CreateNew {
                     kind: Some(kind),
@@ -185,6 +191,7 @@ fn parse_convert_args(args: &[String]) -> Result<CliCommand, String> {
     let mut files: Vec<PathBuf> = Vec::new();
     let mut formats: Vec<String> = Vec::new();
     let mut raw = false;
+    let mut target_size_mb: Option<f64> = None;
     let mut i = 0;
     let mut positional_only = false;
 
@@ -203,6 +210,14 @@ fn parse_convert_args(args: &[String]) -> Result<CliCommand, String> {
             i += 1;
             continue;
         }
+        if !positional_only && arg == "--target-size-mb" {
+            let val = args
+                .get(i + 1)
+                .ok_or_else(|| "Missing value after `--target-size-mb`".to_string())?;
+            target_size_mb = Some(parse_target_size_mb(val)?);
+            i += 2;
+            continue;
+        }
         if !positional_only && (arg == "--to" || arg == "-t") {
             let val = args
                 .get(i + 1)
@@ -214,6 +229,11 @@ fn parse_convert_args(args: &[String]) -> Result<CliCommand, String> {
         if !positional_only {
             if let Some(val) = arg.strip_prefix("--to=") {
                 push_formats_from_str(val, &mut formats);
+                i += 1;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("--target-size-mb=") {
+                target_size_mb = Some(parse_target_size_mb(val)?);
                 i += 1;
                 continue;
             }
@@ -236,7 +256,19 @@ fn parse_convert_args(args: &[String]) -> Result<CliCommand, String> {
         files,
         formats,
         raw,
+        target_size_mb,
     })
+}
+
+fn parse_target_size_mb(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    let mb: f64 = trimmed
+        .parse()
+        .map_err(|_| format!("Invalid `--target-size-mb` value `{raw}` (expected a positive number)."))?;
+    if !mb.is_finite() || mb <= 0.0 {
+        return Err(format!("Invalid `--target-size-mb` value `{raw}` (expected a positive number)."));
+    }
+    Ok(mb)
 }
 
 fn parse_new_args(args: &[String]) -> Result<CliCommand, String> {
@@ -827,11 +859,25 @@ where
             files,
             formats,
             raw,
+            target_size_mb,
         } => {
             let resolved_files: Vec<PathBuf> =
                 files.iter().map(|p| resolve_cli_path(p, cwd)).collect();
             let cancel = Arc::new(AtomicBool::new(false));
-            match convert_files_with_options(&resolved_files, &formats, prefs, &cancel, None, raw) {
+            let conversion = if target_size_mb.is_some() {
+                convert_files_with_target_size(
+                    &resolved_files,
+                    &formats,
+                    prefs,
+                    &cancel,
+                    None,
+                    raw,
+                    target_size_mb,
+                )
+            } else {
+                convert_files_with_options(&resolved_files, &formats, prefs, &cancel, None, raw)
+            };
+            match conversion {
                 Ok(results) => {
                     let first_err = results.iter().find_map(|r| r.error.clone());
                     let success = !results.is_empty() && first_err.is_none();
@@ -1030,6 +1076,7 @@ fn preview_format_short_label(fmt: &str) -> &str {
     match fmt {
         "REMOVE_BG" => "No BG",
         "OPTIMIZE_PDF" => "Optimize",
+        "STRIP_METADATA" => "No meta",
         "TRANSCRIBE" => "To text",
         "PDFA" => "PDF/A",
         "COMBINE_PDF" => "Combine",
@@ -1538,6 +1585,7 @@ mod tests {
                 files: vec![PathBuf::from("a.png"), PathBuf::from("b.jpg")],
                 formats: vec!["WEBP".to_string(), "PDF".to_string()],
                 raw: false,
+                target_size_mb: None,
             }
         );
         assert_eq!(
@@ -1546,6 +1594,7 @@ mod tests {
                 files: vec![PathBuf::from("page.html")],
                 formats: vec!["MD".to_string()],
                 raw: true,
+                target_size_mb: None,
             }
         );
         assert_eq!(
@@ -1554,6 +1603,7 @@ mod tests {
                 files: vec![PathBuf::from("-dash.heic")],
                 formats: vec!["PNG".to_string()],
                 raw: false,
+                target_size_mb: None,
             }
         );
         // Transcription is a plain token for `--to`, and the help names it.
@@ -1563,6 +1613,7 @@ mod tests {
                 files: vec![PathBuf::from("song.m4a")],
                 formats: vec!["TRANSCRIBE".to_string()],
                 raw: false,
+                target_size_mb: None,
             }
         );
         assert!(help_text().contains("TRANSCRIBE"));
@@ -1574,6 +1625,7 @@ mod tests {
                 files: vec![PathBuf::from("report.pdf")],
                 formats: vec!["PDFA".to_string()],
                 raw: false,
+                target_size_mb: None,
             }
         );
         assert!(help_text().contains("flip convert report.pdf --to PDFA"));
@@ -1586,6 +1638,7 @@ mod tests {
                 files: vec![PathBuf::from("a.png")],
                 formats: vec!["JPG".to_string(), "WEBP".to_string()],
                 raw: false,
+                target_size_mb: None,
             }
         );
 
@@ -1602,6 +1655,30 @@ mod tests {
         assert!(parse_cli_args(["flip", "convert", "a.png"]).is_err());
         assert!(parse_cli_args(["flip", "convert", "--to", "PNG"]).is_err());
         assert!(parse_cli_args(["flip", "convert", "a.png", "--unknown"]).is_err());
+        // `--target-size-mb` parses in both spellings and rejects unusable values.
+        assert_eq!(
+            parse_cli_args(["flip", "convert", "clip.mov", "--to", "MP4", "--target-size-mb", "5"]).unwrap(),
+            CliCommand::Convert {
+                files: vec![PathBuf::from("clip.mov")],
+                formats: vec!["MP4".to_string()],
+                raw: false,
+                target_size_mb: Some(5.0),
+            }
+        );
+        assert_eq!(
+            parse_cli_args(["flip", "convert", "clip.mov", "--to", "MP4", "--target-size-mb=2.5"]).unwrap(),
+            CliCommand::Convert {
+                files: vec![PathBuf::from("clip.mov")],
+                formats: vec!["MP4".to_string()],
+                raw: false,
+                target_size_mb: Some(2.5),
+            }
+        );
+        assert!(help_text().contains("--target-size-mb"));
+        assert!(parse_cli_args(["flip", "convert", "clip.mov", "--to", "MP4", "--target-size-mb"]).is_err());
+        assert!(parse_cli_args(["flip", "convert", "clip.mov", "--to", "MP4", "--target-size-mb", "abc"]).is_err());
+        assert!(parse_cli_args(["flip", "convert", "clip.mov", "--to", "MP4", "--target-size-mb", "0"]).is_err());
+        assert!(parse_cli_args(["flip", "convert", "clip.mov", "--to", "MP4", "--target-size-mb", "-1"]).is_err());
         assert!(parse_cli_args(["flip", "new"]).is_err());
         assert!(parse_cli_args(["flip", "new", "txt", "--in"]).is_err());
         assert!(parse_cli_args(["flip", "new", "txt", "--in", ""]).is_err());
@@ -2093,17 +2170,16 @@ mod tests {
         assert_eq!(reordered_labels.first().map(String::as_str), Some("JSON"));
         assert!(reordered_svg.contains(">JSON<"), "reordered_svg={reordered_svg}");
 
-        // Single unknown file still offers ZIP; non-iWork directory renders 8 disabled placeholder sectors + "No common output format"
+        // Single unknown file still offers ZIP, and so does a lone folder (archived next to itself).
         let (_zip_svg, zip_labels) =
             render_wheel_preview_svg(&[PathBuf::from("unknown.xyz123")], "convert", None, &prefs, None);
         assert_eq!(zip_labels, vec!["ZIP".to_string()]);
 
         let plain_dir = dir.path().join("plain-folder");
         std::fs::create_dir(&plain_dir).unwrap();
-        let (empty_svg, empty_labels) =
+        let (folder_svg, folder_labels) =
             render_wheel_preview_svg(&[plain_dir], "convert", None, &prefs, None);
-        assert_eq!(empty_labels.len(), 8);
-        assert!(empty_svg.contains("No common output format"), "empty_svg={empty_svg}");
-        assert!(empty_svg.contains("opacity=\"0.42\""), "empty_svg={empty_svg}");
+        assert_eq!(folder_labels, vec!["ZIP".to_string()]);
+        assert!(folder_svg.contains(">ZIP<"), "folder_svg={folder_svg}");
     }
 }

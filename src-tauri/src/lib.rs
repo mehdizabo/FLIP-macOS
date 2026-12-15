@@ -699,6 +699,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             host::commands::switch_wheel_mode,
             host::commands::inspect_files,
             host::commands::get_thumbnail,
+            host::commands::get_audio_peaks,
             host::commands::execute_conversion,
             host::commands::execute_manual_crop,
             host::commands::cancel_conversion,

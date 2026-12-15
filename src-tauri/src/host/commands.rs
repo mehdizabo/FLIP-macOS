@@ -9,14 +9,14 @@ use crate::core::quick_actions::{self, QuickActionsStatus};
 use crate::core::startup;
 use crate::core::updater::{self, UpdateCheckResult};
 use crate::engines::bridge::{
-    self, ClipboardInspect, PermissionsStatus, ThumbnailResult,
+    self, AudioPeaksResult, ClipboardInspect, PermissionsStatus, ThumbnailResult,
 };
 use crate::engines::create_new::{
     built_in_kinds, create_new_item, ensure_templates_dir_initialized, scan_user_templates,
     CreateNewResult, NewFileKindInfo, UserTemplateInfo,
 };
 use crate::engines::{
-    convert_files_with_options, detect_tools, ConversionResult, DetectedTools, EngineError,
+    convert_files_with_merge_options, detect_tools, ConversionResult, DetectedTools, EngineError,
 };
 use crate::host::tray::{open_templates_folder_in_finder, reveal_logs_in_finder, sync_tray_and_windows};
 use crate::host::{
@@ -204,6 +204,18 @@ pub async fn get_thumbnail(path: String, size: Option<u32>) -> Result<ThumbnailR
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn get_audio_peaks(
+    path: String,
+    buckets: Option<u32>,
+) -> Result<AudioPeaksResult, String> {
+    let n = bridge::clamp_audio_peaks_buckets(buckets.unwrap_or(120));
+    tokio::task::spawn_blocking(move || bridge::audio_peaks(Path::new(&path), n))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
 pub const LONG_CONVERSION_NOTIFY_THRESHOLD_SECS: u64 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,11 +388,14 @@ fn finish_conversion_outcome(
     payload
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn execute_conversion(
     paths: Vec<String>,
     formats: Vec<String>,
     raw_mode: Option<bool>,
+    merge_page_size: Option<String>,
+    merge_orientation: Option<String>,
     window: tauri::WebviewWindow,
     app: AppHandle,
     state: State<'_, Arc<HostState>>,
@@ -424,9 +439,19 @@ pub async fn execute_conversion(
     let cancel_for_job = Arc::clone(&cancel);
     let started = std::time::Instant::now();
     let raw = raw_mode.unwrap_or(false);
+    let merge_page_size = merge_page_size
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let merge_orientation = merge_orientation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     let outcome = tokio::task::spawn_blocking(move || {
-        convert_files_with_options(
+        convert_files_with_merge_options(
             &path_bufs,
             &formats,
             &prefs,
@@ -441,6 +466,8 @@ pub async fn execute_conversion(
                 );
             }),
             raw,
+            merge_page_size.as_deref(),
+            merge_orientation.as_deref(),
         )
     })
     .await
