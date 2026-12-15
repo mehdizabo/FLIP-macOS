@@ -16,7 +16,7 @@ use crate::core::logging::log_event;
 use crate::core::naming::format_extension;
 use crate::core::policy::{
     batch_actions, ext_lower, is_media_ext, outputs, validate_container, validate_input_files,
-    EngineCapabilities, ARCHIVE_EXTS, GEO_EXTS, IMAGE_EXTS,
+    EngineCapabilities, ARCHIVE_EXTS, AUDIO_ALL_EXTS, GEO_EXTS, IMAGE_EXTS,
 };
 use crate::core::preferences::{expand_tilde_path, AppPreferences};
 use crate::core::staging::JobStaging;
@@ -1726,6 +1726,37 @@ fn convert_image_tool_unit(
     Ok(vec![committed])
 }
 
+/// Audio in, a 1920×480 transparent PNG of the waveform out, committed as `track-waveform.png`.
+fn convert_waveform_png_unit(
+    source: &Path,
+    prefs: &AppPreferences,
+    cancel: &Arc<AtomicBool>,
+    unit_progress: &dyn Fn(u8),
+) -> Result<Vec<PathBuf>, EngineError> {
+    let ext = ext_lower(source);
+    if !AUDIO_ALL_EXTS.contains(&ext.as_str()) {
+        return Err(EngineError::Unsupported(format!(
+            "Tool unavailable: .{ext} → WAVEFORM_PNG"
+        )));
+    }
+
+    validate_container(source)?;
+    let target_dir = resolve_target_dir(source, prefs)?;
+    let staging = JobStaging::create(&target_dir)?;
+    let staged = staging.staged_path("output.png");
+
+    unit_progress(35);
+    bridge::waveform_png(source, &staged, 1920, 480, Some(cancel))?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
+
+    validate_output(&staged, "PNG")?;
+    let committed = staging.commit_one(&staged, source, Some("-waveform"), "PNG")?;
+    staging.cleanup()?;
+    Ok(vec![committed])
+}
+
 /// Test-only shorthand for the no-explicit-target conversion.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
@@ -1766,6 +1797,11 @@ fn convert_single_unit_with_target(
 ) -> Result<Vec<PathBuf>, EngineError> {
     if let Some(tool) = image_tools::ImageTool::parse(format) {
         return convert_image_tool_unit(source, tool, prefs, cancel, unit_progress);
+    }
+    // The waveform quick tool is the audio counterpart of the image tools: it never touches the
+    // source, it draws the peaks into a transparent PNG beside it.
+    if format == "WAVEFORM_PNG" {
+        return convert_waveform_png_unit(source, prefs, cancel, unit_progress);
     }
 
     let available = outputs(&[source], caps);

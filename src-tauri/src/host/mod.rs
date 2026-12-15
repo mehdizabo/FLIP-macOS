@@ -5,9 +5,10 @@ pub mod watch;
 
 use crate::core::input_gate::{ShortcutOrderGate, ShortcutPressGate};
 use crate::core::logging::log_event;
+use crate::core::engine_advice::{self, EngineAdvice};
 use crate::core::policy::{
     availability_message, batch_actions, ext_lower, family_for_ext, groups_for_paths, order_formats,
-    outputs, validate_input_files, FileGroup, FormatFamily, PolicyError,
+    outputs, validate_input_files, FileGroup, FormatFamily, PolicyError, AUDIO_ALL_EXTS,
 };
 use crate::core::preferences::AppPreferences;
 use crate::engines::{bridge, detect_tools};
@@ -253,6 +254,12 @@ pub struct WheelStatePayload {
     pub origin_x: f64,
     pub origin_y: f64,
     pub availability_message: String,
+    /// The target remembered for this selection's extension, drawn as the amber "last used" arc.
+    #[serde(default)]
+    pub last_successful_target: Option<String>,
+    /// Missing optional engines that would unlock formats in this selection (FLIP 1.0.2 advice).
+    #[serde(default)]
+    pub engine_advice: Vec<EngineAdvice>,
     pub family: Option<FormatFamily>,
     #[serde(default)]
     pub image_width: Option<u32>,
@@ -270,6 +277,8 @@ impl WheelStatePayload {
         self.tool_actions = inspected.tool_actions;
         self.groups = inspected.groups;
         self.availability_message = inspected.availability_message;
+        self.last_successful_target = inspected.last_successful_target;
+        self.engine_advice = inspected.engine_advice;
         self.family = inspected.family;
         self.image_width = inspected.image_width;
         self.image_height = inspected.image_height;
@@ -290,6 +299,12 @@ pub struct InspectFilesResult {
     #[serde(default)]
     pub groups: Vec<FileGroup>,
     pub availability_message: String,
+    /// The target remembered for this selection's extension, drawn as the amber "last used" arc.
+    #[serde(default)]
+    pub last_successful_target: Option<String>,
+    /// Missing optional engines that would unlock formats in this selection (FLIP 1.0.2 advice).
+    #[serde(default)]
+    pub engine_advice: Vec<EngineAdvice>,
     pub family: Option<FormatFamily>,
     #[serde(default)]
     pub image_width: Option<u32>,
@@ -354,6 +369,8 @@ impl HostState {
                     batch_actions: Vec::new(),
                     tool_actions: Vec::new(),
                     groups: Vec::new(),
+                    last_successful_target: None,
+                    engine_advice: Vec::new(),
                     origin_x: (WHEEL_WINDOW_SIZE / 2) as f64,
                     origin_y: (WHEEL_WINDOW_SIZE / 2) as f64,
                     availability_message: "Drop local files here".to_string(),
@@ -497,6 +514,8 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
             tool_actions: Vec::new(),
             groups: Vec::new(),
             availability_message: "Drop local files here".to_string(),
+            last_successful_target: None,
+            engine_advice: Vec::new(),
             family: None,
             image_width: None,
             image_height: None,
@@ -513,10 +532,19 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
                 .and_then(|p| family_for_ext(&ext_lower(p)));
             let ordered = order_formats(&raw_outputs, family, Some(prefs));
             let batches = batch_actions(&valid);
-            let tool_actions = crate::engines::image_tools::tools_for_paths(&valid)
+            let mut tool_actions: Vec<String> = crate::engines::image_tools::tools_for_paths(&valid)
                 .into_iter()
                 .map(String::from)
                 .collect();
+            // Audio selections get the waveform export (a transparent PNG of the peaks) on top of
+            // the format wheel, like images get the crop/rotate/palette tools.
+            if !valid.is_empty()
+                && valid
+                    .iter()
+                    .all(|p| AUDIO_ALL_EXTS.contains(&ext_lower(p).as_str()))
+            {
+                tool_actions.push("WAVEFORM_PNG".to_string());
+            }
             let (image_width, image_height) =
                 if family == Some(FormatFamily::Image) && !valid.is_empty() {
                     image::image_dimensions(&valid[0])
@@ -528,6 +556,29 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
                 };
             let groups = groups_for_paths(&valid, &caps);
             let msg = availability_message(&valid, &caps);
+            // A homogeneous selection remembers one extension, so the wheel can point at the target
+            // that last worked for it (and only when that target is still offered here).
+            let shared_ext = {
+                let mut exts = valid.iter().map(|p| ext_lower(p));
+                match exts.next() {
+                    Some(first) if exts.all(|ext| ext == first) => Some(first),
+                    _ => None,
+                }
+            };
+            let last_successful_target = shared_ext
+                .as_deref()
+                .and_then(|ext| prefs.last_target_for(ext))
+                .filter(|target| ordered.iter().any(|offered| offered == target))
+                .map(str::to_string);
+            let engine_advice = engine_advice::advice_for(
+                &valid.iter().map(|p| ext_lower(p)).collect::<Vec<_>>(),
+                &engine_advice::EngineAvailability {
+                    pandoc: caps.pandoc,
+                    ffmpeg: caps.ffmpeg,
+                    ghostscript: caps.ghostscript,
+                    whisper: caps.whisper,
+                },
+            );
             InspectFilesResult {
                 files: valid
                     .into_iter()
@@ -538,6 +589,8 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
                 tool_actions,
                 groups,
                 availability_message: msg,
+                last_successful_target,
+                engine_advice,
                 family,
                 image_width,
                 image_height,
@@ -550,6 +603,8 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
             tool_actions: Vec::new(),
             groups: Vec::new(),
             availability_message: PolicyError::InvalidBatchCount.to_string(),
+            last_successful_target: None,
+            engine_advice: Vec::new(),
             family: None,
             image_width: None,
             image_height: None,
@@ -561,6 +616,8 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
             tool_actions: Vec::new(),
             groups: Vec::new(),
             availability_message: err.to_string(),
+            last_successful_target: None,
+            engine_advice: Vec::new(),
             family: None,
             image_width: None,
             image_height: None,
@@ -720,6 +777,8 @@ pub fn present_wheel_at(
             tool_actions: Vec::new(),
             groups: Vec::new(),
             availability_message: "Drop local files here".to_string(),
+            last_successful_target: None,
+            engine_advice: Vec::new(),
             family: None,
             image_width: None,
             image_height: None,
@@ -754,6 +813,8 @@ pub fn present_wheel_at(
         batch_actions: inspected.batch_actions,
         tool_actions: inspected.tool_actions,
         groups: inspected.groups,
+        last_successful_target: inspected.last_successful_target,
+        engine_advice: inspected.engine_advice,
         origin_x,
         origin_y,
         availability_message: inspected.availability_message,
@@ -942,6 +1003,8 @@ mod tests {
             origin_x: 220.0,
             origin_y: 220.0,
             availability_message: "Drop local files here".to_string(),
+            last_successful_target: None,
+            engine_advice: Vec::new(),
             family: None,
             image_width: None,
             image_height: None,
@@ -949,6 +1012,52 @@ mod tests {
     }
 
     #[test]
+    fn inspect_paths_reports_the_remembered_target_only_when_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("shot.jpg");
+        std::fs::write(&photo, [0u8; 16]).unwrap();
+        let path = photo.to_string_lossy().into_owned();
+
+        let mut prefs = AppPreferences::default();
+        prefs.record_last_target("jpg", "PNG");
+        let remembered = inspect_paths_with_prefs(&[path.clone()], &prefs);
+        assert_eq!(remembered.last_successful_target.as_deref(), Some("PNG"));
+
+        // A target that this selection cannot produce is never pointed at.
+        prefs.record_last_target("jpg", "NOT_A_TARGET");
+        let stale = inspect_paths_with_prefs(&[path], &prefs);
+        assert_eq!(stale.last_successful_target, None);
+    }
+
+    fn inspect_paths_offers_the_waveform_tool_for_audio_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = AppPreferences::default();
+        let track = dir.path().join("track.mp3");
+        std::fs::write(&track, b"ID3fake").unwrap();
+        let audio =
+            inspect_paths_with_prefs(&[track.to_string_lossy().into_owned()], &prefs);
+        assert!(
+            audio.tool_actions.contains(&"WAVEFORM_PNG".to_string()),
+            "{:?}",
+            audio.tool_actions
+        );
+
+        let image = dir.path().join("photo.png");
+        std::fs::write(&image, [0u8; 8]).unwrap();
+        let img = inspect_paths_with_prefs(&[image.to_string_lossy().into_owned()], &prefs);
+        assert!(!img.tool_actions.contains(&"WAVEFORM_PNG".to_string()));
+
+        // A mixed selection gets neither: the tool converts one kind of file.
+        let mixed = inspect_paths_with_prefs(
+            &[
+                dir.path().join("track.mp3").to_string_lossy().into_owned(),
+                dir.path().join("photo.png").to_string_lossy().into_owned(),
+            ],
+            &prefs,
+        );
+        assert!(!mixed.tool_actions.contains(&"WAVEFORM_PNG".to_string()));
+    }
+
     fn inspect_paths_populates_image_dimensions_and_clears_for_non_images() {
         let dir = tempdir().unwrap();
         let prefs = AppPreferences::default();

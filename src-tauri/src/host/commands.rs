@@ -707,6 +707,14 @@ pub fn record_recent_conversion(
                     });
                     added = true;
                 }
+                // Remember which target last worked for this source extension: the wheel points an
+                // amber arc at it the next time the same kind of file is selected (FLIP 0.6.0).
+                if let Some(ext) = Path::new(&r.source)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                {
+                    prefs_guard.record_last_target(ext, &r.format);
+                }
             }
         }
         if added {

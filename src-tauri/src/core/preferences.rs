@@ -1,7 +1,7 @@
 use crate::core::logging::log_event;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -112,6 +112,8 @@ pub struct AppPreferences {
     pub hold_to_open_enabled: bool,
     #[serde(default = "default_hold_to_open_ms")]
     pub hold_to_open_ms: u32,
+    #[serde(default)]
+    pub last_successful_targets: BTreeMap<String, String>,
 }
 
 impl Default for AppPreferences {
@@ -147,6 +149,7 @@ impl Default for AppPreferences {
             recipes: Vec::new(),
             hold_to_open_enabled: false,
             hold_to_open_ms: default_hold_to_open_ms(),
+            last_successful_targets: BTreeMap::new(),
         }
     }
 }
@@ -161,6 +164,13 @@ pub fn default_haptic_intensity() -> String {
 
 pub fn default_aura_enabled() -> bool {
     true
+}
+
+fn normalize_source_ext(source_ext: &str) -> String {
+    source_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_lowercase()
 }
 
 pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
@@ -378,6 +388,23 @@ impl AppPreferences {
                 }
             }
         }
+    }
+
+    pub fn record_last_target(&mut self, source_ext: &str, target: &str) {
+        let key = normalize_source_ext(source_ext);
+        let target = target.trim();
+        if key.is_empty() || target.is_empty() {
+            return;
+        }
+        self.last_successful_targets.insert(key, target.to_string());
+    }
+
+    pub fn last_target_for(&self, source_ext: &str) -> Option<&str> {
+        let key = normalize_source_ext(source_ext);
+        if key.is_empty() {
+            return None;
+        }
+        self.last_successful_targets.get(&key).map(String::as_str)
     }
 
     pub fn recipe_for_format(&self, format: &str) -> Option<&Recipe> {
@@ -686,5 +713,69 @@ mod tests {
 
         let raw = fs::read_to_string(&path).unwrap();
         assert!(raw.contains(r#""auraEnabled": false"#));
+    }
+
+    #[test]
+    fn record_and_read_last_target() {
+        let mut prefs = AppPreferences::default();
+        prefs.record_last_target("jpg", "JPEG");
+        assert_eq!(prefs.last_target_for("jpg"), Some("JPEG"));
+        assert_eq!(prefs.last_target_for("png"), None);
+    }
+
+    #[test]
+    fn last_target_normalizes_source_extension() {
+        let mut prefs = AppPreferences::default();
+        prefs.record_last_target(".JPG", "JPEG");
+        assert_eq!(prefs.last_target_for("jpg"), Some("JPEG"));
+        assert_eq!(prefs.last_target_for(".JPG"), Some("JPEG"));
+        assert_eq!(prefs.last_target_for(" JPG "), Some("JPEG"));
+        assert!(prefs.last_successful_targets.contains_key("jpg"));
+        assert!(!prefs.last_successful_targets.contains_key(".JPG"));
+    }
+
+    #[test]
+    fn last_target_ignores_empty_extension_or_target() {
+        let mut prefs = AppPreferences::default();
+        prefs.record_last_target("", "JPEG");
+        prefs.record_last_target(".", "JPEG");
+        prefs.record_last_target("jpg", "");
+        prefs.record_last_target("jpg", "   ");
+        assert!(prefs.last_successful_targets.is_empty());
+        assert_eq!(prefs.last_target_for(""), None);
+        assert_eq!(prefs.last_target_for("."), None);
+    }
+
+    #[test]
+    fn last_successful_targets_survive_json_roundtrip() {
+        let mut prefs = AppPreferences::default();
+        prefs.record_last_target("pdf", "PDFA");
+        prefs.record_last_target(".DOCX", "MERGE_PDF");
+
+        let raw = serde_json::to_string(&prefs).unwrap();
+        assert!(raw.contains(r#""lastSuccessfulTargets":{"docx":"MERGE_PDF","pdf":"PDFA"}"#));
+        let loaded: AppPreferences = serde_json::from_str(&raw).unwrap();
+        assert_eq!(loaded.last_target_for("pdf"), Some("PDFA"));
+        assert_eq!(loaded.last_target_for("docx"), Some("MERGE_PDF"));
+        assert_eq!(loaded.last_successful_targets, prefs.last_successful_targets);
+    }
+
+    #[test]
+    fn last_successful_targets_default_when_absent_from_old_json() {
+        let legacy: AppPreferences =
+            serde_json::from_str(r#"{"soundEnabled":true,"version":1}"#).unwrap();
+        assert!(legacy.last_successful_targets.is_empty());
+        assert_eq!(legacy.last_target_for("jpg"), None);
+    }
+
+    #[test]
+    fn last_target_preserves_target_token_as_given() {
+        let mut prefs = AppPreferences::default();
+        prefs.record_last_target("pdf", "PDFA");
+        prefs.record_last_target("pdf", "MERGE_PDF");
+        assert_eq!(prefs.last_target_for("pdf"), Some("MERGE_PDF"));
+
+        prefs.record_last_target("wav", " MP3 ");
+        assert_eq!(prefs.last_target_for("wav"), Some("MP3"));
     }
 }

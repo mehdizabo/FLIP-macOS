@@ -2958,4 +2958,80 @@ enum MediaAndDocs {
         }
         return ["ok": true, "peaks": peaks, "duration_seconds": duration, "buckets": clamped]
     }
+
+    // MARK: - Waveform PNG (FLIP 0.6 "Waveform" tool)
+
+    /// Draws the audio waveform of `inputPath` as vertical bars in a transparent-background PNG
+    /// at `outputPath` (never overwrites). Peaks come from `audioPeaks` above; one peak bucket
+    /// is stretched/compressed to one bar per pixel column. Bars are FLIP orange, opaque, with a
+    /// minimum height of 1 px so silence still renders as a centre line.
+    static func waveformPNG(inputPath: String, outputPath: String, width: Int, height: Int) -> [String: Any] {
+        // Dimension limits mirror the audio-peaks bucket clamp: at least 1x1, at most 8192 on each side.
+        guard (1...8192).contains(width), (1...8192).contains(height) else {
+            return ["ok": false, "error": "waveform-png dimensions must be between 1 and 8192 pixels (got \(width)x\(height))"]
+        }
+        guard !FileManager.default.fileExists(atPath: outputPath),
+              (try? FileManager.default.attributesOfItem(atPath: outputPath)) == nil else {
+            return ["ok": false, "error": "Refusing to overwrite existing output PNG: \(outputPath)"]
+        }
+
+        let peaksResult: [String: Any]
+        do {
+            // One bucket per pixel column; audioPeaks clamps the request to 1024, so for
+            // wider canvases the bars are upsampled from those peaks below.
+            peaksResult = try audioPeaks(path: inputPath, buckets: width)
+        } catch {
+            return ["ok": false, "error": error.localizedDescription]
+        }
+        guard let peaks = peaksResult["peaks"] as? [Double], !peaks.isEmpty,
+              let duration = peaksResult["duration_seconds"] as? Double else {
+            return ["ok": false, "error": "Could not read audio peaks: \(inputPath)"]
+        }
+
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: nil,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: colorSpace,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return ["ok": false, "error": "Failed to allocate waveform render context"]
+        }
+        // Transparent background: the context starts cleared; draw only the bars (no fill).
+
+        // FLIP orange.
+        ctx.setFillColor(CGColor(red: 1.0, green: 0.48, blue: 0.0, alpha: 1.0))
+        let midY = CGFloat(height) / 2.0
+        let usableH = max(1.0, CGFloat(height) - 4.0) // few-pixel margin top/bottom
+        for x in 0..<width {
+            let idx = min(peaks.count - 1, (x * peaks.count) / max(1, width))
+            let peak = min(1.0, max(0.0, peaks[idx]))
+            let barH = max(1.0, CGFloat(peak) * usableH)
+            let rect = CGRect(x: CGFloat(x), y: midY - barH / 2.0, width: 1.0, height: barH)
+            ctx.fill(rect)
+        }
+
+        guard let image = ctx.makeImage() else {
+            return ["ok": false, "error": "Failed to render waveform image"]
+        }
+        let outURL = URL(fileURLWithPath: outputPath)
+        guard let dest = CGImageDestinationCreateWithURL(
+            outURL as CFURL,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            return ["ok": false, "error": "Failed to create image destination for \(outputPath)"]
+        }
+        CGImageDestinationAddImage(dest, image, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            try? FileManager.default.removeItem(at: outURL)
+            return ["ok": false, "error": "Failed to finalize image file \(outputPath)"]
+        }
+
+        return ["ok": true, "output": outputPath, "width": width, "height": height, "duration": duration]
+    }
 }

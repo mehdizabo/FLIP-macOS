@@ -12,6 +12,7 @@ func printUsage() {
       permissions [--prompt-ax] [--open-ax] [--open-automation] [--open-input-monitoring]
       thumbnail <path> [size]
       audio-peaks <path> [buckets]
+      waveform-png <input-audio> <output.png> [--width N] [--height N]
       ocr <image-path> [out-txt-path]
       ocr-boxes <image-path>
       convert-pdf render <pdf> <out-dir> <format> [dpi]
@@ -128,6 +129,33 @@ func runCLI() {
         } catch {
             failExit(error.localizedDescription)
         }
+
+    case "waveform-png":
+        guard args.count >= 3 else { failJSON("waveform-png <input-audio> <output.png> [--width N] [--height N]") }
+        var width = 1920
+        var height = 480
+        var i = 3
+        while i < args.count {
+            switch args[i] {
+            case "--width":
+                guard i + 1 < args.count, let value = Int(args[i + 1]) else {
+                    failJSON("--width expects an integer value")
+                }
+                width = value
+                i += 2
+            case "--height":
+                guard i + 1 < args.count, let value = Int(args[i + 1]) else {
+                    failJSON("--height expects an integer value")
+                }
+                height = value
+                i += 2
+            default:
+                failJSON("Unknown waveform-png option: \(args[i])")
+            }
+        }
+        let res = MediaAndDocs.waveformPNG(inputPath: args[1], outputPath: args[2], width: width, height: height)
+        writeJSON(res)
+        if (res["ok"] as? Bool) != true { exit(1) }
 
     case "ocr":
         guard args.count >= 2 else { failExit("ocr requires <image-path> [out-txt-path]") }

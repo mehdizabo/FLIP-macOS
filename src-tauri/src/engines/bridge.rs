@@ -530,6 +530,26 @@ pub fn strip_pdf_metadata(
     run_bridge_json(&args, 120, cancel)
 }
 
+/// Draws an audio file's waveform into a transparent PNG (the wheel's "waveform" quick tool).
+pub fn waveform_png(
+    input: &Path,
+    output_png: &Path,
+    width: u32,
+    height: u32,
+    cancel: Option<&Arc<AtomicBool>>,
+) -> Result<Value, BridgeError> {
+    let args = vec![
+        "waveform-png".to_string(),
+        input.to_string_lossy().into_owned(),
+        output_png.to_string_lossy().into_owned(),
+        "--width".to_string(),
+        width.to_string(),
+        "--height".to_string(),
+        height.to_string(),
+    ];
+    run_bridge_json(&args, 120, cancel)
+}
+
 pub fn create_iwork(kind: &str, output: &Path) -> Result<Value, BridgeError> {
     let args = vec![
         "create-iwork".to_string(),
