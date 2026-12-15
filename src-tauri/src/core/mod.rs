@@ -1,3 +1,4 @@
+pub mod engine_advice;
 pub mod input_gate;
 pub mod ipc_socket;
 pub mod logging;
