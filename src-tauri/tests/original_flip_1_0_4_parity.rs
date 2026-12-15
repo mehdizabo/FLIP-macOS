@@ -263,6 +263,50 @@ fn gaps_against_flip_1_0_4_match_the_checked_in_ledger() {
 }
 
 #[test]
+fn the_wave2_formats_close_their_gaps() {
+    // Guard for the wave-2 work: these targets must never reappear in the ledger.
+    let caps = EngineCapabilities::all();
+    let outputs_for = |ext: &str| {
+        outputs(&[PathBuf::from(format!("/tmp/flip-parity/sample.{ext}"))], &caps)
+    };
+
+    let mp4 = outputs_for("mp4");
+    for covered in [
+        "HEVC", "MPEG", "MPG", "DIVX", "XVID", "RMVB", "MD", "FLAC", "OGG", "OPUS", "AAC", "AIFF",
+        "ALAC", "CAF", "DTS", "RA", "WMA",
+    ] {
+        assert!(mp4.contains(&covered.to_string()), "mp4 missing {covered}");
+    }
+    let wav = outputs_for("wav");
+    for covered in ["DTS", "RA", "WMA", "MD"] {
+        assert!(wav.contains(&covered.to_string()), "wav missing {covered}");
+    }
+    for ext in ["json", "csv", "yaml", "xml", "toml", "xlsx", "tsv", "jsonl", "ini"] {
+        let have = outputs_for(ext);
+        for covered in ["TSV", "INI", "JSONL"] {
+            if token(ext) != covered {
+                assert!(have.contains(&covered.to_string()), "{ext} missing {covered}");
+            }
+        }
+    }
+    for ext in ["zip", "tar", "gz", "tgz", "7z", "rar", "cbz"] {
+        assert!(
+            outputs_for(ext).iter().any(|o| o == "UNZIP"),
+            ".{ext} must offer UNZIP"
+        );
+    }
+    for ext in ["png", "jpg", "webp", "bmp"] {
+        assert!(
+            outputs_for(ext).contains(&"PDFA".to_string()),
+            "{ext} missing PDFA with Ghostscript"
+        );
+    }
+    for ext in ["hevc", "mpeg", "mpg", "ra", "tsv", "jsonl", "ini", "tar", "gz", "tgz", "7z", "rar", "cbz"] {
+        assert!(!outputs_for(ext).is_empty(), ".{ext} must be recognised");
+    }
+}
+
+#[test]
 fn the_new_ffmpeg_containers_and_subtitles_close_their_gaps() {
     // Guard for the wave-1 media work: these must never reappear in the ledger.
     let gaps = computed_gaps();

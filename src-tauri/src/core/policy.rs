@@ -89,13 +89,13 @@ pub const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif", "heic", "heif", "avif", "icns",
     "ico", "svg",
 ];
-pub const DATA_EXTS: &[&str] = &["json", "yaml", "yml", "toml", "xml", "csv", "xlsx"];
+pub const DATA_EXTS: &[&str] = &["json", "yaml", "yml", "toml", "xml", "csv", "xlsx", "tsv", "jsonl", "ini"];
 pub const AUDIO_NATIVE_EXTS: &[&str] = &[
     "wav", "aiff", "aif", "m4a", "aac", "alac", "caf", "flac", "mp3",
 ];
 pub const AUDIO_ALL_EXTS: &[&str] = &[
     "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif", "alac", "caf", "ac3",
-    "eac3", "dts", "ape", "wv", "mp2", "amr", "au", "voc", "mka",
+    "eac3", "dts", "ape", "wv", "mp2", "amr", "au", "voc", "mka", "ra",
 ];
 pub const AUDIO_FFMPEG_ONLY_EXTS: &[&str] = &[
     "ac3", "eac3", "dts", "ape", "wv", "mp2", "amr", "au", "voc", "mka",
@@ -103,11 +103,11 @@ pub const AUDIO_FFMPEG_ONLY_EXTS: &[&str] = &[
 pub const VIDEO_NATIVE_EXTS: &[&str] = &["mp4", "mov", "m4v"];
 pub const VIDEO_ALL_EXTS: &[&str] = &[
     "mp4", "mkv", "webm", "avi", "mov", "wmv", "m4v", "3gp", "3g2", "ts", "m2ts", "mts", "flv",
-    "f4v", "asf", "vob", "rm", "rmvb", "ogv", "m2v", "divx", "xvid",
+    "f4v", "asf", "vob", "rm", "rmvb", "ogv", "m2v", "divx", "xvid", "hevc", "mpeg", "mpg",
 ];
 pub const VIDEO_FFMPEG_ONLY_EXTS: &[&str] = &[
     "3gp", "3g2", "ts", "m2ts", "mts", "flv", "f4v", "asf", "vob", "rm", "rmvb", "ogv", "m2v",
-    "divx", "xvid",
+    "divx", "xvid", "hevc", "mpeg", "mpg",
 ];
 /// Subtitle text formats: recognised inputs, converted through the same FFmpeg engine.
 pub const SUBTITLE_EXTS: &[&str] = &["srt", "vtt", "ass", "ssa"];
@@ -116,7 +116,7 @@ pub const DOC_NATIVE_EXTS: &[&str] = &[
 ];
 pub const DOC_PANDOC_ONLY_EXTS: &[&str] = &[];
 pub const IWORK_EXTS: &[&str] = &["pages", "numbers", "key"];
-pub const ARCHIVE_EXTS: &[&str] = &["zip"];
+pub const ARCHIVE_EXTS: &[&str] = &["zip", "tar", "gz", "tgz", "7z", "rar", "cbz"];
 
 pub fn ext_lower(path: &Path) -> String {
     path.extension()
@@ -181,25 +181,67 @@ fn subtitle_targets() -> Vec<&'static str> {
 }
 
 /// Wave-1 extended audio targets (containers with a reliable local FFmpeg encoder).
+/// AMR is deliberately absent: this FFmpeg ships no AMR encoder, so it stays read-only.
 fn extended_audio_targets() -> Vec<&'static str> {
-    vec!["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA"]
+    vec!["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA", "DTS", "RA", "WMA"]
 }
 
 /// Wave-1 extended video targets (containers with a reliable local FFmpeg encoder).
 fn extended_video_targets() -> Vec<&'static str> {
-    vec!["3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV", "RM"]
+    vec![
+        "3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV", "RM", "HEVC", "MPEG", "MPG",
+        "DIVX", "XVID", "RMVB", "MD",
+    ]
+}
+
+/// Targets a video-shaped FFmpeg source can reach. Shared by real video extensions and by GIF,
+/// which FFmpeg also treats as a video container.
+fn ffmpeg_video_targets(caps: &EngineCapabilities) -> Vec<&'static str> {
+    let mut out = vec!["MP4", "MOV", "GIF", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V"];
+    out.extend(extended_video_targets());
+    // The audio track can be saved into every audio container the engine knows, as the
+    // original FLIP offers from a video source.
+    out.extend(["FLAC", "OGG", "OPUS", "AAC", "AIFF", "ALAC", "CAF"]);
+    out.extend(extended_audio_targets());
+    out.extend(subtitle_targets());
+    if caps.whisper {
+        out.push("TRANSCRIBE");
+    }
+    out
 }
 
 fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static str> {
     match ext {
         e if IMAGE_EXTS.contains(&e) => {
-            vec![
+            let mut out = vec![
                 "PNG", "JPG", "WEBP", "HEIC", "PDF", "TIFF", "GIF", "BMP", "ICO", "ICNS", "TXT",
                 "REMOVE_BG",
-            ]
+            ];
+            // An image can reach PDF/A through an intermediate PDF, so it needs the same
+            // Ghostscript capability a PDF source does.
+            if caps.ghostscript {
+                out.push("PDFA");
+            }
+            // GIF is a video container too: FFmpeg converts it to the whole media matrix.
+            if e == "gif" && caps.ffmpeg {
+                for t in ffmpeg_video_targets(caps) {
+                    if !out.contains(&t) {
+                        out.push(t);
+                    }
+                }
+            }
+            out
         }
         e if DATA_EXTS.contains(&e) => {
-            vec!["JSON", "YAML", "TOML", "XML", "CSV", "XLSX", "TXT", "HTML", "MD", "PDF"]
+            let mut out = vec![
+                "JSON", "JSONL", "YAML", "TOML", "XML", "CSV", "TSV", "INI", "XLSX", "TXT", "HTML",
+                "MD", "PDF",
+            ];
+            // PDF/A through an intermediate PDF, same capability as a PDF source.
+            if caps.ghostscript {
+                out.push("PDFA");
+            }
+            out
         }
         e if AUDIO_ALL_EXTS.contains(&e) => {
             if caps.ffmpeg {
@@ -207,6 +249,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
                     "MP3", "M4A", "WAV", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC",
                 ];
                 out.extend(extended_audio_targets());
+                out.push("MD");
                 if caps.whisper {
                     out.push("TRANSCRIBE");
                 }
@@ -223,15 +266,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
         }
         e if VIDEO_ALL_EXTS.contains(&e) => {
             if caps.ffmpeg {
-                let mut out = vec!["MP4", "MOV", "GIF", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V"];
-                out.extend(extended_video_targets());
-                // Audio-track extraction into the extended containers, as the original FLIP offers.
-                out.extend(extended_audio_targets());
-                out.extend(subtitle_targets());
-                if caps.whisper {
-                    out.push("TRANSCRIBE");
-                }
-                out
+                ffmpeg_video_targets(caps)
             } else if VIDEO_NATIVE_EXTS.contains(&e) {
                 let mut out = vec!["MP4", "MOV", "M4V", "M4A", "WAV", "GIF"];
                 if caps.whisper {
@@ -266,10 +301,17 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             }
             out
         }
-        e if DOC_NATIVE_EXTS.contains(&e) => vec![
-            "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP", "HEIC",
-            "EPUB", "FB2", "RST",
-        ],
+        e if DOC_NATIVE_EXTS.contains(&e) => {
+            let mut out = vec![
+                "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP", "HEIC",
+                "EPUB", "FB2", "RST",
+            ];
+            // PDF/A through an intermediate PDF, same capability as a PDF source.
+            if caps.ghostscript {
+                out.push("PDFA");
+            }
+            out
+        }
         e if DOC_PANDOC_ONLY_EXTS.contains(&e) => {
             if caps.pandoc {
                 vec![
@@ -890,7 +932,8 @@ mod tests {
 
         let json_out: HashSet<String> = outputs(&["data.json"], &native).into_iter().collect();
         let expected: HashSet<String> = [
-            "YAML", "TOML", "XML", "CSV", "XLSX", "TXT", "HTML", "MD", "PDF", "ZIP",
+            "YAML", "TOML", "XML", "CSV", "JSONL", "TSV", "INI", "XLSX", "TXT", "HTML", "MD", "PDF",
+            "ZIP",
         ]
             .into_iter()
             .map(String::from)
@@ -899,7 +942,8 @@ mod tests {
 
         let xlsx_out: HashSet<String> = outputs(&["sheet.xlsx"], &native).into_iter().collect();
         let xlsx_expected: HashSet<String> = [
-            "JSON", "YAML", "TOML", "XML", "CSV", "TXT", "HTML", "MD", "PDF", "ZIP",
+            "JSON", "YAML", "TOML", "XML", "CSV", "JSONL", "TSV", "INI", "TXT", "HTML", "MD", "PDF",
+            "ZIP",
         ]
             .into_iter()
             .map(String::from)
@@ -1040,11 +1084,10 @@ mod tests {
         base.retain(|f| f != "PDFA");
         assert_eq!(base, off, "the other PDF targets changed");
 
-        // Every other kind of file never offers PDFA, whatever the capabilities.
-        for ext in [
-            "png", "jpg", "heic", "txt", "md", "docx", "json", "csv", "mp3", "m4a", "mp4", "mkv",
-            "zip", "epub", "rtf",
-        ] {
+        // Families without a PDF route never offer PDFA, whatever the capabilities. Documents,
+        // data tables and images reach it through an intermediate PDF, so they are covered by
+        // dedicated assertions below.
+        for ext in ["mp3", "m4a", "mp4", "mkv", "zip", "srt", "css"] {
             let file = format!("file.{ext}");
             for caps in [&with, &EngineCapabilities::all()] {
                 assert!(
@@ -1052,6 +1095,18 @@ mod tests {
                     "{file} must never offer PDFA"
                 );
             }
+        }
+        // Images, data and text documents reach PDF/A through an intermediate PDF.
+        for ext in ["png", "jpg", "heic", "json", "csv", "txt", "md", "docx"] {
+            let file = format!("file.{ext}");
+            assert!(
+                !outputs(&[file.as_str()], &without).contains(&"PDFA".to_string()),
+                "{file} offered PDFA without Ghostscript"
+            );
+            assert!(
+                outputs(&[file.as_str()], &with).contains(&"PDFA".to_string()),
+                "{file} missing PDFA with Ghostscript"
+            );
         }
         assert!(outputs(&["slides.pdf"], &EngineCapabilities::all()).contains(&"PDFA".to_string()));
     }
@@ -1071,15 +1126,18 @@ mod tests {
         assert!(two_off.contains(&"OPTIMIZE_PDF".to_string()), "{two_off:?}");
         assert!(!two_off.contains(&"PDFA".to_string()), "{two_off:?}");
 
-        // A PDF and an image: the intersection drops every PDF-only token, PDFA included.
+        // A PDF and an image: PDF-only tokens are dropped, OPTIMIZE_PDF included. PDFA stays,
+        // because images reach it too through an intermediate PDF.
         let mixed = outputs(&["a.pdf", "photo.jpg"], &with);
-        assert!(!mixed.contains(&"PDFA".to_string()), "mixed selection offered PDFA: {mixed:?}");
+        assert!(mixed.contains(&"PDFA".to_string()), "mixed selection missing PDFA: {mixed:?}");
         assert!(
             !mixed.contains(&"OPTIMIZE_PDF".to_string()),
             "mixed selection offered OPTIMIZE_PDF: {mixed:?}"
         );
         let mixed_all = outputs(&["a.pdf", "photo.jpg"], &EngineCapabilities::all());
-        assert!(!mixed_all.contains(&"PDFA".to_string()), "{mixed_all:?}");
+        assert!(mixed_all.contains(&"PDFA".to_string()), "{mixed_all:?}");
+        let mixed_off = outputs(&["a.pdf", "photo.jpg"], &EngineCapabilities::native_only());
+        assert!(!mixed_off.contains(&"PDFA".to_string()), "{mixed_off:?}");
     }
 
     #[test]

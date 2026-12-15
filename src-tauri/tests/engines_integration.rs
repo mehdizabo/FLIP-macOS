@@ -544,17 +544,35 @@ fn ffmpeg_wave1_new_containers_and_subtitles_convert() {
     let ac3_to_wav = convert_files(std::slice::from_ref(&ac3_path), &["WAV".into()], &prefs, &cancel, None).unwrap();
     assert!(ac3_to_wav[0].error.is_none(), "ac3 -> WAV failed: {:?}", ac3_to_wav[0].error);
 
-    // DTS / APE / AMR / MP2 are recognised inputs, but local ffmpeg cannot encode them:
-    // policy must still offer the common targets (read path), while writing DTS
-    // must error cleanly instead of producing garbage.
+    // DTS / APE / AMR / MP2 are recognised inputs. DTS can now be written when the local
+    // ffmpeg ships the `dca` encoder; when it does not, it must error cleanly instead of
+    // producing garbage.
     for ext in ["dts", "ape", "amr", "mp2"] {
         assert!(family_for_ext(ext).is_some(), ".{ext} must be recognised");
         let outs = outputs(&[dir.path().join(format!("probe.{ext}"))], &all);
         assert!(outs.contains(&"MP3".to_string()), ".{ext} with ffmpeg must offer MP3, got {outs:?}");
     }
-    let dts_out = dir.path().join("should_not_exist.dts");
-    let err = media::convert(&tick_wav, "DTS", &dts_out, &tools, &cancel, &|_| {});
-    assert!(err.is_err(), "writing DTS without a DTS encoder must fail cleanly");
+    let has_dca = String::from_utf8_lossy(
+        &Command::new(&ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .lines()
+    .any(|l| l.split_whitespace().nth(1) == Some("dca"));
+    let dts_out = dir.path().join("probe_out.dts");
+    let dts_result = media::convert(&tick_wav, "DTS", &dts_out, &tools, &cancel, &|_| {});
+    if has_dca {
+        assert!(
+            dts_result.is_ok(),
+            "writing DTS with a dca encoder must succeed: {:?}",
+            dts_result.err()
+        );
+        assert!(dts_out.exists(), "DTS output was not written");
+    } else {
+        assert!(dts_result.is_err(), "writing DTS without a DTS encoder must fail cleanly");
+    }
 
     // Subtitles: srt -> vtt/ass, vtt -> srt, ass -> srt.
     let srt_in = dir.path().join("subs.srt");
@@ -3415,4 +3433,71 @@ fn raw_mode_preserves_verbatim_code_and_renders_literal_pdf_while_smart_mode_con
     let bad_res = convert_files_with_options(&[bad_utf8], &["MD".into()], &prefs, &cancel, None, true).unwrap();
     assert!(bad_res[0].error.is_some());
     assert!(bad_res[0].outputs.is_empty());
+}
+
+/// Wave 2: new FFmpeg containers (HEVC, MPEG, MPG, DIVX, XVID, RMVB, MD report, RA, WMA, DTS),
+/// archive extraction for TAR/TGZ/GZ and TSV/INI/JSONL data conversions.
+#[test]
+fn wave2_media_archive_and_data_formats_convert() {
+    let dir = tempdir().unwrap();
+    let prefs = AppPreferences::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let tools = detect_tools(Some(&prefs));
+
+    // --- Data: JSON -> TSV / INI / JSONL and back ---
+    let json_in = dir.path().join("sample.json");
+    fs::write(&json_in, r#"{"name":"flip","version":1,"tags":["a","b"]}"#).unwrap();
+    let dres = convert_files(
+        std::slice::from_ref(&json_in),
+        &["TSV".to_string(), "INI".to_string(), "JSONL".to_string()],
+        &prefs, &cancel, None,
+    ).unwrap();
+    for r in &dres {
+        assert!(r.error.is_none(), "json -> {} failed: {:?}", r.format, r.error);
+        assert!(!r.outputs.is_empty(), "json -> {} produced nothing", r.format);
+        let text = fs::read_to_string(&r.outputs[0]).unwrap();
+        assert!(!text.trim().is_empty(), "json -> {} output is empty", r.format);
+    }
+    let tsv_out = PathBuf::from(&dres.iter().find(|r| r.format == "TSV").unwrap().outputs[0]);
+    let back = convert_files(std::slice::from_ref(&tsv_out), &["JSON".to_string()], &prefs, &cancel, None).unwrap();
+    assert!(back[0].error.is_none(), "tsv -> JSON failed: {:?}", back[0].error);
+
+    // --- Archives: TAR / TGZ / GZ creation and extraction through the pipeline ---
+    let note = dir.path().join("note.txt");
+    fs::write(&note, b"archive payload").unwrap();
+    let tar_out = dir.path().join("bundle.tar");
+    flip_lib::engines::archive::tar_files(std::slice::from_ref(&note), &tar_out, &cancel).unwrap();
+    let extract = dir.path().join("bundle");
+    let xres = convert_files(std::slice::from_ref(&tar_out), &["UNZIP".to_string()], &prefs, &cancel, None).unwrap();
+    assert!(xres[0].error.is_none(), "tar -> UNZIP failed: {:?}", xres[0].error);
+    let extract_dir = PathBuf::from(&xres[0].outputs[0]);
+    assert!(extract_dir.join("note.txt").exists() || extract.join("note.txt").exists());
+    let gz_out = dir.path().join("note.txt.gz");
+    flip_lib::engines::archive::gz_file(std::slice::from_ref(&note), &gz_out, &cancel).unwrap();
+    let gz_res = convert_files(std::slice::from_ref(&gz_out), &["UNZIP".to_string()], &prefs, &cancel, None).unwrap();
+    assert!(gz_res[0].error.is_none(), "gz -> UNZIP failed: {:?}", gz_res[0].error);
+
+    // --- Media: new FFmpeg target containers + metadata report (needs ffmpeg) ---
+    let Some(ffmpeg) = tools.ffmpeg.clone() else { return; };
+    let mp4 = dir.path().join("clip.mp4");
+    let gen = Command::new(&ffmpeg)
+        .args([
+            "-y", "-f", "lavfi", "-i", "color=c=blue:s=160x120:d=1",
+            "-f", "lavfi", "-i", "sine=f=440:d=1",
+            "-c:v", "libx264", "-c:a", "aac", "-shortest",
+            mp4.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(gen.status.success(), "ffmpeg fixture generation failed");
+    let targets: Vec<String> = ["HEVC", "MPEG", "MPG", "DIVX", "XVID", "RMVB", "RA", "WMA", "DTS", "MD"]
+        .iter().map(|s| s.to_string()).collect();
+    let mres = convert_files(std::slice::from_ref(&mp4), &targets, &prefs, &cancel, None).unwrap();
+    for r in &mres {
+        assert!(r.error.is_none(), "mp4 -> {} failed: {:?}", r.format, r.error);
+        assert!(!r.outputs.is_empty(), "mp4 -> {} produced no output", r.format);
+    }
+    let md = mres.iter().find(|r| r.format == "MD").unwrap();
+    let md_text = fs::read_to_string(&md.outputs[0]).unwrap();
+    assert!(md_text.contains("```json"), "MD metadata report missing fenced json: {md_text:?}");
 }

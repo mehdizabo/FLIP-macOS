@@ -424,6 +424,9 @@ export function getFormatMeta(format: string, lang = "en"): FormatMeta {
       };
     case "XLSX":
     case "CSV":
+    case "TSV":
+    case "INI":
+    case "JSONL":
       return {
         shortLabel: key,
         title: t(lang, "wheel.convertToSubtitle", { fmt: key }),
@@ -464,6 +467,9 @@ export function getFormatMeta(format: string, lang = "en"): FormatMeta {
     case "AU":
     case "VOC":
     case "MKA":
+    case "DTS":
+    case "RA":
+    case "WMA":
       return {
         shortLabel: key,
         title: t(lang, "wheel.convertToSubtitle", { fmt: key }),
@@ -486,6 +492,12 @@ export function getFormatMeta(format: string, lang = "en"): FormatMeta {
     case "WMV":
     case "OGV":
     case "RM":
+    case "HEVC":
+    case "MPEG":
+    case "MPG":
+    case "DIVX":
+    case "XVID":
+    case "RMVB":
       return {
         shortLabel: key,
         title: t(lang, "wheel.convertToSubtitle", { fmt: key }),

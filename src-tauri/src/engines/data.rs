@@ -52,6 +52,9 @@ pub fn convert(
             "toml" => parse_toml(clean_raw)?,
             "xml" => parse_xml(clean_raw)?,
             "csv" => parse_csv(clean_raw)?,
+            "tsv" => parse_tsv(clean_raw)?,
+            "ini" => parse_ini(clean_raw)?,
+            "jsonl" | "ndjson" => parse_jsonl(clean_raw)?,
             _ => {
                 return Err(EngineError::Unsupported(format!(
                     "Unsupported data extension: .{ext}"
@@ -89,6 +92,18 @@ pub fn convert(
         }
         "CSV" => {
             let s = to_csv(&root)?;
+            fs::write(output, s)?;
+        }
+        "TSV" => {
+            let s = to_tsv(&root)?;
+            fs::write(output, s)?;
+        }
+        "INI" => {
+            let s = to_ini(&root)?;
+            fs::write(output, s)?;
+        }
+        "JSONL" | "NDJSON" => {
+            let s = to_jsonl(&root)?;
             fs::write(output, s)?;
         }
         "XLSX" => {
@@ -376,17 +391,27 @@ fn parse_scalar(raw: &str) -> Value {
 }
 
 fn parse_csv(raw: &str) -> Result<Value, EngineError> {
+    parse_delimited(raw, b',', "CSV")
+}
+
+fn parse_tsv(raw: &str) -> Result<Value, EngineError> {
+    parse_delimited(raw, b'\t', "TSV")
+}
+
+fn parse_delimited(raw: &str, delimiter: u8, label: &str) -> Result<Value, EngineError> {
     let mut rdr = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
         .has_headers(false)
         .flexible(true)
         .from_reader(raw.as_bytes());
     let mut rows: Vec<Vec<String>> = Vec::new();
     for rec in rdr.records() {
-        let record = rec.map_err(|e| EngineError::ConversionFailed(format!("Invalid CSV: {e}")))?;
+        let record =
+            rec.map_err(|e| EngineError::ConversionFailed(format!("Invalid {label}: {e}")))?;
         rows.push(record.iter().map(|s| s.to_string()).collect());
     }
     if rows.is_empty() {
-        return Err(EngineError::ConversionFailed("CSV is empty".to_string()));
+        return Err(EngineError::ConversionFailed(format!("{label} is empty")));
     }
 
     let headers = &rows[0];
@@ -416,6 +441,176 @@ fn parse_csv(raw: &str) -> Result<Value, EngineError> {
         out.push(Value::Object(obj));
     }
     Ok(Value::Array(out))
+}
+
+fn parse_jsonl(raw: &str) -> Result<Value, EngineError> {
+    let mut items = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let val = parse_json(trimmed).map_err(|e| match e {
+            EngineError::ConversionFailed(msg) => EngineError::ConversionFailed(format!(
+                "Invalid JSONL at line {}: {msg}",
+                idx + 1
+            )),
+            other => other,
+        })?;
+        items.push(val);
+    }
+    if items.is_empty() {
+        return Err(EngineError::ConversionFailed("JSONL is empty".to_string()));
+    }
+    Ok(Value::Array(items))
+}
+
+fn to_jsonl(root: &Value) -> Result<String, EngineError> {
+    fn write_line(val: &Value, out: &mut String) -> Result<(), EngineError> {
+        let line = serde_json::to_string(val)
+            .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
+        out.push_str(&line);
+        out.push('\n');
+        Ok(())
+    }
+
+    let mut out = String::new();
+    match root {
+        Value::Array(arr) => {
+            for item in arr {
+                write_line(item, &mut out)?;
+            }
+        }
+        other => write_line(other, &mut out)?,
+    }
+    Ok(out)
+}
+
+fn parse_ini(raw: &str) -> Result<Value, EngineError> {
+    let mut root = Map::new();
+    let mut current_section: Option<String> = None;
+
+    for (idx, raw_line) in raw.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let name = inner.trim();
+            if name.is_empty() {
+                return Err(EngineError::ConversionFailed(format!(
+                    "Invalid INI section header at line {}",
+                    idx + 1
+                )));
+            }
+            if !root.get(name).is_some_and(Value::is_object) {
+                root.insert(name.to_string(), Value::Object(Map::new()));
+            }
+            current_section = Some(name.to_string());
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            return Err(EngineError::ConversionFailed(format!(
+                "Invalid INI entry at line {}: missing '='",
+                idx + 1
+            )));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(EngineError::ConversionFailed(format!(
+                "Invalid INI entry at line {}: empty key",
+                idx + 1
+            )));
+        }
+        let val = parse_scalar(v);
+        match &current_section {
+            Some(section) => {
+                if let Some(Value::Object(obj)) = root.get_mut(section) {
+                    obj.insert(key.to_string(), val);
+                }
+            }
+            None => {
+                root.insert(key.to_string(), val);
+            }
+        }
+    }
+
+    if root.is_empty() {
+        return Err(EngineError::ConversionFailed("INI is empty".to_string()));
+    }
+    Ok(Value::Object(root))
+}
+
+fn ini_value_string(val: &Value) -> String {
+    match val {
+        Value::Object(_) | Value::Array(_) => serde_json::to_string(val).unwrap_or_default(),
+        _ => scalar_string(val),
+    }
+}
+
+fn collect_ini_section(
+    name: &str,
+    obj: &Map<String, Value>,
+    sections: &mut Vec<(String, Vec<(String, String)>)>,
+) {
+    let mut pairs = Vec::new();
+    let mut nested: Vec<(String, &Map<String, Value>)> = Vec::new();
+    for (k, v) in obj {
+        match v {
+            Value::Object(child) => nested.push((format!("{name}.{k}"), child)),
+            _ => pairs.push((k.clone(), ini_value_string(v))),
+        }
+    }
+    if !pairs.is_empty() {
+        sections.push((name.to_string(), pairs));
+    }
+    for (child_name, child) in nested {
+        collect_ini_section(&child_name, child, sections);
+    }
+}
+
+fn to_ini(root: &Value) -> Result<String, EngineError> {
+    let mut global: Vec<(String, String)> = Vec::new();
+    let mut sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
+
+    match root {
+        Value::Object(map) => {
+            for (k, v) in map {
+                match v {
+                    Value::Object(nested) => collect_ini_section(k, nested, &mut sections),
+                    _ => global.push((k.clone(), ini_value_string(v))),
+                }
+            }
+        }
+        Value::Array(_) => {
+            let (cols, rows) = extract_tabular_rows(root);
+            let mut pairs = Vec::new();
+            for (idx, row) in rows.iter().enumerate() {
+                for (col, val) in cols.iter().zip(row.iter()) {
+                    pairs.push((format!("{idx}.{col}"), ini_value_string(val)));
+                }
+            }
+            if !pairs.is_empty() {
+                sections.push(("items".to_string(), pairs));
+            }
+        }
+        _ => global.push(("value".to_string(), ini_value_string(root))),
+    }
+
+    let mut out = String::new();
+    for (k, v) in global {
+        out.push_str(&format!("{k} = {v}\n"));
+    }
+    for (name, pairs) in sections {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("[{name}]\n"));
+        for (k, v) in pairs {
+            out.push_str(&format!("{k} = {v}\n"));
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug)]
@@ -771,7 +966,17 @@ fn extract_tabular_rows(root: &Value) -> (Vec<String>, Vec<Vec<Value>>) {
 }
 
 fn to_csv(root: &Value) -> Result<String, EngineError> {
-    let mut wtr = csv::Writer::from_writer(Vec::new());
+    to_delimited(root, b',')
+}
+
+fn to_tsv(root: &Value) -> Result<String, EngineError> {
+    to_delimited(root, b'\t')
+}
+
+fn to_delimited(root: &Value, delimiter: u8) -> Result<String, EngineError> {
+    let mut wtr = csv::WriterBuilder::new()
+        .delimiter(delimiter)
+        .from_writer(Vec::new());
     let (cols, rows) = extract_tabular_rows(root);
     wtr.write_record(&cols)
         .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
@@ -1752,5 +1957,129 @@ mod tests {
         }
         let parsed_quirky = parse_xlsx(&quirky_xlsx).unwrap();
         assert_eq!(parsed_quirky[0]["k"], Value::Number(Number::from(7)));
+    }
+
+    #[test]
+    fn tsv_csv_round_trip() {
+        let csv = "name,age,active\nAda,36,true\nLinus,55,false\n";
+        let from_csv = parse_csv(csv).unwrap();
+        let tsv = to_tsv(&from_csv).unwrap();
+        assert!(tsv.contains('\t'), "tsv output has no tabs: {tsv:?}");
+        assert!(!tsv.contains(','), "tsv output contains commas: {tsv:?}");
+        let from_tsv = parse_tsv(&tsv).unwrap();
+        assert_eq!(from_tsv, from_csv);
+        let csv_back = to_csv(&from_tsv).unwrap();
+        assert_eq!(parse_csv(&csv_back).unwrap(), from_csv);
+    }
+
+    #[test]
+    fn tsv_quoting_tab_and_quotes() {
+        let root = serde_json::json!([
+            { "note": "has\ttab", "quote": "say \"hi\"", "plain": "ok" }
+        ]);
+        let tsv = to_tsv(&root).unwrap();
+        // Fields containing tab or double-quote must be RFC4180-quoted
+        assert!(tsv.contains("\"has\ttab\""), "tab field not quoted: {tsv:?}");
+        assert!(
+            tsv.contains("\"say \"\"hi\"\"\""),
+            "quote field not escaped: {tsv:?}"
+        );
+        let parsed = parse_tsv(&tsv).unwrap();
+        assert_eq!(parsed, root);
+    }
+
+    #[test]
+    fn json_jsonl_round_trip_and_blank_lines() {
+        let root = serde_json::json!([
+            { "id": 1, "name": "Ada" },
+            { "id": 2, "name": "Linus" }
+        ]);
+        let jsonl = to_jsonl(&root).unwrap();
+        let lines: Vec<&str> = jsonl.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], r#"{"id":1,"name":"Ada"}"#);
+        assert_eq!(parse_jsonl(&jsonl).unwrap(), root);
+
+        let single = serde_json::json!({ "only": true });
+        let single_out = to_jsonl(&single).unwrap();
+        assert_eq!(single_out.lines().count(), 1);
+        assert_eq!(parse_jsonl(&single_out).unwrap(), serde_json::json!([single]));
+
+        let with_blanks = "{\"a\":1}\n\n   \n{\"b\":2}\n";
+        let parsed = parse_jsonl(with_blanks).unwrap();
+        assert_eq!(parsed.as_array().unwrap().len(), 2);
+        assert_eq!(parsed[1]["b"], Value::Number(Number::from(2)));
+    }
+
+    #[test]
+    fn ini_json_sections_comments_equals_values() {
+        let ini_raw = "\
+; leading comment
+# hash comment
+title = demo
+token = a=b=c
+
+[server]
+host = localhost
+port = 8080
+enabled = true
+url = https://example.test/?x=1&y=2
+
+[client]
+retries = 3
+";
+        let parsed = parse_ini(ini_raw).unwrap();
+        assert_eq!(parsed["title"], Value::String("demo".to_string()));
+        assert_eq!(parsed["token"], Value::String("a=b=c".to_string()));
+        assert_eq!(parsed["server"]["host"], Value::String("localhost".to_string()));
+        assert_eq!(parsed["server"]["port"], Value::Number(Number::from(8080)));
+        assert_eq!(parsed["server"]["enabled"], Value::Bool(true));
+        assert_eq!(
+            parsed["server"]["url"],
+            Value::String("https://example.test/?x=1&y=2".to_string())
+        );
+        assert_eq!(parsed["client"]["retries"], Value::Number(Number::from(3)));
+
+        let json = serde_json::json!({
+            "title": "demo",
+            "server": { "host": "localhost", "port": 8080, "enabled": true },
+            "client": { "retries": 3 }
+        });
+        let emitted = to_ini(&json).unwrap();
+        assert!(emitted.contains("title = demo"), "missing global key: {emitted}");
+        assert!(emitted.contains("[server]"), "missing server section: {emitted}");
+        assert!(emitted.contains("port = 8080"), "missing section key: {emitted}");
+        assert!(emitted.contains("[client]"), "missing client section: {emitted}");
+        assert_eq!(parse_ini(&emitted).unwrap(), json);
+    }
+
+    #[test]
+    fn convert_dispatch_tsv_ini_jsonl() {
+        let dir = tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let csv_src = dir.path().join("data.csv");
+        fs::write(&csv_src, "name,age\nAda,36\nLinus,55\n").unwrap();
+
+        let tsv_out = dir.path().join("data.tsv");
+        convert(&csv_src, "TSV", &tsv_out, dir.path(), "a4", &cancel).unwrap();
+        let tsv_text = fs::read_to_string(&tsv_out).unwrap();
+        assert!(tsv_text.contains("name\tage"));
+
+        let jsonl_out = dir.path().join("data.jsonl");
+        convert(&tsv_out, "JSONL", &jsonl_out, dir.path(), "a4", &cancel).unwrap();
+        let jsonl_text = fs::read_to_string(&jsonl_out).unwrap();
+        assert_eq!(jsonl_text.lines().count(), 2);
+        assert!(jsonl_text.lines().next().unwrap().contains("\"name\":\"Ada\""));
+
+        let ini_out = dir.path().join("data.ini");
+        convert(&jsonl_out, "INI", &ini_out, dir.path(), "a4", &cancel).unwrap();
+        let ini_text = fs::read_to_string(&ini_out).unwrap();
+        assert!(ini_text.contains("[items]"), "ini missing section: {ini_text}");
+
+        let back_json = dir.path().join("back.json");
+        convert(&jsonl_out, "JSON", &back_json, dir.path(), "a4", &cancel).unwrap();
+        let back = parse_json(&fs::read_to_string(&back_json).unwrap()).unwrap();
+        assert_eq!(back.as_array().unwrap().len(), 2);
+        assert_eq!(back[0]["age"], Value::Number(Number::from(36)));
     }
 }

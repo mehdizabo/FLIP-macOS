@@ -300,21 +300,24 @@ let mockQuickActions: QuickActionsStatus = {
 
 let mockCancelRequested = false;
 
-const DATA_EXTS = new Set(["json", "yaml", "yml", "toml", "xml", "csv", "xlsx"]);
+const DATA_EXTS = new Set(["json", "yaml", "yml", "toml", "xml", "csv", "xlsx", "tsv", "jsonl", "ini"]);
 export const AUDIO_NATIVE_EXTS = new Set(["wav", "aiff", "aif", "m4a", "aac", "alac", "caf", "flac", "mp3"]);
 const AUDIO_EXTS = new Set([
   "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif", "alac", "caf",
-  "ac3", "eac3", "dts", "ape", "wv", "mp2", "amr", "au", "voc", "mka",
+  "ac3", "eac3", "dts", "ape", "wv", "mp2", "amr", "au", "voc", "mka", "ra",
 ]);
 const VIDEO_EXTS = new Set([
   "mp4", "mkv", "webm", "avi", "mov", "wmv", "m4v", "3gp", "3g2", "ts", "m2ts", "mts", "flv",
-  "f4v", "asf", "vob", "rm", "rmvb", "ogv", "m2v", "divx", "xvid",
+  "f4v", "asf", "vob", "rm", "rmvb", "ogv", "m2v", "divx", "xvid", "hevc", "mpeg", "mpg",
 ]);
 const SUBTITLE_EXTS = new Set(["srt", "vtt", "ass", "ssa"]);
-const EXTENDED_AUDIO_TARGETS = ["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA"];
-const EXTENDED_VIDEO_TARGETS = ["3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV", "RM"];
+const EXTENDED_AUDIO_TARGETS = ["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA", "DTS", "RA", "WMA"];
+const EXTENDED_VIDEO_TARGETS = [
+  "3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV", "RM", "HEVC", "MPEG", "MPG",
+  "DIVX", "XVID", "RMVB", "MD",
+];
 const SUBTITLE_TARGETS = ["SRT", "VTT", "ASS"];
-const ARCHIVE_EXTS = new Set(["zip"]);
+const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "7z", "rar", "cbz"]);
 export const DOC_NATIVE_EXTS = new Set([
   "txt",
   "md",
@@ -367,7 +370,12 @@ function mockTargetsForExt(
     return { targets: ["UNZIP"], family: "archive" };
   }
   if (DATA_EXTS.has(ext)) {
-    return { targets: ["JSON", "YAML", "TOML", "XML", "CSV", "XLSX", "TXT", "HTML", "MD", "PDF"], family: "data" };
+    return {
+      targets: [
+        "JSON", "JSONL", "YAML", "TOML", "XML", "CSV", "TSV", "INI", "XLSX", "TXT", "HTML", "MD", "PDF",
+      ],
+      family: "data",
+    };
   }
   if (AUDIO_EXTS.has(ext)) {
     if (hasFfmpeg) {
@@ -375,6 +383,7 @@ function mockTargetsForExt(
         targets: [
           "MP3", "M4A", "WAV", "TRANSCRIBE", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC",
           ...EXTENDED_AUDIO_TARGETS,
+          "MD",
         ],
         family: "audio",
       };
@@ -393,6 +402,7 @@ function mockTargetsForExt(
         targets: [
           "MP4", "MOV", "GIF", "TRANSCRIBE", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V",
           ...EXTENDED_VIDEO_TARGETS,
+          "FLAC", "OGG", "OPUS", "AAC", "AIFF", "ALAC", "CAF",
           ...EXTENDED_AUDIO_TARGETS,
           ...SUBTITLE_TARGETS,
         ],

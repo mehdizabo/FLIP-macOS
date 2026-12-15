@@ -354,7 +354,7 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
-        "HEIC" | "MP4" | "MOV" | "M4V" | "M4A" | "ALAC" | "3GP" | "3G2" | "F4V" => {
+        "HEIC" | "MP4" | "MOV" | "M4V" | "M4A" | "ALAC" | "3GP" | "3G2" | "F4V" | "HEVC" => {
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 12];
             let n = f.read(&mut hdr)?;
@@ -438,7 +438,7 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
-        "AVI" => {
+        "AVI" | "DIVX" | "XVID" => {
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 12];
             let n = f.read(&mut hdr)?;
@@ -472,7 +472,7 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
-        "ASF" | "WMV" => {
+        "ASF" | "WMV" | "WMA" => {
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 16];
             let n = f.read(&mut hdr)?;
@@ -488,7 +488,7 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
-        "VOB" => {
+        "VOB" | "MPEG" | "MPG" => {
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 4];
             let n = f.read(&mut hdr)?;
@@ -500,7 +500,7 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
-        "RM" => {
+        "RM" | "RMVB" | "RA" => {
             let mut f = File::open(path)?;
             let mut hdr = [0u8; 4];
             let n = f.read(&mut hdr)?;
@@ -519,6 +519,30 @@ pub fn validate_output_with_mode(
                 return Err(EngineError::ValidationFailed(
                     path.display().to_string(),
                     "Invalid AC-3 syncword".to_string(),
+                ));
+            }
+        }
+        "DTS" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 4];
+            let n = f.read(&mut hdr)?;
+            // DTS core syncword: 16-bit big-endian, 0x7FFE8001.
+            if n < 4 || hdr != [0x7F, 0xFE, 0x80, 0x01] {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid DTS core syncword".to_string(),
+                ));
+            }
+        }
+        // The metadata report is a Markdown document, so it only has to be readable text.
+        "MD" => {
+            let raw = fs::read_to_string(path).map_err(|e| {
+                EngineError::ValidationFailed(path.display().to_string(), e.to_string())
+            })?;
+            if raw.trim().is_empty() {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "MD output is empty".to_string(),
                 ));
             }
         }
@@ -1308,6 +1332,39 @@ fn convert_standard_unit(
 ) -> Result<Vec<PathBuf>, EngineError> {
     if IMAGE_EXTS.contains(&ext) {
         unit_progress(35);
+        // GIF is also an FFmpeg video container: media targets go through the media engine.
+        if ext == "gif"
+            && !matches!(
+                format,
+                "PNG" | "JPG" | "WEBP" | "HEIC" | "PDF" | "TIFF" | "GIF" | "BMP" | "ICO" | "ICNS"
+                    | "TXT" | "REMOVE_BG" | "PDFA"
+            )
+        {
+            if format == "TRANSCRIBE" {
+                return convert_transcribe_unit(source, staging, tools, cancel, unit_progress);
+            }
+            let out = staging.staged_path(&format!("output.{}", format_extension(format)));
+            media::convert(source, format, &out, tools, cancel, unit_progress)?;
+            return Ok(vec![out]);
+        }
+        if format == "PDFA" {
+            // Ghostscript only reads PDF, so the image becomes a PDF first and that intermediate
+            // is what the PDF/A step rewrites inside the same staging folder.
+            let intermediate = staging.staged_path("pdfa-source.pdf");
+            image::convert(
+                source,
+                "PDF",
+                &intermediate,
+                staging.dir(),
+                image::ImageEncodeOptions {
+                    quality_pct: prefs.image_quality,
+                    preserve_exif: prefs.preserve_exif,
+                    strip_gps_exif: prefs.strip_gps_exif,
+                },
+                cancel,
+            )?;
+            return convert_pdfa_unit(&intermediate, staging, tools, cancel, unit_progress);
+        }
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
         image::convert(
             source,
@@ -1324,6 +1381,13 @@ fn convert_standard_unit(
         Ok(vec![out])
     } else if crate::core::policy::DATA_EXTS.contains(&ext) {
         unit_progress(40);
+        if format == "PDFA" {
+            // Data reaches PDF through the same table-to-PDF path a PDF export uses; Ghostscript
+            // then turns that intermediate into PDF/A inside this staging folder.
+            let intermediate = staging.staged_path("pdfa-source.pdf");
+            data::convert(source, "PDF", &intermediate, staging.dir(), &prefs.pdf_page_size, cancel)?;
+            return convert_pdfa_unit(&intermediate, staging, tools, cancel, unit_progress);
+        }
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
         data::convert(source, format, &out, staging.dir(), &prefs.pdf_page_size, cancel)?;
         Ok(vec![out])
@@ -1352,9 +1416,20 @@ fn convert_standard_unit(
     } else if ARCHIVE_EXTS.contains(&ext) {
         unit_progress(35);
         let extract_dir = staging.staged_path("extracted");
-        archive::unzip_archive(source, &extract_dir, cancel)?;
+        archive::extract_archive(source, &extract_dir, cancel)?;
         Ok(vec![extract_dir])
     } else {
+        // Text documents reach PDF/A through an intermediate PDF; the sub-folder keeps the
+        // intermediate PDF from colliding with the PDF/A output name inside the staging dir.
+        if format == "PDFA" {
+            let sub = staging.staged_path("pdfa-doc");
+            std::fs::create_dir_all(&sub)?;
+            let pdf_outputs = document::convert(source, "PDF", &sub, prefs, tools, cancel, unit_progress)?;
+            let pdf_path = pdf_outputs.first().cloned().ok_or_else(|| {
+                EngineError::ConversionFailed("Document produced no PDF for PDF/A".to_string())
+            })?;
+            return convert_pdfa_unit(&pdf_path, staging, tools, cancel, unit_progress);
+        }
         document::convert(source, format, staging.dir(), prefs, tools, cancel, unit_progress)
     }
 }

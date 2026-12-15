@@ -4,12 +4,16 @@ All notable changes to **FLIP for macOS** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] - 2026-12-15
 
 ### Added
 
-- **More audio and video formats with FFmpeg** (parity with the original FLIP 1.0.x): inputs `ac3`, `eac3`, `dts`, `ape`, `wv`, `mp2`, `amr`, `au`, `voc`, `mka`, `3gp`, `3g2`, `ts`, `m2ts`, `mts`, `flv`, `f4v`, `asf`, `vob`, `rm`, `rmvb`, `ogv`, `m2v`, `divx`, `xvid`; outputs `AC3`, `EAC3`, `WV`, `MP2`, `AU`, `VOC`, `MKA` (audio only) and `3GP`, `TS`, `M2TS` (Blu-ray 192-byte packets), `FLV`, `F4V`, `ASF`, `WMV`, `VOB`, `OGV` (Theora or VP8, Vorbis or Opus), `RM`. Video sources can also be saved as any of the new audio formats. Odd frame sizes are rounded down to the size each encoder accepts. Each output is checked by its header before it is delivered. DTS, APE and AMR are read-only.
+- **More audio and video formats with FFmpeg** (parity with the original FLIP 1.0.x): inputs `ac3`, `eac3`, `dts`, `ape`, `wv`, `mp2`, `amr`, `au`, `voc`, `mka`, `3gp`, `3g2`, `ts`, `m2ts`, `mts`, `flv`, `f4v`, `asf`, `vob`, `rm`, `rmvb`, `ogv`, `m2v`, `divx`, `xvid`, `hevc`, `mpeg`, `mpg`, `ra`; outputs `AC3`, `EAC3`, `WV`, `MP2`, `AU`, `VOC`, `MKA` (audio only), `3GP`, `TS`, `M2TS` (Blu-ray 192-byte packets), `FLV`, `F4V`, `ASF`, `WMV`, `VOB`, `OGV` (Theora or VP8, Vorbis or Opus), `RM`, plus the new `HEVC` (VideoToolbox when available, libx265 fallback), `MPEG`/`MPG` (MPEG-1/2 program streams, resampled to CFR 25), `DIVX`/`XVID` (MPEG-4 Part 2 AVI), `RMVB` (RealVideo), `RA` (RealAudio), `WMA` (wmav2) and `DTS` (dca, written only when the ffmpeg build has the encoder; AMR stays read-only). A video source can now be saved into every audio container the engine knows (`FLAC`, `OGG`, `OPUS`, `AAC`, `AIFF`, `ALAC`, `CAF`, `DTS`, `RA`, `WMA`), and `MD` writes an ffprobe metadata report as Markdown. GIF sources can reach the whole media matrix too. Odd frame sizes are rounded down to the size each encoder accepts; each output is checked by its header before it is delivered.
 - **Subtitles**: `srt`, `vtt`, `ass`/`ssa` convert into each other, and the first subtitle track of a video can be extracted to SRT, VTT or ASS. A video with no subtitle track gives a clear error and no file.
+- **Archives without extra tools**: `TAR`, `TGZ` and `GZ` can be created and extracted; `7Z` and `RAR` are extracted (RAR needs the system `unrar`/`unar`, otherwise a clear message) and `CBZ` extracts like ZIP. All extractors keep the ZIP path's guards (no `..` or absolute paths, no links, 4,096-entry and 256 MiB limits, never overwrite).
+- **Data formats**: `TSV`, `INI` and `JSONL` now convert to and from the existing table/data formats (`JSON`, `YAML`, `TOML`, `XML`, `CSV`, `XLSX`, `TXT`, `MD`, `HTML`, `PDF`). TSV reuses the CSV path with a tab delimiter; JSONL is one compact JSON value per line; INI supports `[section]` blocks, comments and values containing `=`.
+- **PDF/A-2b from images, data tables and text documents**: any image, data file or text document can now go through an intermediate PDF to PDF/A when Ghostscript is installed — same capability gate as PDF sources.
+- **Parity ledger wave 2**: gaps against the original FLIP 1.0.4 measured and reduced from 1,233 to 624 missing conversions (down from 116 to 102 source extensions). Remaining gaps are recorded in `src-tauri/tests/fixtures/flip-1.0.4-gaps.txt` and are dominated by 3D-mesh, Calibre e-book and legacy-Office engines that are explicit non-goals for the port.
 
 ## [0.6.1] - 2026-11-22
 

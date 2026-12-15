@@ -76,6 +76,53 @@ pub fn convert(
         )));
     }
 
+    // A metadata report is not a media conversion: ffprobe reads the streams and the result is a
+    // Markdown document, which is what the original FLIP exposes as "MD" from a media source.
+    if fmt == "MD" {
+        let ffprobe = tools.ffprobe.as_deref().ok_or_else(|| {
+            EngineError::Unsupported(
+                "A metadata report needs ffprobe. Install via `brew install ffmpeg`.".to_string(),
+            )
+        })?;
+        unit_progress(30);
+        let out = Command::new(ffprobe)
+            .args([
+                "-hide_banner",
+                "-v",
+                "quiet",
+                "-print_format",
+                "json",
+                "-show_format",
+                "-show_streams",
+            ])
+            .arg(source)
+            .output()
+            .map_err(|e| {
+                EngineError::Unsupported(format!("Could not run ffprobe: {e}"))
+            })?;
+        if !out.status.success() {
+            return Err(EngineError::Unsupported(
+                "ffprobe could not read this file.".to_string(),
+            ));
+        }
+        let json = String::from_utf8_lossy(&out.stdout);
+        if json.trim().is_empty() {
+            return Err(EngineError::Unsupported(
+                "ffprobe returned no metadata for this file.".to_string(),
+            ));
+        }
+        let name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let body = format!("# {name}\n\n```json\n{}\n```\n", json.trim());
+        std::fs::write(output, body).map_err(|e| {
+            EngineError::Unsupported(format!("Cannot write the metadata report: {e}"))
+        })?;
+        unit_progress(100);
+        return Ok(());
+    }
+
     let ffmpeg = tools.ffmpeg.as_ref().unwrap();
     let total_secs = probe_duration_secs(tools.ffprobe.as_deref(), source).unwrap_or(0.0);
 
@@ -404,6 +451,141 @@ pub fn convert(
             "-f".into(),
             "rm".into(),
         ]),
+        // H.265/HEVC shares the MP4 muxer. VideoToolbox is preferred because it is hardware
+        // accelerated; libx265 is the portable fallback.
+        "HEVC" => {
+            args.extend(["-vf".into(), "scale=trunc(iw/2)*2:trunc(ih/2)*2".into()]);
+            if ffmpeg_has_encoder(ffmpeg, "hevc_videotoolbox") {
+                args.extend([
+                    "-c:v".into(),
+                    "hevc_videotoolbox".into(),
+                    "-b:v".into(),
+                    "4M".into(),
+                ]);
+            } else if ffmpeg_has_encoder(ffmpeg, "libx265") {
+                args.extend([
+                    "-c:v".into(),
+                    "libx265".into(),
+                    "-preset".into(),
+                    "fast".into(),
+                    "-crf".into(),
+                    "28".into(),
+                ]);
+            } else {
+                return Err(EngineError::Unsupported(
+                    "This ffmpeg has no HEVC encoder (needs libx265 or hevc_videotoolbox). Install a full ffmpeg: `brew install ffmpeg`.".to_string(),
+                ));
+            }
+            args.extend([
+                "-tag:v".into(),
+                "hvc1".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                "-c:a".into(),
+                "aac".into(),
+                "-b:a".into(),
+                "160k".into(),
+                "-movflags".into(),
+                "+faststart".into(),
+                "-f".into(),
+                "mp4".into(),
+            ]);
+        }
+        // MPEG-1 and MPEG-2 program streams: the pair the original FLIP exposes as MPEG and MPG.
+        "MPEG" | "MPG" => {
+            let codec = if fmt == "MPEG" {
+                "mpeg1video"
+            } else {
+                "mpeg2video"
+            };
+            args.extend([
+                "-vf".into(),
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+                "-c:v".into(),
+                codec.into(),
+                "-q:v".into(),
+                "5".into(),
+                "-pix_fmt".into(),
+                "yuv420p".into(),
+                // MPEG-1/2 only define a handful of standard frame rates, so a source shot at
+                // 15 fps (or any other rate) is resampled to CFR 25 instead of being refused.
+                "-r".into(),
+                "25".into(),
+                "-c:a".into(),
+                "mp2".into(),
+                "-b:a".into(),
+                "192k".into(),
+                "-f".into(),
+                "mpeg".into(),
+            ]);
+        }
+        // DivX and Xvid are both MPEG-4 Part 2 in an AVI container.
+        "DIVX" | "XVID" => {
+            args.extend([
+                "-vf".into(),
+                "scale=trunc(iw/2)*2:trunc(ih/2)*2".into(),
+                "-c:v".into(),
+                "mpeg4".into(),
+                "-q:v".into(),
+                "4".into(),
+                "-c:a".into(),
+                "libmp3lame".into(),
+                "-q:a".into(),
+                "4".into(),
+                "-f".into(),
+                "avi".into(),
+            ]);
+        }
+        // RealVideo: RMVB is the variable-bitrate flavour, RV20 the widest-compatible encoder.
+        "RMVB" => {
+            args.extend([
+                "-vf".into(),
+                "scale=trunc(iw/4)*4:trunc(ih/4)*4".into(),
+                "-c:v".into(),
+                "rv20".into(),
+                "-q:v".into(),
+                "5".into(),
+                "-c:a".into(),
+                "real_144".into(),
+                "-f".into(),
+                "rm".into(),
+            ]);
+        }
+        // RealAudio: audio only, in the RealMedia container.
+        "RA" => {
+            args.extend([
+                "-vn".into(),
+                "-acodec".into(),
+                "real_144".into(),
+                "-f".into(),
+                "rm".into(),
+            ]);
+        }
+        "WMA" => {
+            args.extend([
+                "-vn".into(),
+                "-acodec".into(),
+                "wmav2".into(),
+                "-b:a".into(),
+                "192k".into(),
+                "-f".into(),
+                "asf".into(),
+            ]);
+        }
+        // DTS is an experimental ffmpeg encoder, so it only runs with `-strict -2`.
+        "DTS" => {
+            args.extend([
+                "-vn".into(),
+                "-acodec".into(),
+                "dca".into(),
+                "-strict".into(),
+                "-2".into(),
+                "-b:a".into(),
+                "768k".into(),
+                "-f".into(),
+                "dts".into(),
+            ]);
+        }
         _ => {
             return Err(EngineError::Unsupported(format!(
                 "Unsupported media target format: {fmt}"

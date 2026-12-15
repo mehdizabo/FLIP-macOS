@@ -1,6 +1,6 @@
 [package]
 name = "flip"
-version = "0.6.1"
+version = "0.7.0"
 description = "FLIP for macOS — Liquid Glass radial file converter & Create New utility"
 authors = ["The Tiny Foundry"]
 license = "MIT"
@@ -24,6 +24,9 @@ csv = "1"
 pulldown-cmark = "0.12"
 image = "0.25"
 zip = { version = "2", default-features = false, features = ["deflate"] }
+tar = "0.4"
+flate2 = "1"
+sevenz-rust = "0.6"
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 thiserror = "2"
