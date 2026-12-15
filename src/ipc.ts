@@ -1242,6 +1242,22 @@ export async function getPreferences(): Promise<AppPreferences> {
   };
 }
 
+/** Engines the app can install with one click (Homebrew). */
+export type InstallableEngine = "pandoc" | "ffmpeg" | "ghostscript";
+
+/**
+ * Installs an optional engine through Homebrew and resolves with its log. The wheel suggests
+ * these when a missing engine would unlock formats; the Settings screen runs them.
+ */
+export async function installEngine(
+  engine: InstallableEngine,
+): Promise<{ ok: boolean; engine: string; log: string }> {
+  if (!isTauriRuntime()) {
+    return { ok: true, engine, log: `Mock install of ${engine}: nothing changed.` };
+  }
+  return invoke<{ ok: boolean; engine: string; log: string }>("install_engine", { engine });
+}
+
 export async function savePreferences(prefs: AppPreferences): Promise<AppPreferences> {
   const defaults = defaultPreferences();
   const sanitized: AppPreferences = {

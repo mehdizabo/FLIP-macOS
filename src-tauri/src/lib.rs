@@ -706,6 +706,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             host::commands::execute_create_new,
             host::commands::get_new_file_kinds,
             host::commands::get_preferences,
+            host::commands::install_engine,
             host::commands::save_preferences,
             host::commands::get_engine_status,
             host::commands::get_permissions_status,

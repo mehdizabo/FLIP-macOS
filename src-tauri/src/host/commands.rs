@@ -853,6 +853,87 @@ pub fn merge_and_validate_preferences(
 }
 
 #[tauri::command]
+
+/// The Homebrew formula an engine id installs, or an error naming the supported ids.
+///
+/// Only the engines the port really uses are installable; `whisper` is left out because it needs
+/// a model download on top of the binary, which the app does not do silently.
+pub fn install_engine_formula(engine: &str) -> Result<&'static str, String> {
+    match engine.trim().to_ascii_lowercase().as_str() {
+        "pandoc" => Ok("pandoc"),
+        "ffmpeg" => Ok("ffmpeg"),
+        "ghostscript" => Ok("ghostscript"),
+        other => Err(format!(
+            "Unknown engine: {other}. Installable engines are pandoc, ffmpeg and ghostscript."
+        )),
+    }
+}
+
+/// The Homebrew binary to use: the Apple-silicon prefix first, then Intel, then `PATH`.
+fn brew_binary() -> Result<PathBuf, String> {
+    for candidate in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
+    Err("Homebrew is not installed. Install it from https://brew.sh and try again.".to_string())
+}
+
+/// Runs `brew install <formula>` and returns the tail of its output as the log the UI shows.
+fn run_brew_install(brew: &Path, formula: &str) -> Result<String, String> {
+    let output = std::process::Command::new(brew)
+        .arg("install")
+        .arg("--formula")
+        .arg(formula)
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .output()
+        .map_err(|e| format!("Could not run Homebrew: {e}"))?;
+    let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stderr.trim().is_empty() {
+        if !log.is_empty() {
+            log.push('\n');
+        }
+        log.push_str(&stderr);
+    }
+    let tail: String = {
+        let chars: Vec<char> = log.trim().chars().collect();
+        let start = chars.len().saturating_sub(2000);
+        chars[start..].iter().collect()
+    };
+    if output.status.success() {
+        Ok(tail)
+    } else {
+        Err(format!(
+            "Homebrew could not install {formula}: {}",
+            if tail.is_empty() {
+                "no output".to_string()
+            } else {
+                tail
+            }
+        ))
+    }
+}
+
+/// One-click engine install (FLIP 0.6.0 "Installer dei motori in 1 clic"): runs Homebrew for a
+/// whitelisted engine and reports the log, so a missing engine stops being a dead end.
+#[tauri::command]
+pub async fn install_engine(engine: String) -> Result<serde_json::Value, String> {
+    let formula = install_engine_formula(&engine)?;
+    let brew = brew_binary()?;
+    let log = tokio::task::spawn_blocking(move || run_brew_install(&brew, formula))
+        .await
+        .map_err(|e| e.to_string())??;
+    log_event(
+        "engine.installed",
+        Some(serde_json::json!({ "engine": engine, "ok": true })),
+    );
+    Ok(serde_json::json!({ "ok": true, "engine": engine, "log": log }))
+}
+
+#[tauri::command]
 pub fn save_preferences(
     prefs: AppPreferences,
     app: AppHandle,
@@ -1191,6 +1272,45 @@ pub async fn get_diagnostics_report(state: State<'_, Arc<HostState>>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_brew(dir: &Path, exit_code: i32) -> PathBuf {
+        let path = dir.join("brew");
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"{}/brew-args.txt\"\nfor last do :; done\nprintf 'installed %s\\n' \"$last\"\nexit {exit_code}\n", dir.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn install_engine_formula_accepts_only_the_supported_engines() {
+        assert_eq!(install_engine_formula("pandoc").unwrap(), "pandoc");
+        assert_eq!(install_engine_formula(" FFmpeg ").unwrap(), "ffmpeg");
+        assert_eq!(install_engine_formula("ghostscript").unwrap(), "ghostscript");
+        assert!(install_engine_formula("whisper").is_err());
+        assert!(install_engine_formula("rm -rf /").is_err());
+    }
+
+    #[test]
+    fn run_brew_install_reports_the_log_and_the_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let brew = fake_brew(dir.path(), 0);
+        let log = run_brew_install(&brew, "pandoc").expect("fake brew succeeds");
+        assert!(log.contains("installed pandoc"), "{log}");
+        let args = std::fs::read_to_string(dir.path().join("brew-args.txt")).unwrap();
+        assert_eq!(args.lines().collect::<Vec<_>>(), vec!["install", "--formula", "pandoc"]);
+
+        let failing = fake_brew(dir.path(), 1);
+        let err = run_brew_install(&failing, "ffmpeg").expect_err("fake brew fails");
+        assert!(err.contains("could not install ffmpeg"), "{err}");
+    }
+
     use std::time::Duration;
 
     #[test]
