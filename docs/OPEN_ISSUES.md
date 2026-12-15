@@ -4,6 +4,14 @@
 
 ## Open
 
+### ISSUE-011 · limitation · Wave 6 (arco ultimo target, motori, Z, waveform, provino WCAG) provata con test, non nell'app
+- Date: 2026-12-16
+- Status: open
+- Context: Gate verdi (306 test Rust, 131 TS, clippy, build). Non provati nell'app reale: l'arco ambra (dipende dal payload vivo e da una conversione precedente), il tasto `Z` nel drag, il tool forma d'onda dal trascinamento, l'installazione di un motore (il comando è testato con un brew finto; un'installazione vera cambia il sistema), il provino WCAG dentro il WebView con un'immagine vera.
+- Location: src/views/{WheelView.ts,SettingsView.ts}, src/{wheelGeometry.ts,contrast.ts,ipc.ts}, src-tauri/src/host/{mod.rs,commands.rs}, src-tauri/src/core/{engine_advice.rs,preferences.rs}, native-bridge/Sources/MediaAndDocs.swift
+- Impact: Provare nell'app: convertire un PNG in JPEG e riaprire la ruota sullo stesso PNG (arco ambra), selezionare file e premere Z, trascinare un MP3 e usare "Forma d'onda", aprire Spazio su un'immagine e leggere il badge WCAG, installare pandoc da Impostazioni.
+- Nota: restano fuori da questa wave, e quindi dalla parità dichiarata: import/export impostazioni e self-update (mancano un file dialog e un client HTTP tra le dipendenze; il self-update non è verificabile finché non esiste una release pubblicata) e l'hotkey globale per gli appunti.
+
 ### ISSUE-010 · limitation · Wave 5 (fedeltà dati, strip immagini/PDF, PDF/A, trascrizione) provata con test e CLI, non nell'app
 - Date: 2026-12-15
 - Status: open

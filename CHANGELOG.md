@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Wave 6 — the Windows refinements that were still missing.** Everything the original does around a conversion, not another format:
+  - **The wheel remembers what worked.** Each successful conversion records the target per source extension; the next time the same kind of file is selected the wheel draws an **amber arc** (#FFB547) on that slice, and only when that target is still offered here.
+  - **Missing engines are suggested.** When a selection contains files a missing engine would unlock, the wheel says so in one line ("Manca pandoc: sbloccherebbe 2 formati"). The maths lives in a pure `engine_advice` module (pandoc, ffmpeg, ghostscript, whisper — `tesseract` is absent because OCR runs through Vision).
+  - **One-click engine install.** Settings ▸ Engines shows each installable engine, what it unlocks, and — when missing — an Install button that runs `brew install` through the new `install_engine` command, prints the log and re-probes the status. Whisper stays manual: it also needs a model download.
+  - **`Z` archives**, `WAVEFORM_PNG` exports the waveform of an audio selection as a transparent PNG (bridge `waveform-png`, committed as `<track>-waveform.png`), and the Space preview's palette gains the **"Aa" typographic probe**: suggested foreground/background pair, WCAG ratio, AAA/AA/AA Large/FAIL badge, copy-hex and swap.
+
 ### Fixed
 
 - **Wave 5 — data and metadata fidelity.** Closes the gaps where the port quietly changed the user's files, which is what FLIP 1.0.1 fixed upstream:
