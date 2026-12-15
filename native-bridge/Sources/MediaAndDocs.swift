@@ -1008,6 +1008,12 @@ enum MediaAndDocs {
         return String(cString: namePtr)
     }
 
+    private static func dictionaryString(_ dict: CGPDFDictionaryRef, _ key: String) -> String? {
+        var valuePtr: CGPDFStringRef? = nil
+        guard CGPDFDictionaryGetString(dict, key, &valuePtr), let valuePtr = valuePtr else { return nil }
+        return CGPDFStringCopyTextString(valuePtr) as String?
+    }
+
     private static func dictionaryInteger(_ dict: CGPDFDictionaryRef, _ key: String) -> Int? {
         var value: CGPDFInteger = 0
         guard CGPDFDictionaryGetInteger(dict, key, &value) else { return nil }
@@ -1248,9 +1254,169 @@ enum MediaAndDocs {
         return node
     }
 
+    /// One targeted remnant found by the post-write verification of `stripPDFMetadata`:
+    /// a stable code, a human-readable label, and (only where it adds information) a detail.
+    private struct StripRemnant {
+        let code: String
+        let detail: String?
+    }
+
+    private static func dictionaryHasKey(_ dict: CGPDFDictionaryRef, _ key: String) -> Bool {
+        var object: CGPDFObjectRef? = nil
+        return CGPDFDictionaryGetObject(dict, key, &object)
+    }
+
+    /// Non-empty Info-dictionary string for `key`, read from the source document's attributes.
+    private static func sourceInfoString(_ document: PDFDocument, _ attribute: PDFDocumentAttribute) -> String? {
+        guard let value = document.documentAttributes?[attribute] as? String else { return nil }
+        return value.isEmpty ? nil : value
+    }
+
+    /// Non-empty keyword entries of the source Info dictionary (PDFKit exposes them as an array).
+    private static func sourceInfoKeywords(_ document: PDFDocument) -> [String] {
+        guard let raw = document.documentAttributes?[PDFDocumentAttribute.keywordsAttribute] else { return [] }
+        if let array = raw as? [String] {
+            return array.filter { !$0.isEmpty }
+        }
+        if let string = raw as? String, !string.isEmpty {
+            return [string]
+        }
+        return []
+    }
+
+    /// Whether `value` is still present, as a substring, in the raw bytes of `haystack`.
+    private static func rawBytesContain(_ haystack: Data, _ value: String) -> Bool {
+        guard !value.isEmpty else { return false }
+        return haystack.range(of: Data(value.utf8)) != nil
+    }
+
+    /// Re-opens the written output and collects every targeted remnant that survived stripping:
+    /// DocInfo keys carrying the source's own values (plus, for Producer, a value equal to the
+    /// source Producer — Quartz always stamps its own Producer, which is not the source's),
+    /// XMP (`Metadata`) and `PieceInfo` on the catalog and on each page, and annotation author
+    /// keys (`T`/`Author`) on every non-Widget annotation of every page.
+    ///
+    /// The checks are value-based, not mere key presence: a key holding only the source's own
+    /// (non-empty) value counts as a remnant only when that value can still be found — via
+    /// PDFKit's attributes or the raw bytes — in the output. Key-only checks would flag the
+    /// fresh CreationDate/ModDate Quartz writes (never targeted) and any empty placeholder.
+    /// `PieceInfo` and XMP carry no usable baseline value, so key presence there is enough.
+    /// `/NM` is not verified: it is the annotation's own name, not author metadata.
+    private static func verifyStrippedOutput(
+        sourceDocument: PDFDocument,
+        outputURL: URL,
+        sourcePageCount: Int
+    ) -> [StripRemnant] {
+        var remnants: [StripRemnant] = []
+
+        guard let cgDocument = CGPDFDocument(outputURL as CFURL) else {
+            return [StripRemnant(code: "output-unreadable", detail: nil)]
+        }
+        guard let outputDocument = PDFDocument(url: outputURL) else {
+            return [StripRemnant(code: "output-unreadable", detail: nil)]
+        }
+        if outputDocument.pageCount != sourcePageCount {
+            remnants.append(StripRemnant(code: "page-count-mismatch", detail: nil))
+        }
+
+        let outputBytes = (try? Data(contentsOf: outputURL)) ?? Data()
+        let outputDocInfo = outputDocument.documentAttributes ?? [:]
+
+        // DocInfo values that must not survive. Title/Author/Subject/Creator are compared
+        // through PDFKit's attributes and, for exactness, through the raw output bytes.
+        let infoChecks: [(code: String, attribute: PDFDocumentAttribute)] = [
+            ("docinfo-title", PDFDocumentAttribute.titleAttribute),
+            ("docinfo-author", PDFDocumentAttribute.authorAttribute),
+            ("docinfo-subject", PDFDocumentAttribute.subjectAttribute),
+            ("docinfo-creator", PDFDocumentAttribute.creatorAttribute),
+        ]
+        for check in infoChecks {
+            guard let sourceValue = sourceInfoString(sourceDocument, check.attribute),
+                  !sourceValue.isEmpty else { continue }
+            let inAttributes = (outputDocInfo[check.attribute] as? String) == sourceValue
+            if inAttributes || rawBytesContain(outputBytes, sourceValue) {
+                remnants.append(StripRemnant(code: check.code, detail: nil))
+            }
+        }
+        // Producer: the source's Producer value must not survive. Quartz stamps its own
+        // Producer on every write (a hardcoded value PDFKit ignores), so mere presence of
+        // /Producer is not a remnant — only equality with the source value is.
+        if let sourceProducer = sourceInfoString(sourceDocument, PDFDocumentAttribute.producerAttribute),
+           !sourceProducer.isEmpty {
+            let inAttributes = (outputDocInfo[PDFDocumentAttribute.producerAttribute] as? String) == sourceProducer
+            if inAttributes || rawBytesContain(outputBytes, sourceProducer) {
+                remnants.append(StripRemnant(code: "docinfo-producer", detail: nil))
+            }
+        }
+        // Keywords: any non-empty source keyword still present in the output.
+        let sourceKeywords = sourceInfoKeywords(sourceDocument)
+        if !sourceKeywords.isEmpty {
+            var outputKeywords: [String] = []
+            if let raw = outputDocInfo[PDFDocumentAttribute.keywordsAttribute] as? [String] {
+                outputKeywords = raw
+            } else if let rawText = outputDocInfo[PDFDocumentAttribute.keywordsAttribute] as? String {
+                outputKeywords = [rawText]
+            }
+            let survived = sourceKeywords.contains { keyword in
+                outputKeywords.contains(keyword) || rawBytesContain(outputBytes, keyword)
+            }
+            if survived {
+                remnants.append(StripRemnant(code: "docinfo-keywords", detail: nil))
+            }
+        }
+        // Catalog XMP and catalog PieceInfo.
+        if let catalog = cgDocument.catalog {
+            var stream: CGPDFStreamRef? = nil
+            if CGPDFDictionaryGetStream(catalog, "Metadata", &stream) {
+                remnants.append(StripRemnant(code: "catalog-xmp", detail: nil))
+            }
+            if dictionaryHasKey(catalog, "PieceInfo") {
+                remnants.append(StripRemnant(code: "catalog-pieceinfo", detail: nil))
+            }
+        }
+
+        let outputPageCount = cgDocument.numberOfPages
+        for pageNumber in 1...max(outputPageCount, 0) {
+            guard let pageDict = cgDocument.page(at: pageNumber)?.dictionary else { continue }
+            var stream: CGPDFStreamRef? = nil
+            if CGPDFDictionaryGetStream(pageDict, "Metadata", &stream) {
+                remnants.append(StripRemnant(code: "page-xmp", detail: "page \(pageNumber)"))
+            }
+            if dictionaryHasKey(pageDict, "PieceInfo") {
+                remnants.append(StripRemnant(code: "page-pieceinfo", detail: "page \(pageNumber)"))
+            }
+            var annots: CGPDFArrayRef? = nil
+            guard CGPDFDictionaryGetArray(pageDict, "Annots", &annots), let annots = annots else { continue }
+            for annotIndex in 0..<CGPDFArrayGetCount(annots) {
+                var annotDict: CGPDFDictionaryRef? = nil
+                guard CGPDFArrayGetDictionary(annots, annotIndex, &annotDict), let annotDict = annotDict else { continue }
+                let subtype = dictionaryName(annotDict, "Subtype") ?? ""
+                // Widget /T is the form-field name (functional data), never author metadata.
+                if subtype == "Widget" { continue }
+                for authorKey in ["T", "Author"] {
+                    if dictionaryHasKey(annotDict, authorKey) {
+                        let label = subtype.isEmpty ? "unknown" : subtype
+                        remnants.append(StripRemnant(
+                            code: "annotation-author",
+                            detail: "page \(pageNumber) \(label) /\(authorKey)"
+                        ))
+                    }
+                }
+            }
+        }
+
+        return remnants
+    }
+
     /// Writes a copy of `inputPath` with document metadata, page/catalog XMP and
     /// comment-author annotation keys removed. Pages are copied (never re-rendered), so
     /// text, images and link destinations survive; the outline is rebuilt onto the copies.
+    /// PieceInfo (catalogue and per-page application data, PDF 32000 §14.4) and the XMP
+    /// `Metadata` streams go with the copy: a fresh PDFDocument has no catalogue of its
+    /// own, and PDFKit does not carry page-level `/Metadata`/`/PieceInfo` into the copy
+    /// (probed on synthetic fixtures). After writing, the output is re-opened and verified
+    /// (`verifyStrippedOutput`): if any targeted item survived, the partial output is
+    /// deleted and the command fails instead of delivering a half-stripped file.
     /// Embedded-image GPS is reported honestly: `gpsRemoved` counts only images whose APP1
     /// GPS segment was losslessly dropped (see `jpegDataStrippingGPS`); images that cannot
     /// be stripped safely keep their bytes and are counted in `gpsKept`.
@@ -1274,7 +1440,16 @@ enum MediaAndDocs {
         }
 
         var annotationsCleared = 0
-        let strippedTypes: Set<String> = ["Text", "FreeText", "Square", "Circle"]
+        // Every annotation type except Widget: /T is the author of a markup annotation
+        // (PDF 32000, Table 164) for Text/FreeText/caret and the line/square/circle/polygon/
+        // highlight/underline/squiggly/strikeout/stamp/file-attachment/sound/movie/screen/
+        // printer-mark annotations alike, and PDFKit lets us drop it on all of them (probed:
+        // a raw /T on a Link survives userName edits but the key removal works).
+        // Widget is deliberately excluded: there /T is the form-field name -- functional
+        // data whose removal would break the field -- never author metadata. The
+        // post-write verification below exempts Widget for the same reason.
+        // /NM (the annotation's own name) is dropped as well, as before.
+        let skippedTypes: Set<String> = ["Widget"]
 
         let outputDocument = PDFDocument()
         var copiedPages: [PDFPage] = []
@@ -1285,7 +1460,7 @@ enum MediaAndDocs {
             let copied = page.copy() as! PDFPage
             for annotation in copied.annotations {
                 let type = annotation.type ?? ""
-                guard strippedTypes.contains(type) else { continue }
+                guard !skippedTypes.contains(type) else { continue }
                 let authorKey = PDFAnnotationKey(rawValue: "Author")
                 if annotation.userName != nil
                     || annotation.value(forAnnotationKey: PDFAnnotationKey(rawValue: "T")) != nil
@@ -1324,20 +1499,61 @@ enum MediaAndDocs {
             throw BridgeError.operationFailed("Failed to write stripped PDF: \(outputPath)")
         }
 
-        // Verify with CoreGraphics that the written file really lost its XMP streams.
+        // Ricontrollo prima della consegna (FLIP 1.0.3): re-open the written file and
+        // verify that nothing targeted survived — DocInfo values, catalog/page XMP,
+        // catalog/page PieceInfo, annotation authors. Embedded-image GPS keys are NOT
+        // part of this gate: unstrippable streams stay counted in `unstrippableGPS` and
+        // never fail the command (documented known limitation).
+        let remnants = verifyStrippedOutput(
+            sourceDocument: sourceDocument,
+            outputURL: outputURL,
+            sourcePageCount: pageCount
+        )
+        if !remnants.isEmpty {
+            try? FileManager.default.removeItem(at: outputURL)
+            let labels = remnants.map { remnant in
+                if let detail = remnant.detail, !detail.isEmpty {
+                    return "\(remnant.code) (\(detail))"
+                }
+                return remnant.code
+            }
+            let message = "Stripped PDF failed verification; targeted metadata survived: \(labels.joined(separator: ", "))"
+            // The CLI caller (main.swift, outside this unit) catches a throw by writing the
+            // message to stderr and exiting 1. Emit the promised JSON now, while we still
+            // can, so stdout carries {ok:false, error, remnants} alongside the non-zero exit.
+            // The Rust caller discards stdout on failure and surfaces the same message from
+            // stderr, so both surfaces stay consistent.
+            writeJSON([
+                "ok": false,
+                "error": message,
+                "remnants": labels,
+                "pages": pageCount,
+                "annotationsCleared": annotationsCleared,
+            ] as [String: Any])
+            throw BridgeError.operationFailed(message)
+        }
+
+        // Verify with CoreGraphics that the written file really lost its XMP streams
+        // (reporting fields for the caller; the gate above already passed).
         var catalogXMP = false
         var pageXMP = 0
+        var catalogPieceInfo = false
+        var pagePieceInfo = 0
         var imageStats: (images: Int, gpsImages: Int, unstrippableGPS: Int) = (0, 0, 0)
         if let cgDocument = CGPDFDocument(outputURL as CFURL) {
             if let catalog = cgDocument.catalog {
                 var stream: CGPDFStreamRef? = nil
                 catalogXMP = CGPDFDictionaryGetStream(catalog, "Metadata", &stream)
+                catalogPieceInfo = dictionaryHasKey(catalog, "PieceInfo")
             }
             for pageNumber in 1...pageCount {
                 guard let pageDict = cgDocument.page(at: pageNumber)?.dictionary else { continue }
                 var stream: CGPDFStreamRef? = nil
                 if CGPDFDictionaryGetStream(pageDict, "Metadata", &stream) {
                     pageXMP += 1
+                }
+                if dictionaryHasKey(pageDict, "PieceInfo") {
+                    pagePieceInfo += 1
                 }
                 var resources: CGPDFDictionaryRef? = nil
                 if CGPDFDictionaryGetDictionary(pageDict, "Resources", &resources),
@@ -1360,6 +1576,8 @@ enum MediaAndDocs {
             "annotationsCleared": annotationsCleared,
             "catalogXMP": catalogXMP,
             "pageXMP": pageXMP,
+            "catalogPieceInfo": catalogPieceInfo,
+            "pagePieceInfo": pagePieceInfo,
             "images": imageStats.images,
             "gpsImages": imageStats.gpsImages,
             "gpsRemoved": gpsRemoved,
@@ -1477,6 +1695,29 @@ enum MediaAndDocs {
         var outputIntent = false
         var part: Int? = nil
         var conformance: String? = nil
+        // The Rust side refuses a PDF/A output that still carries the source's DocInfo or PieceInfo
+        // (FLIP 1.0.2); it needs those reported even when they look harmless here.
+        var metadata: [String: String] = [:]
+        var pieceInfo = false
+        if let cgDoc = CGPDFDocument(url as CFURL) {
+            if let info = cgDoc.info {
+                for key in ["Title", "Author", "Subject", "Keywords", "Creator"] {
+                    if let text = dictionaryString(info, key), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        metadata[key] = text
+                    }
+                }
+            }
+            if let catalog = cgDoc.catalog, dictionaryKeys(catalog).contains("PieceInfo") {
+                pieceInfo = true
+            }
+            for index in 1...max(cgDoc.numberOfPages, 1) {
+                if let page = cgDoc.page(at: index), let dict = page.dictionary,
+                   dictionaryKeys(dict).contains("PieceInfo") {
+                    pieceInfo = true
+                    break
+                }
+            }
+        }
         if let cgDoc = CGPDFDocument(url as CFURL), let catalog = cgDoc.catalog {
             var intents: CGPDFArrayRef? = nil
             if CGPDFDictionaryGetArray(catalog, "OutputIntents", &intents), let intents = intents {
@@ -1505,7 +1746,9 @@ enum MediaAndDocs {
             "locked": false,
             "outputIntent": outputIntent,
             "part": part.map { $0 as Any } ?? NSNull(),
-            "conformance": conformance.map { $0 as Any } ?? NSNull()
+            "conformance": conformance.map { $0 as Any } ?? NSNull(),
+            "metadata": metadata,
+            "pieceInfo": pieceInfo
         ]
     }
 

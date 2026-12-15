@@ -38,9 +38,15 @@ pub fn convert(
         "xls" => parse_xls(source)?,
         _ => {
             let raw_bytes = fs::read(source)?;
-            let raw_str = String::from_utf8(raw_bytes).map_err(|e| {
-                EngineError::ConversionFailed(format!("Data file is not valid UTF-8: {e}"))
-            })?;
+            // ANSI/cp1252 text must not fail the read (FLIP 1.0.1 fixed accented
+            // characters); UTF-8 is tried first, cp1252 is the fallback. The
+            // BOM strip also covers the cp1252 path, which passes a U+FEFF
+            // through from EF BB BF unchanged.
+            let decoded = match std::str::from_utf8(&raw_bytes) {
+                Ok(s) => s.to_string(),
+                Err(_) => decode_cp1252(&raw_bytes),
+            };
+            let raw_str = decoded;
             let clean_raw = raw_str.strip_prefix('\u{FEFF}').unwrap_or(&raw_str);
             if clean_raw.trim().is_empty() {
                 return Err(EngineError::ConversionFailed(
@@ -381,20 +387,81 @@ fn parse_scalar(raw: &str) -> Value {
         return Value::Bool(false);
     }
     if let Ok(i) = v.parse::<i64>() {
-        return Value::Number(Number::from(i));
+        // Only a token whose canonical rendering is byte-identical to the
+        // written form becomes a number. Leading-zero codes and signed
+        // forms ("00123", "0815551234", "+39081") stay text.
+        if i.to_string() == v {
+            return Value::Number(Number::from(i));
+        }
+        return Value::String(v.to_string());
     }
     if let Ok(f) = v.parse::<f64>() {
         if f.is_finite() {
             if let Some(n) = Number::from_f64(f) {
-                return Value::Number(n);
+                if n.to_string() == v {
+                    return Value::Number(n);
+                }
             }
         }
+        return Value::String(v.to_string());
     }
     Value::String(v.to_string())
 }
 
 fn parse_csv(raw: &str) -> Result<Value, EngineError> {
-    parse_delimited(raw, b',', "CSV")
+    // Excel writes a leading `sep=X` directive (X = , ; \t or |) naming the
+    // delimiter; consume it instead of emitting a one-field header row.
+    let (delim, body) = if let Some(rest) = raw.strip_prefix("sep=") {
+        let mut it = rest.chars();
+        let d = it.next().unwrap_or(',');
+        let after: &str = &rest[d.len_utf8()..];
+        let body = after
+            .strip_prefix("\r\n")
+            .or_else(|| after.strip_prefix('\n'))
+            .unwrap_or(after);
+        (Some(d), body)
+    } else {
+        (None, raw)
+    };
+    match delim {
+        Some(d @ (',' | ';' | '\t' | '|')) => parse_delimited(body, d as u8, "CSV"),
+        Some(_) => parse_delimited(body, b',', "CSV"),
+        None => parse_delimited(body, detect_csv_delimiter(body), "CSV"),
+    }
+}
+
+/// Count `,`, `;` and tab outside quotes on the first non-empty line.
+/// The comma wins ties (brief rule), then `;` over tab.
+fn detect_csv_delimiter(raw: &str) -> u8 {
+    let line = raw
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or_default();
+    let (mut comma, mut semi, mut tab) = (0usize, 0usize, 0usize);
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => comma += 1,
+            ';' if !in_quotes => semi += 1,
+            '\t' if !in_quotes => tab += 1,
+            _ => {}
+        }
+    }
+    if comma >= semi && comma >= tab {
+        b','
+    } else if semi >= tab {
+        b';'
+    } else {
+        b'\t'
+    }
 }
 
 fn parse_tsv(raw: &str) -> Result<Value, EngineError> {
@@ -438,6 +505,17 @@ fn parse_delimited(raw: &str, delimiter: u8, label: &str) -> Result<Value, Engin
             } else {
                 hdr.trim().to_string()
             };
+            // Duplicate headers must not collapse: `a,a,a` becomes
+            // `a`, `a_2`, `a_3` (same scheme as the XLSX reader) so no
+            // column's value silently overwrites another's.
+            let mut key = key;
+            if obj.contains_key(&key) {
+                let mut n = 2usize;
+                while obj.contains_key(&format!("{key}_{n}")) {
+                    n += 1;
+                }
+                key = format!("{key}_{n}");
+            }
             let cell = row.get(c).map(String::as_str).unwrap_or("");
             obj.insert(key, parse_scalar(cell));
         }
@@ -738,7 +816,15 @@ fn xml_node_to_json(node: &XmlNode) -> Value {
         }
     }
 
-    if node.children.is_empty() && !node.attrs.is_empty() && !node.text.trim().is_empty() {
+    if !node.children.is_empty() {
+        // Mixed content: text before/between/after child elements is kept
+        // under `#text` (trimmed). Whitespace-only text (pretty-printed
+        // XML) is not emitted, so element-only documents keep their shape.
+        let mixed = node.text.trim();
+        if !mixed.is_empty() {
+            obj.insert("#text".to_string(), parse_scalar(mixed));
+        }
+    } else if !node.attrs.is_empty() && !node.text.trim().is_empty() {
         obj.insert("#text".to_string(), parse_scalar(&node.text));
     }
 
@@ -1262,6 +1348,29 @@ fn to_xlsx(root: &Value) -> Result<Vec<u8>, EngineError> {
     Ok(finished.into_inner())
 }
 
+/// Windows-1252 decode without a new crate: ASCII and Latin-1
+/// (0xA0-0xFF) are identity; 0x80-0x9F use the CP1252 table. The five
+/// bytes Windows leaves undefined (0x81, 0x8D, 0x8F, 0x90, 0x9D) map to the
+/// matching C1 control codes, as browsers do.
+fn decode_cp1252(bytes: &[u8]) -> String {
+    const HIGH: [char; 32] = [
+        '\u{20AC}', '\u{0081}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+        '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{008D}', '\u{017D}', '\u{008F}',
+        '\u{0090}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+        '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{009D}', '\u{017E}', '\u{0178}',
+    ];
+    bytes
+        .iter()
+        .map(|&b| {
+            if (0x80..=0x9F).contains(&b) {
+                HIGH[(b - 0x80) as usize]
+            } else {
+                b as char
+            }
+        })
+        .collect()
+}
+
 fn strip_bom(s: String) -> String {
     if let Some(rest) = s.strip_prefix('\u{FEFF}') {
         rest.to_string()
@@ -1509,6 +1618,12 @@ fn parse_cell_col_index(coord: &str) -> Option<usize> {
     }
 }
 
+/// XLSX/ODS cell numbers are real stored numbers (possibly rendered by the
+/// producing app in a non-canonical form, e.g. `1.50`), so this path
+/// intentionally skips the canonical-form guard that `parse_scalar`
+/// applies to delimited/markup text. `parse_json`/`parse_xlsx` do not call
+/// `parse_scalar` for numeric cells; only the `"b"`/unknown cell-type
+/// fallbacks in `parse_xlsx` reach `parse_scalar`, and those are text.
 fn parse_xlsx_number_or_scalar(raw: &str) -> Value {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3268,5 +3383,129 @@ retries = 3
         let back = parse_json(&fs::read_to_string(&back_json).unwrap()).unwrap();
         assert_eq!(back.as_array().unwrap().len(), 2);
         assert_eq!(back[0]["age"], Value::Number(Number::from(36)));
+    }
+
+    #[test]
+    fn scalar_canonical_form_leading_zero_codes_stay_text() {
+        for code in ["00123", "007", "0815551234", "+39081", "1.50", "01", "0.50"] {
+            assert_eq!(
+                parse_scalar(code),
+                Value::String(code.to_string()),
+                "code {code} must stay text"
+            );
+        }
+        assert_eq!(parse_scalar("0"), Value::Number(Number::from(0)));
+        assert_eq!(parse_scalar("42"), Value::Number(Number::from(42)));
+        assert_eq!(parse_scalar("-15"), Value::Number(Number::from(-15)));
+        assert_eq!(parse_scalar("0.5"), Value::Number(Number::from_f64(0.5).unwrap()));
+        assert_eq!(parse_scalar("-0.25"), Value::Number(Number::from_f64(-0.25).unwrap()));
+        // `1.0` is canonical (serde renders the float 1.0 back as "1.0").
+        assert_eq!(parse_scalar("1.0"), Value::Number(Number::from_f64(1.0).unwrap()));
+        assert_eq!(parse_scalar("true"), Value::Bool(true));
+        assert_eq!(parse_scalar(" ~ "), Value::Null);
+        assert_eq!(parse_scalar("hello"), Value::String("hello".into()));
+
+        // Through the delimited path: the code column keeps its zeros.
+        let v = parse_csv("code,amount\n00123,1.5\n007,42\n").unwrap();
+        assert_eq!(v[0]["code"], Value::String("00123".into()));
+        assert_eq!(v[0]["amount"], Value::Number(Number::from_f64(1.5).unwrap()));
+        assert_eq!(v[1]["code"], Value::String("007".into()));
+        assert_eq!(v[1]["amount"], Value::Number(Number::from(42)));
+    }
+
+    #[test]
+    fn csv_semicolon_and_sep_directive() {
+        let v = parse_csv("nome;codice\nAda;00123\nLinus;007\n").unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 2);
+        assert_eq!(v[0]["nome"], Value::String("Ada".into()));
+        assert_eq!(v[0]["codice"], Value::String("00123".into()));
+        assert_eq!(v[1]["codice"], Value::String("007".into()));
+
+        let v = parse_csv("sep=;\nnome;age\nAda;36\n").unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1, "sep= row leaked: {v}");
+        assert_eq!(v[0]["nome"], Value::String("Ada".into()));
+        assert_eq!(v[0]["age"], Value::Number(Number::from(36)));
+
+        let v = parse_csv("sep=\t\na\tb\n1\t2\n").unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["a"], Value::Number(Number::from(1)));
+
+        // Comma wins a tie on the first line.
+        assert_eq!(detect_csv_delimiter("a,b;c"), b',');
+        assert_eq!(detect_csv_delimiter("\na;b;c"), b';');
+        // Delimiters inside quotes do not count.
+        assert_eq!(detect_csv_delimiter("\"a;b\",c"), b',');
+        // Plain comma CSV is unchanged.
+        let v = parse_csv("a,b\n1,2\n").unwrap();
+        assert_eq!(v[0]["b"], Value::Number(Number::from(2)));
+    }
+
+    #[test]
+    fn cp1252_and_bom_decode() {
+        // 0xE9 = é, 0x93/0x94 = curly quotes, 0x80 = euro (cp1252-only bytes).
+        assert_eq!(decode_cp1252(b"caf\xE9 \x93ci\x94 \x80"), "café \u{201C}ci\u{201D} \u{20AC}");
+        assert_eq!(decode_cp1252(b"plain ascii"), "plain ascii");
+
+        let dir = tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let src = dir.path().join("ansi.csv");
+        let mut bytes: Vec<u8> = vec![b'n', b'a', b'm', b'e', b',', b'\n'];
+        bytes.extend_from_slice(b"caf\xE9,");
+        bytes.extend_from_slice(b"00123\n");
+        fs::write(&src, &bytes).unwrap();
+        let out = dir.path().join("ansi.json");
+        convert(&src, "JSON", &out, dir.path(), "a4", &cancel).unwrap();
+        let v = parse_json(&fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(v[0]["name"], Value::String("café".into()));
+        assert_eq!(v[0].as_object().unwrap().len(), 2);
+        // The code cell keeps its leading zeros as text (col_2: the second
+        // header cell is empty in this fixture).
+        assert_eq!(v[0]["col_2"], Value::String("00123".into()));
+        assert!(serde_json::to_string(&v).unwrap().contains("\"col_2\":\"00123\""), "{v}");
+
+        // BOM-prefixed CSV through convert(): header must be "name".
+        let bom_src = dir.path().join("bom.csv");
+        fs::write(&bom_src, "\u{FEFF}name,age\nAda,36\n").unwrap();
+        let bom_out = dir.path().join("bom.json");
+        convert(&bom_src, "JSON", &bom_out, dir.path(), "a4", &cancel).unwrap();
+        let v = parse_json(&fs::read_to_string(&bom_out).unwrap()).unwrap();
+        assert_eq!(v[0]["name"], Value::String("Ada".into()));
+        assert_eq!(v[0]["age"], Value::Number(Number::from(36)));
+        assert!(!serde_json::to_string(&v).unwrap().contains('\u{FEFF}'));
+    }
+
+    #[test]
+    fn duplicate_csv_headers_do_not_collapse() {
+        let v = parse_csv("a,a,a\n1,2,3\n").unwrap();
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(v[0]["a"], Value::Number(Number::from(1)));
+        assert_eq!(v[0]["a_2"], Value::Number(Number::from(2)));
+        assert_eq!(v[0]["a_3"], Value::Number(Number::from(3)));
+        assert_eq!(v[0].as_object().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn xml_mixed_content_keeps_text() {
+        let v = parse_xml("<a>ciao<b>x</b>mondo</a>").unwrap();
+        assert_eq!(v["b"], Value::String("x".into()));
+        assert_eq!(v["#text"], Value::String("ciaomondo".into()));
+
+        // Element-only documents are unchanged (no #text key).
+        let v = parse_xml("<root><item>one</item><item>two</item></root>").unwrap();
+        assert_eq!(v["item"].as_array().unwrap().len(), 2);
+        assert!(v.as_object().unwrap().get("#text").is_none(), "{v}");
+
+        // Attributes-only text keeps the existing #text shape.
+        let v = parse_xml("<root version=\"2.0\"><item id=\"9\">hello</item></root>").unwrap();
+        assert_eq!(v["item"]["#text"], Value::String("hello".into()));
+        assert_eq!(v["item"]["@id"], Value::Number(Number::from(9)));
+    }
+
+    #[test]
+    fn ini_root_keys_before_first_section() {
+        let v = parse_ini("title = demo\ncode = 00123\n\n[server]\nhost = localhost\n").unwrap();
+        assert_eq!(v["title"], Value::String("demo".into()));
+        assert_eq!(v["code"], Value::String("00123".into()));
+        assert_eq!(v["server"]["host"], Value::String("localhost".into()));
     }
 }

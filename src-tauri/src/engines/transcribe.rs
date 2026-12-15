@@ -37,8 +37,25 @@ pub struct TranscribeTools<'a> {
 
 /// Safety bound for the ffmpeg decode step; long video files are allowed but never forever.
 const FFMPEG_TIMEOUT_SECS: u64 = 2 * 60 * 60;
-/// Safety bound for the whole whisper-cli run, as fixed by the design.
-const WHISPER_TIMEOUT_SECS: u64 = 4 * 60 * 60;
+
+/// How long whisper-cli may stay completely quiet — no new stdout/stderr line and no growth of
+/// the transcript file — while a non-empty transcript file already exists, before the run is
+/// treated as finished and the child is terminated. This is the fix for runs that hung at
+/// "progress = 96%" with the file complete and the engine idle: the transcript is done, only
+/// the process exit is missing. Shortened under `cfg(test)` so the end-to-end tests stay fast.
+#[cfg(not(test))]
+const WHISPER_IDLE_FINISH_AFTER: Duration = Duration::from_secs(15);
+#[cfg(test)]
+const WHISPER_IDLE_FINISH_AFTER: Duration = Duration::from_millis(300);
+
+/// How long whisper-cli may produce nothing at all (no line, no progress, no output-file
+/// growth) before the run fails with a readable error. This is deliberately NOT a total
+/// duration cap: a long transcription that keeps emitting progress lines may run as long as
+/// it needs; only total silence fails. Shortened under `cfg(test)` for the same reason.
+#[cfg(not(test))]
+const WHISPER_SILENCE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+#[cfg(test)]
+const WHISPER_SILENCE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Pause between checks on the running whisper-cli child (also the cancel reaction time).
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -273,6 +290,101 @@ fn whisper_args_format(
     ]
 }
 
+/// Pure idle-silence tracker for a whisper-cli run (no I/O, deterministic under test).
+///
+/// `tick(now, saw_output)` is called once per poll:
+/// - when `saw_output` is true (any new stdout/stderr line, any progress update, or growth of
+///   the transcript file) both timers restart and the previous "done" verdict clears;
+/// - otherwise, once the transcript file exists and is non-empty and no activity has been
+///   seen for `idle_finish_after`, `tick` returns `true` — the transcript is complete and the
+///   child may be terminated successfully;
+/// - once no activity at all has been seen for `silence_timeout`, `tick` returns `true` —
+///   the run produced nothing for an implausibly long time and must fail.
+///
+/// There is deliberately no total-duration cap: a long transcription that keeps emitting
+/// progress or growing its output file resets both timers and runs as long as it needs.
+struct IdleWatch {
+    idle_finish_after: Duration,
+    silence_timeout: Duration,
+    last_activity: Instant,
+    has_output_file: bool,
+}
+
+impl IdleWatch {
+    fn new(start: Instant, idle_finish_after: Duration, silence_timeout: Duration) -> Self {
+        Self {
+            idle_finish_after,
+            silence_timeout,
+            last_activity: start,
+            has_output_file: false,
+        }
+    }
+
+    /// Record whether the transcript file (the shape whisper-cli was asked for) currently
+    /// exists and is non-empty. Only then may idleness count as "transcription finished".
+    fn set_has_output_file(&mut self, has_output_file: bool) {
+        self.has_output_file = has_output_file;
+    }
+
+    /// Returns true when the run should stop: either the transcript is finished-and-idle
+    /// ([`Self::finished`]) or nothing arrived for `silence_timeout` ([`Self::timed_out`]).
+    fn tick(&mut self, now: Instant, saw_output: bool) -> bool {
+        if saw_output {
+            self.last_activity = now;
+            return false;
+        }
+        let idle_for = now.saturating_duration_since(self.last_activity);
+        if idle_for >= self.silence_timeout {
+            return true;
+        }
+        self.has_output_file && idle_for >= self.idle_finish_after
+    }
+
+    /// True when the last `tick` fired because the transcript file existed and went quiet.
+    fn finished(&self, now: Instant) -> bool {
+        self.has_output_file
+            && now.saturating_duration_since(self.last_activity) >= self.idle_finish_after
+            && now.saturating_duration_since(self.last_activity) < self.silence_timeout
+    }
+
+    /// True when the last `tick` fired because of total silence. Test-visible verdict for the
+    /// pure `IdleWatch` tests; the run loop branches on `finished` vs. the complement.
+    #[cfg(test)]
+    fn timed_out(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_activity) >= self.silence_timeout
+    }
+
+    fn idle_duration(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.last_activity)
+    }
+}
+
+/// Full-run variant with explicit idle/silence bounds, used by the robustness tests so
+/// timing stays deterministic and fast without touching the production constants.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn run_whisper_timed(
+    out_prefix: &Path,
+    wav: &Path,
+    tools: &TranscribeTools<'_>,
+    fmt: TranscribeFormat,
+    cancel: &Arc<AtomicBool>,
+    unit_progress: &dyn Fn(u8),
+    idle_finish_after: Duration,
+    silence_timeout: Duration,
+) -> Result<(), EngineError> {
+    run_whisper_with_timeouts(
+        out_prefix,
+        wav,
+        tools,
+        fmt,
+        cancel,
+        unit_progress,
+        idle_finish_after,
+        silence_timeout,
+    )
+}
+
 fn run_whisper(
     out_prefix: &Path,
     wav: &Path,
@@ -281,7 +393,31 @@ fn run_whisper(
     cancel: &Arc<AtomicBool>,
     unit_progress: &dyn Fn(u8),
 ) -> Result<(), EngineError> {
+    run_whisper_with_timeouts(
+        out_prefix,
+        wav,
+        tools,
+        fmt,
+        cancel,
+        unit_progress,
+        WHISPER_IDLE_FINISH_AFTER,
+        WHISPER_SILENCE_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_whisper_with_timeouts(
+    out_prefix: &Path,
+    wav: &Path,
+    tools: &TranscribeTools<'_>,
+    fmt: TranscribeFormat,
+    cancel: &Arc<AtomicBool>,
+    unit_progress: &dyn Fn(u8),
+    idle_finish_after: Duration,
+    silence_timeout: Duration,
+) -> Result<(), EngineError> {
     let args = whisper_args_format(tools.model, wav, out_prefix, fmt);
+    let transcript_file = out_prefix.with_extension(fmt.extension());
     let mut child = Command::new(tools.whisper_cli)
         .args(&args)
         .stdin(Stdio::null())
@@ -289,17 +425,18 @@ fn run_whisper(
         .stderr(Stdio::piped())
         .spawn()?;
 
-    // Progress lines are read from stderr; stdout is drained in its own thread so a full pipe can
-    // never block the child, and its lines are scanned too in case the tool writes them there.
-    let (tx, rx) = mpsc::channel::<u8>();
+    // Every line on either stream is forwarded, so the poll loop sees activity (any new
+    // line counts, not only `progress = NN%` lines) and can apply the idle/silence rules.
+    let (tx, rx) = mpsc::channel::<Option<u8>>();
     let stdout = child.stdout.take();
     let stdout_tx = tx.clone();
     let stdout_handle = std::thread::spawn(move || {
         if let Some(out) = stdout {
             let reader = BufReader::new(out);
             for line in reader.lines().map_while(Result::ok) {
-                if let Some(pct) = parse_progress_line(&line) {
-                    let _ = stdout_tx.send(pct);
+                let pct = parse_progress_line(&line);
+                if stdout_tx.send(pct).is_err() {
+                    // Receiver is gone; keep draining so the child never blocks on a full pipe.
                 }
             }
         }
@@ -312,9 +449,8 @@ fn run_whisper(
         if let Some(err) = stderr {
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
-                if let Some(pct) = parse_progress_line(&line) {
-                    let _ = tx.send(pct);
-                }
+                let pct = parse_progress_line(&line);
+                let _ = tx.send(pct);
                 let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     if let Ok(mut slot) = stderr_state.lock() {
@@ -335,10 +471,58 @@ fn run_whisper(
     };
 
     let start = Instant::now();
+    let mut watch = IdleWatch::new(start, idle_finish_after, silence_timeout);
+    let mut last_transcript_len: u64 = 0;
+    let mut finished_on_idle = false;
+
     let status = loop {
-        for pct in rx.try_iter() {
-            emit(pct);
+        let mut saw_output = false;
+        for item in rx.try_iter() {
+            saw_output = true;
+            if let Some(pct) = item {
+                emit(pct);
+            }
         }
+
+        // Growth of the transcript file also counts as activity (whisper writes it at the end
+        // of a run, which may be after the last progress line).
+        let transcript_len = std::fs::metadata(&transcript_file)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if transcript_len > last_transcript_len {
+            saw_output = true;
+        }
+        last_transcript_len = transcript_len;
+        watch.set_has_output_file(transcript_len > 0);
+
+        let now = Instant::now();
+        if watch.tick(now, saw_output) {
+            if watch.finished(now) {
+                // Transcript file complete, engine quiet: stop waiting for an exit that
+                // may never come (the hang at 96%) and treat the run as finished.
+                finished_on_idle = true;
+                let _ = child.kill();
+                let _ = child.wait();
+            } else {
+                let idle_secs = watch.idle_duration(now).as_secs();
+                let _ = child.kill();
+                let _ = child.wait();
+                let detail = last_stderr_line
+                    .lock()
+                    .map(|slot| slot.clone())
+                    .unwrap_or_default();
+                let detail = if detail.is_empty() {
+                    "no output from whisper-cli".to_string()
+                } else {
+                    detail
+                };
+                return Err(EngineError::ConversionFailed(format!(
+                    "whisper-cli produced no output for {idle_secs} seconds: {detail}"
+                )));
+            }
+            break None;
+        }
+
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
@@ -347,27 +531,25 @@ fn run_whisper(
             return Err(EngineError::Cancelled);
         }
         if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if start.elapsed() >= Duration::from_secs(WHISPER_TIMEOUT_SECS) {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            let hours = WHISPER_TIMEOUT_SECS / 3600;
-            return Err(EngineError::ConversionFailed(format!(
-                "whisper-cli exceeded the {hours}-hour safety timeout"
-            )));
+            break Some(st);
         }
         std::thread::sleep(POLL_INTERVAL);
     };
 
     let _ = stdout_handle.join();
-    for pct in rx.try_iter() {
+    for pct in rx.try_iter().flatten() {
         emit(pct);
     }
     let _ = stderr_handle.join();
 
+    if finished_on_idle {
+        return Ok(());
+    }
+
+    let status = match status {
+        Some(status) => status,
+        None => return Ok(()),
+    };
     if !status.success() {
         let detail = last_stderr_line
             .lock()
@@ -996,5 +1178,209 @@ printf 'Testo.\n' > "$prefix.txt"
         // The txt format stays on -otxt for the existing txt path.
         let base = whisper_args_format(model, wav, prefix, TranscribeFormat::Txt);
         assert!(base.iter().any(|a| a == "-otxt"));
+    }
+
+    #[test]
+    fn idle_watch_pure_ticks_output_idle_then_finished() {
+        let t0 = Instant::now();
+        let idle = Duration::from_secs(15);
+        let silence = Duration::from_secs(600);
+        let mut watch = IdleWatch::new(t0, idle, silence);
+
+        // No output file yet: idleness alone can never mean "finished".
+        watch.set_has_output_file(false);
+        assert!(!watch.tick(t0 + Duration::from_secs(20), false));
+        assert!(!watch.finished(t0 + Duration::from_secs(20)));
+
+        // Third tick begins (output arrives): saw_output resets both timers.
+        let t_output = t0 + Duration::from_secs(25);
+        watch.set_has_output_file(true);
+        assert!(!watch.tick(t_output, true));
+        assert!(!watch.finished(t_output));
+
+        // Still inside the idle window with a non-empty file: keep running.
+        assert!(!watch.tick(t_output + Duration::from_secs(5), false));
+
+        // Idle longer than the finish threshold with the file present: finished.
+        let t_idle = t_output + Duration::from_secs(16);
+        assert!(watch.tick(t_idle, false));
+        assert!(watch.finished(t_idle));
+        assert!(!watch.timed_out(t_idle));
+
+        // Total silence past the long timeout: timed out, not silently finished.
+        let mut watch_silent = IdleWatch::new(t0, idle, silence);
+        watch_silent.set_has_output_file(false);
+        let t_silence = t0 + Duration::from_secs(601);
+        assert!(watch_silent.tick(t_silence, false));
+        assert!(watch_silent.timed_out(t_silence));
+        assert!(!watch_silent.finished(t_silence));
+    }
+
+    #[test]
+    fn idle_watch_never_finishes_without_output_file() {
+        let t0 = Instant::now();
+        let mut watch = IdleWatch::new(t0, Duration::from_secs(15), Duration::from_secs(600));
+        watch.set_has_output_file(false);
+        // Long past the idle threshold, but no transcript file: not finished.
+        let t = t0 + Duration::from_secs(59);
+        assert!(!watch.tick(t, false));
+        assert!(!watch.finished(t));
+    }
+
+    #[test]
+    fn idle_watch_is_indefinite_while_output_keeps_arriving() {
+        // Long transcriptions must have no artificial cap: periodic activity beyond any
+        // plausible total duration forever resets the silence timer.
+        let t0 = Instant::now();
+        let mut watch = IdleWatch::new(t0, Duration::from_secs(15), Duration::from_secs(600));
+        watch.set_has_output_file(true);
+        let mut now = t0;
+        for _ in 0..100 {
+            now += Duration::from_secs(60);
+            assert!(!watch.tick(now, true), "activity must keep the run alive");
+            // A brief quiet gap shorter than the idle threshold stays alive too.
+            assert!(!watch.tick(now + Duration::from_secs(5), false));
+        }
+        assert!(!watch.timed_out(now));
+    }
+
+    #[test]
+    fn whisper_that_writes_file_then_sleeps_completes_on_idle() {
+        let e = env();
+        let ffmpeg = fake_tool(&e.bin, "ffmpeg", &fake_ffmpeg(None));
+        let pid_file = e.work.parent().unwrap().join("whisper-idle.pid");
+        let whisper = fake_tool(
+            &e.bin,
+            "whisper-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nprefix=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -of) prefix=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf 'progress = 96%%\\n' >&2\nprintf 'Testo completo.\\n' > \"$prefix.txt\"\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        );
+        let tools = TranscribeTools {
+            whisper_cli: &whisper,
+            model: &e.model,
+            ffmpeg: &ffmpeg,
+        };
+        let started = Instant::now();
+        transcribe(&e.source, &e.out, &tools, &e.work, &no_cancel(), &|_| {}).unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "idle finish took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(fs::read_to_string(&e.out).unwrap(), "Testo completo.\n");
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "whisper child {pid} must not stay hung");
+    }
+
+    #[test]
+    fn whisper_that_produces_nothing_fails_readably_within_silence_timeout() {
+        let e = env();
+        let ffmpeg = fake_tool(&e.bin, "ffmpeg", &fake_ffmpeg(None));
+        let pid_file = e.work.parent().unwrap().join("whisper-silent.pid");
+        let whisper = fake_tool(
+            &e.bin,
+            "whisper-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nprintf 'loading model\\\\n' >&2\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        );
+        let tools = TranscribeTools {
+            whisper_cli: &whisper,
+            model: &e.model,
+            ffmpeg: &ffmpeg,
+        };
+        let started = Instant::now();
+        let wav = e.work.join("transcribe-input.wav");
+        let prefix = e.work.join("transcript");
+        let err = run_whisper_timed(
+            &prefix,
+            &wav,
+            &tools,
+            TranscribeFormat::Txt,
+            &no_cancel(),
+            &|_| {},
+            Duration::from_millis(300),
+            Duration::from_secs(2),
+        )
+        .expect_err("total silence must fail");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "silence failure took {elapsed:?}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("whisper-cli"), "{message}");
+        assert!(message.contains("no output"), "{message}");
+        assert!(message.contains("loading model"), "{message}");
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "silent whisper child {pid} must be killed");
+        assert!(!e.work.join("transcript.txt").exists());
+    }
+
+    #[test]
+    fn run_whisper_timed_cancel_stays_reactive() {
+        let e = env();
+        let pid_file = e.work.parent().unwrap().join("whisper-cancel.pid");
+        let whisper = fake_tool(
+            &e.bin,
+            "whisper-cli",
+            &format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n",
+                pid_file.display()
+            ),
+        );
+        let tools = TranscribeTools {
+            whisper_cli: &whisper,
+            model: &e.model,
+            ffmpeg: &e.source,
+        };
+        let cancel = no_cancel();
+        let flag = cancel.clone();
+        let pid_wait = pid_file.clone();
+        let setter = std::thread::spawn(move || {
+            let deadline = Instant::now();
+            while !pid_wait.exists() && deadline.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            flag.store(true, Ordering::Relaxed);
+        });
+        let wav = e.work.join("transcribe-input.wav");
+        let prefix = e.work.join("transcript");
+        let started = Instant::now();
+        let err = run_whisper_timed(
+            &prefix,
+            &wav,
+            &tools,
+            TranscribeFormat::Txt,
+            &cancel,
+            &|_| {},
+            Duration::from_secs(60),
+            Duration::from_secs(600),
+        )
+        .expect_err("cancelled run fails");
+        setter.join().unwrap();
+        assert!(matches!(err, EngineError::Cancelled), "{err:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "cancel latency: {:?}",
+            started.elapsed()
+        );
+        let pid = fs::read_to_string(&pid_file).unwrap().trim().to_string();
+        let alive = Command::new("/bin/kill")
+            .args(["-0", &pid])
+            .status()
+            .unwrap();
+        assert!(!alive.success(), "whisper child {pid} must be killed on cancel");
     }
 }

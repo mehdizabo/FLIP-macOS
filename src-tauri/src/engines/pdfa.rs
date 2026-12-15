@@ -49,6 +49,11 @@ pub struct PdfInspection {
     pub locked: bool,
     /// The PDF/A declarations found in the file.
     pub signals: PdfaSignals,
+    /// Which of the source's DocInfo fields (Title, Author, Subject, Keywords, Creator) still
+    /// hold text in this file, in that order. `Producer` is the profile's own and never listed.
+    pub exposed_metadata: Vec<String>,
+    /// Whether a `PieceInfo` entry survived in the catalog or on a page.
+    pub has_piece_info: bool,
 }
 
 /// Paths of the two tools one conversion needs (both are required).
@@ -293,6 +298,18 @@ impl Drop for WorkFiles {
     }
 }
 
+/// The source DocInfo fields the output must not carry over, in the order they are named in errors.
+const FORBIDDEN_METADATA_FIELDS: [&str; 5] = ["Title", "Author", "Subject", "Keywords", "Creator"];
+
+/// pdfmark code that empties the source's DocInfo (`Producer` and the dates are left to the PDF/A
+/// profile). It has to run AFTER the input, as `-c` code: a prefix is executed before the input is
+/// interpreted, so pdfwrite then takes the input's own Info dictionary and the clearing is lost
+/// (measured with Ghostscript 10.08 — the prefix form left Title/Author intact, and `setdocinfo` is
+/// not an operator there). `PieceInfo` does not survive pdfwrite at all, so nothing is needed for it
+/// beyond the acceptance check in `pdfa_problem`.
+const DOCINFO_CLEARING_PS: &str =
+    "[ /Title () /Author () /Subject () /Keywords () /Creator () /DOCINFO pdfmark";
+
 /// Why a conversion result is not accepted as PDF/A-2b, or `None` when it is.
 fn pdfa_problem(source: &PdfInspection, output: &PdfInspection) -> Option<String> {
     if output.locked {
@@ -312,6 +329,15 @@ fn pdfa_problem(source: &PdfInspection, output: &PdfInspection) -> Option<String
     }
     if !output.signals.has_output_intent {
         return Some("it has no colour output intent".to_string());
+    }
+    if !output.exposed_metadata.is_empty() {
+        return Some(format!(
+            "it still carries the source's {}",
+            output.exposed_metadata.join(", ")
+        ));
+    }
+    if output.has_piece_info {
+        return Some("it still carries the source's PieceInfo".to_string());
     }
     None
 }
@@ -343,6 +369,10 @@ fn ghostscript_args(profile: &Path, staged: &Path, prefix: &Path, input: &Path) 
         ),
         prefix.to_string_lossy().into_owned(),
         input.to_string_lossy().into_owned(),
+        // `-c` code is executed once the input has been read, which is the only point where the
+        // DocInfo can still be replaced; it is the last argument group, so no closing `-f` is needed.
+        "-c".to_string(),
+        DOCINFO_CLEARING_PS.to_string(),
     ]
 }
 
@@ -501,6 +531,27 @@ fn parse_inspection(answer: &Value) -> Result<PdfInspection, String> {
         .get("outputIntent")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // The bridge reports which forbidden fields hold text (`"metadata"`), or nothing at all on
+    // older bridges; either way only known fields with text count, in canonical order.
+    let exposed_metadata: Vec<String> = answer
+        .get("metadata")
+        .and_then(Value::as_object)
+        .map(|fields| {
+            FORBIDDEN_METADATA_FIELDS
+                .iter()
+                .filter(|name| {
+                    fields.get(**name).and_then(Value::as_str).is_some_and(|text| {
+                        !text.trim().is_empty()
+                    })
+                })
+                .map(|name| (*name).to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let has_piece_info = answer
+        .get("pieceInfo")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     Ok(PdfInspection {
         pages,
         characters,
@@ -510,6 +561,8 @@ fn parse_inspection(answer: &Value) -> Result<PdfInspection, String> {
             conformance,
             has_output_intent,
         },
+        exposed_metadata,
+        has_piece_info,
     })
 }
 
@@ -881,6 +934,8 @@ esac
             format!("-sOutputFile={}", work.join("pdfa-out.pdf").display()),
             work.join("flip-pdfa-prefix.ps").display().to_string(),
             work.join("printable.pdf").display().to_string(),
+            "-c".to_string(),
+            DOCINFO_CLEARING_PS.to_string(),
         ];
         assert_eq!(e.gs_args(), expected);
         assert_eq!(e.ctl_text("gs-cwd.txt").trim(), work.to_string_lossy());
@@ -914,8 +969,9 @@ esac
         let e = Env::new();
         e.run().unwrap();
         let work = fs::canonicalize(&e.work).unwrap();
+        let args = e.gs_args();
         assert_eq!(
-            e.gs_args().last().cloned(),
+            args.get(args.len() - 3).cloned(),
             Some(work.join("printable.pdf").display().to_string())
         );
     }
@@ -927,8 +983,9 @@ esac
             e.set("printable.mode", mode);
             e.run().unwrap_or_else(|err| panic!("mode {mode}: {err}"));
 
+            let args = e.gs_args();
             assert_eq!(
-                e.gs_args().last().cloned(),
+                args.get(args.len() - 3).cloned(),
                 Some(e.source.display().to_string()),
                 "mode {mode}: Ghostscript must read the original"
             );
@@ -1321,9 +1378,8 @@ esac
         assert!(PREFIX_TEMPLATE.contains("/N 3"));
         assert!(
             !PREFIX_TEMPLATE.contains("/DOCINFO"),
-            "the document keeps its own title"
+            "the docinfo clearing lives outside the ICC prefix template"
         );
-        assert!(!PREFIX_TEMPLATE.contains("Title"));
     }
 
     #[test]
@@ -1360,12 +1416,14 @@ esac
             Path::new("/w 100%/flip-pdfa-prefix.ps"),
             Path::new("/in put/a b.pdf"),
         );
-        assert_eq!(args.len(), 13);
+        assert_eq!(args.len(), 15);
         assert_eq!(args[9], "--permit-file-read=/opt/gs share/srgb.icc");
         assert_eq!(args[10], "-sOutputFile=/w 100%%/pdfa-out.pdf");
         assert_eq!(args[11], "/w 100%/flip-pdfa-prefix.ps");
         assert_eq!(args[12], "/in put/a b.pdf");
         assert!(args[12].starts_with('/'));
+        assert_eq!(args[13], "-c");
+        assert_eq!(args[14], DOCINFO_CLEARING_PS);
     }
 
     fn install_tree(root: &Path, relative_profile: Option<&str>) -> PathBuf {
@@ -1507,6 +1565,136 @@ esac
         let err = move_into_place(&staged, &dest).unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
         assert_eq!(fs::read(&dest).unwrap(), b"someone else's file");
+    }
+
+    #[test]
+    fn an_output_still_carrying_the_sources_metadata_is_refused() {
+        // (b) a residual Author (the brief's example) fails the acceptance with a clear error,
+        // and no output file is left behind.
+        let e = Env::new();
+        e.set(
+            "inspect-out.json",
+            r#"{"ok":true,"pages":3,"characters":990,"locked":false,"outputIntent":true,"part":2,"conformance":"B","metadata":{"Author":"Mario Rossi"}}"#,
+        );
+        let message = e.expect_failure();
+        assert!(message.contains("not a valid PDF/A-2b"), "{message}");
+        assert!(
+            message.contains("still carries the source's Author"),
+            "{message}"
+        );
+
+        // Every forbidden field is named by the same check; Producer is the profile's own and passes.
+        for field in FORBIDDEN_METADATA_FIELDS {
+            let e = Env::new();
+            e.set(
+                "inspect-out.json",
+                &format!(
+                    r#"{{"ok":true,"pages":3,"characters":990,"locked":false,"outputIntent":true,"part":2,"conformance":"B","metadata":{{"{field}":"leaked"}}}}"#
+                ),
+            );
+            let message = e.expect_failure();
+            assert!(
+                message.contains(&format!("still carries the source's {field}")),
+                "{field}: {message}"
+            );
+        }
+
+        let e = Env::new();
+        e.set(
+            "inspect-out.json",
+            r#"{"ok":true,"pages":3,"characters":990,"locked":false,"outputIntent":true,"part":2,"conformance":"B","pieceInfo":true}"#,
+        );
+        let message = e.expect_failure();
+        assert!(
+            message.contains("still carries the source's PieceInfo"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_clean_output_passes_the_metadata_check() {
+        // (c) empty strings, whitespace-only values, absent keys and a Producer left by the
+        // profile are all clean, as is an inspection without the metadata keys at all.
+        let e = Env::new();
+        e.set(
+            "inspect-out.json",
+            r#"{"ok":true,"pages":3,"characters":990,"locked":false,"outputIntent":true,"part":2,"conformance":"B","metadata":{"Title":"","Author":"  ","Producer":"Ghostscript"},"pieceInfo":false}"#,
+        );
+        e.run().unwrap();
+        assert!(e.out.exists());
+    }
+
+    #[test]
+    fn the_arguments_clear_the_source_docinfo_after_the_input() {
+        // (a) the clearing runs as `-c` code after the input: a prefix executes before pdfwrite
+        // reads the input's Info dictionary, so a prefix cannot clear it (measured: Ghostscript
+        // 10.08 kept Title/Author from a prefix, and `setdocinfo` is not an operator there).
+        let args = ghostscript_args(
+            Path::new("/opt/gs/srgb.icc"),
+            Path::new("/tmp/out.pdf"),
+            Path::new("/tmp/prefix.ps"),
+            Path::new("/tmp/in.pdf"),
+        );
+        let input_at = args.iter().position(|a| a == "/tmp/in.pdf").unwrap();
+        let c_at = args.iter().position(|a| a == "-c").unwrap();
+        assert!(c_at > input_at, "the clearing must follow the input: {args:?}");
+        assert_eq!(args[c_at + 1], DOCINFO_CLEARING_PS);
+        assert_eq!(c_at + 2, args.len(), "the clearing is the last argument group: {args:?}");
+        for field in FORBIDDEN_METADATA_FIELDS {
+            assert!(
+                DOCINFO_CLEARING_PS.contains(&format!("/{field} ()")),
+                "{field} is not cleared: {DOCINFO_CLEARING_PS}"
+            );
+        }
+        assert!(DOCINFO_CLEARING_PS.contains("/DOCINFO pdfmark"), "{DOCINFO_CLEARING_PS}");
+        // Producer and the dates stay: the PDF/A profile writes its own.
+        assert!(!DOCINFO_CLEARING_PS.contains("/Producer"), "{DOCINFO_CLEARING_PS}");
+        // The prefix remains the ICC profile setup alone.
+        let prefix = render_prefix(Path::new("/opt/gs/srgb.icc")).unwrap();
+        assert!(!prefix.contains("/DOCINFO"), "{prefix}");
+    }
+
+    #[test]
+    fn the_ghostscript_run_clears_the_docinfo_after_the_input() {
+        // (a) end to end on the fake tools: the proven 13-argument recipe gains `-c` plus the
+        // clearing code as its last group, and the prefix file stays the ICC setup alone.
+        let e = Env::new();
+        e.run().unwrap();
+        let prefix = e.ctl_text("prefix-seen.ps");
+        assert!(
+            !prefix.contains("/DOCINFO"),
+            "the prefix must not carry the clearing:\n{prefix}"
+        );
+        let args = e.gs_args();
+        assert_eq!(
+            args.len(),
+            15,
+            "13 recipe arguments + `-c` + the clearing code: {args:?}"
+        );
+        assert_eq!(args[args.len() - 2], "-c");
+        assert_eq!(args[args.len() - 1], DOCINFO_CLEARING_PS);
+    }
+
+    #[test]
+    fn inspection_parsing_reports_only_forbidden_fields_with_text() {
+        let parsed = parse_inspection(
+            &serde_json::from_str(
+                r#"{"ok":true,"pages":3,"characters":990,"metadata":{"Creator":"c","Title":"t","Author":"","Subject":"  ","Keywords":"k","Producer":"p","Trapped":"true"},"pieceInfo":true}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed.exposed_metadata,
+            vec!["Title", "Keywords", "Creator"],
+            "canonical order, empty and unknown fields ignored"
+        );
+        assert!(parsed.has_piece_info);
+
+        // Older bridges send neither key: nothing is exposed, nothing is invented.
+        let parsed = parse_inspection(&serde_json::from_str(VALID_OUTPUT_INSPECTION).unwrap()).unwrap();
+        assert!(parsed.exposed_metadata.is_empty());
+        assert!(!parsed.has_piece_info);
     }
 
     #[test]

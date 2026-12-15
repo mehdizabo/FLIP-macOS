@@ -612,6 +612,7 @@ fn tiff_orientation(tiff: &[u8]) -> Option<u16> {
 }
 
 /// Removes EXIF/XMP/IPTC/comment segments from a JPEG without re-encoding (ICC profile kept).
+/// APP11/JUMBF segments (0xFFEB), where the C2PA manifest lives, are removed as well.
 pub fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>, EngineError> {
     let bad = || EngineError::ConversionFailed("Not a valid JPEG file".to_string());
     if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 {
@@ -644,8 +645,13 @@ pub fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>, EngineError> {
         if len < 2 || seg_end > data.len() {
             return Err(bad());
         }
+        let body = &data[i + 4..seg_end];
+        // APP11 (0xFFEB) carries JUMBF boxes: the C2PA manifest lives there, so it goes even
+        // though closed decoders can ignore it. APP1 holds EXIF and XMP (the ns.adobe.com header).
+        let is_c2pa_jumbf = marker == 0xEB;
+        let is_xmp = marker == 0xE1 && body.starts_with(b"http://ns.adobe.com/xap/1.0/");
         // APP0 (JFIF), APP2 (ICC profile) and APP14 (Adobe colour transform) are needed to render.
-        let keep = !matches!(marker, 0xE1 | 0xE3..=0xED | 0xFE);
+        let keep = !is_c2pa_jumbf && !is_xmp && !matches!(marker, 0xE1 | 0xE3..=0xED | 0xFE);
         if keep {
             out.extend_from_slice(&data[i..seg_end]);
         }
@@ -659,7 +665,7 @@ pub fn strip_jpeg(data: &[u8]) -> Result<Vec<u8>, EngineError> {
     Ok(out)
 }
 
-/// Removes EXIF/text/time chunks from a PNG without re-encoding.
+/// Removes EXIF/text/time chunks and the C2PA `caBX` chunk from a PNG without re-encoding.
 pub fn strip_png(data: &[u8]) -> Result<Vec<u8>, EngineError> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
     let bad = || EngineError::ConversionFailed("Not a valid PNG file".to_string());
@@ -676,7 +682,7 @@ pub fn strip_png(data: &[u8]) -> Result<Vec<u8>, EngineError> {
             return Err(bad());
         }
         let kind = &data[i + 4..i + 8];
-        if !matches!(kind, b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt" | b"tIME") {
+        if !matches!(kind, b"eXIf" | b"tEXt" | b"zTXt" | b"iTXt" | b"tIME" | b"caBX") {
             out.extend_from_slice(&data[i..end]);
         }
         i = end;
@@ -684,7 +690,9 @@ pub fn strip_png(data: &[u8]) -> Result<Vec<u8>, EngineError> {
     Ok(out)
 }
 
-/// Removes EXIF and XMP chunks from a WebP container without re-encoding.
+/// Keeps only the image-data chunks of a WebP container (VP8 /VP8L/VP8X, ALPH, ANIM, ANMF, ICCP)
+/// without re-encoding: EXIF, XMP, C2PA and any other chunk is dropped, and the VP8X EXIF/XMP
+/// presence bits are cleared. The RIFF length is recomputed.
 pub fn strip_webp(data: &[u8]) -> Result<Vec<u8>, EngineError> {
     let bad = || EngineError::ConversionFailed("Not a valid WebP file".to_string());
     if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
@@ -702,14 +710,19 @@ pub fn strip_webp(data: &[u8]) -> Result<Vec<u8>, EngineError> {
             return Err(bad());
         }
         match kind {
-            b"EXIF" | b"XMP " => {}
-            b"VP8X" if len >= 10 => {
+            b"VP8X" => {
                 let start = out.len();
                 out.extend_from_slice(&data[i..end]);
-                // Flags byte: clear the EXIF (0x08) and XMP (0x04) presence bits.
-                out[start + 8] &= !0x0C;
+                if len >= 10 {
+                    // Flags byte: clear the EXIF (0x08) and XMP (0x04) presence bits.
+                    out[start + 8] &= !0x0C;
+                }
             }
-            _ => out.extend_from_slice(&data[i..end]),
+            b"VP8 " | b"VP8L" | b"ALPH" | b"ANIM" | b"ANMF" | b"ICCP" => {
+                out.extend_from_slice(&data[i..end]);
+            }
+            // EXIF, XMP , C2PA and every chunk outside the image-data whitelist is dropped.
+            _ => {}
         }
         i = end;
     }
@@ -1467,6 +1480,158 @@ mod tests {
         );
         assert_eq!(clean[20] & 0x0C, 0, "VP8X EXIF/XMP flags cleared");
         assert!(strip_webp(b"RIFFxxxxWAVE").is_err());
+    }
+
+    #[test]
+    fn png_strip_drops_c2pa_cabx_and_all_text_chunks_but_preserves_kept_chunks_byte_for_byte() {
+        let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(4, 4, Rgb([10, 20, 30])));
+        let path = temp_file("png");
+        img.save_with_format(&path, ImageFormat::Png).unwrap();
+        let plain = fs::read(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        // Chunk with a correct CRC so the result still decodes as a PNG.
+        let chunk = |kind: &[u8; 4], data: &[u8]| {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in kind.iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+                }
+            }
+            let mut c = (data.len() as u32).to_be_bytes().to_vec();
+            c.extend_from_slice(kind);
+            c.extend_from_slice(data);
+            c.extend_from_slice(&(!crc).to_be_bytes());
+            c
+        };
+        let gama = chunk(b"gAMA", &45455u32.to_be_bytes());
+        let phys = chunk(b"pHYs", &[0, 0, 0x0B, 0x13, 0, 0, 0x0B, 0x13, 1]);
+        let mut expected = plain[..33].to_vec();
+        expected.extend_from_slice(&gama);
+        expected.extend_from_slice(&phys);
+        expected.extend_from_slice(&plain[33..]);
+
+        let mut with_meta = plain[..33].to_vec();
+        with_meta.extend_from_slice(&gama);
+        with_meta.extend(chunk(b"tEXt", b"Author\0SECRET-PNG-TEXT"));
+        with_meta.extend(chunk(b"iTXt", b"Comment\0\0\0\0\0SECRET-PNG-ITXT"));
+        with_meta.extend(chunk(b"zTXt", b"Desc\0\0SECRET-PNG-ZTXT"));
+        with_meta.extend(chunk(b"eXIf", b"SECRET-PNG-EXIF"));
+        with_meta.extend(chunk(b"caBX", b"SECRET-C2PA-CABX"));
+        with_meta.extend(chunk(b"tIME", &[0x07, 0xE8, 1, 1, 0, 0, 0]));
+        with_meta.extend_from_slice(&phys);
+        with_meta.extend_from_slice(&plain[33..]);
+
+        let clean = strip_png(&with_meta).unwrap();
+        for secret in [
+            &b"SECRET-PNG-TEXT"[..],
+            b"SECRET-PNG-ITXT",
+            b"SECRET-PNG-ZTXT",
+            b"SECRET-PNG-EXIF",
+            b"SECRET-C2PA-CABX",
+        ] {
+            assert!(!clean.windows(secret.len()).any(|w| w == secret), "leaked {secret:?}");
+        }
+        assert_eq!(clean, expected, "kept chunks are preserved byte for byte, in order");
+        let decoded = ::image::load_from_memory(&clean).unwrap().to_rgb8();
+        assert_eq!(decoded.as_raw(), img.to_rgb8().as_raw());
+    }
+
+    #[test]
+    fn webp_strip_keeps_only_image_data_chunks_byte_for_byte_and_drops_c2pa_and_unknown_chunks() {
+        let chunk = |kind: &[u8; 4], body: &[u8]| {
+            let mut c = kind.to_vec();
+            c.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            c.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                c.push(0);
+            }
+            c
+        };
+        let wrap = |chunks: &[u8]| {
+            let mut f = b"RIFF".to_vec();
+            f.extend_from_slice(&((chunks.len() + 4) as u32).to_le_bytes());
+            f.extend_from_slice(b"WEBP");
+            f.extend_from_slice(chunks);
+            f
+        };
+        // VP8X flags: ICC (0x20) | alpha (0x10) | EXIF (0x08) | XMP (0x04) | animation (0x02).
+        let vp8x_in = chunk(b"VP8X", &[0x3E, 0, 0, 0, 7, 0, 0, 7, 0, 0]);
+        let vp8x_out = chunk(b"VP8X", &[0x32, 0, 0, 0, 7, 0, 0, 7, 0, 0]);
+        let kept: Vec<Vec<u8>> = vec![
+            chunk(b"ICCP", b"ICCPDATA-123456"), // 15 bytes, odd: the padding byte must survive
+            chunk(b"ALPH", b"ALPHDATA!"),
+            chunk(b"ANIM", &[0xFF, 0xFF, 0xFF, 0xFF, 0, 0]),
+            chunk(b"ANMF", b"ANMFDATA"),
+            chunk(b"VP8 ", b"VP8-DATA!"),
+            chunk(b"VP8L", b"VP8LDATA"),
+        ];
+        let dropped: Vec<Vec<u8>> = vec![
+            chunk(b"EXIF", b"SECRET-WEBP-EXIF"),
+            chunk(b"XMP ", b"SECRET-WEBP-XMP!"),
+            chunk(b"C2PA", b"SECRET-C2PA-MANIFEST"),
+            chunk(b"JUNK", b"SECRET-JUNK-CHUNK!"),
+        ];
+        let mut in_chunks = vp8x_in.clone();
+        for c in kept.iter().chain(dropped.iter()) {
+            in_chunks.extend_from_slice(c);
+        }
+        let mut expected_chunks = vp8x_out;
+        for c in &kept {
+            expected_chunks.extend_from_slice(c);
+        }
+
+        let clean = strip_webp(&wrap(&in_chunks)).unwrap();
+        assert_eq!(clean, wrap(&expected_chunks), "only image-data chunks survive, byte for byte");
+        for secret in [&b"SECRET-WEBP-EXIF"[..], b"SECRET-WEBP-XMP", b"SECRET-C2PA", b"SECRET-JUNK"] {
+            assert!(!clean.windows(secret.len()).any(|w| w == secret), "leaked {secret:?}");
+        }
+        assert_eq!(clean[20] & 0x0C, 0, "VP8X EXIF/XMP flags cleared");
+        assert_eq!(clean[20], 0x32, "other VP8X flags are preserved");
+    }
+
+    #[test]
+    fn jpeg_strip_drops_app11_jumbf_c2pa_and_xmp_but_keeps_render_segments_byte_for_byte() {
+        let img = DynamicImage::ImageRgb8(ImageBuffer::from_fn(32, 16, |x, y| {
+            Rgb([(x * 7) as u8, (y * 15) as u8, 90])
+        }));
+        let path = temp_file("jpg");
+        encode_to(&path, &img, "JPG", 90).unwrap();
+        let plain = fs::read(&path).unwrap();
+        let _ = fs::remove_file(&path);
+
+        let segment = |marker: u8, body: &[u8]| {
+            let mut s = vec![0xFF, marker];
+            s.extend_from_slice(&((body.len() + 2) as u16).to_be_bytes());
+            s.extend_from_slice(body);
+            s
+        };
+        let app11 = segment(0xEB, b"JP\0\0SECRET-C2PA-JUMBF");
+        let xmp = segment(0xE1, b"http://ns.adobe.com/xap/1.0/\0SECRET-JPEG-XMP");
+        let exif = segment(0xE1, b"Exif\0\0SECRET-JPEG-EXIF");
+        let app2 = segment(0xE2, b"ICC_PROFILE\0\x01\x01SECRET-ICC-KEEP");
+
+        let mut with_meta = vec![0xFF, 0xD8];
+        with_meta.extend_from_slice(&app11);
+        with_meta.extend_from_slice(&xmp);
+        with_meta.extend_from_slice(&exif);
+        with_meta.extend_from_slice(&app2);
+        with_meta.extend_from_slice(&plain[2..]);
+
+        let mut expected = vec![0xFF, 0xD8];
+        expected.extend_from_slice(&app2);
+        expected.extend_from_slice(&plain[2..]);
+
+        let clean = strip_jpeg(&with_meta).unwrap();
+        assert_eq!(clean, expected, "kept segments are preserved byte for byte, in order");
+        for secret in [&b"SECRET-C2PA-JUMBF"[..], b"SECRET-JPEG-XMP", b"SECRET-JPEG-EXIF"] {
+            assert!(!clean.windows(secret.len()).any(|w| w == secret), "leaked {secret:?}");
+        }
+        assert!(clean.windows(15).any(|w| w == b"SECRET-ICC-KEEP"));
+        let before = ::image::load_from_memory(&plain).unwrap().to_rgb8();
+        let after = ::image::load_from_memory(&clean).unwrap().to_rgb8();
+        assert_eq!(before.as_raw(), after.as_raw(), "lossless: identical pixels");
     }
 
     #[test]
