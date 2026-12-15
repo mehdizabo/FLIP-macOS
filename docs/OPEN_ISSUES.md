@@ -4,6 +4,14 @@
 
 ## Open
 
+### ISSUE-010 · limitation · Wave 5 (fedeltà dati, strip immagini/PDF, PDF/A, trascrizione) provata con test e CLI, non nell'app
+- Date: 2026-12-15
+- Status: open
+- Context: Tutto verde nei gate (Rust 347 test, clippy, tsc, 113 test TS, bridge ricostruito). Provati dal vivo solo: `strip-metadata` e `pdfa-inspect` del bridge su PDF sintetici, e la ricetta Ghostscript esatta (gs 10.08 installato) con DocInfo/PieceInfo reali. NON provati: conversione PDF/A dentro l'app, strip da trascinamento, trascrizione whisper reale con un file lungo (i test usano whisper finti), CSV con `sep=` trascinato dal Finder.
+- Location: src-tauri/src/engines/{data.rs,image_tools.rs,pdfa.rs,transcribe.rs}, native-bridge/Sources/MediaAndDocs.swift
+- Impact: Provare nell'app: un CSV `;` con codici `00123` → JSON/TSV, uno strip di un WebP/JPEG con C2PA, uno strip di un PDF con commenti, una conversione PDF/A di un PDF con autore/titolo, una trascrizione lunga.
+- Note: la fine su inattività (15 s) presuppone che whisper-cli emetta almeno una riga di progresso per segmento; se un modello molto lento resta muto oltre 15 s con il file già completo, la trascrizione verrebbe chiusa in anticipo (il caso opposto, silenzio totale, fallisce dopo 10 minuti).
+
 ### ISSUE-009 · limitation · Wave 4 (merge PDF con formato pagina, Strip Metadata PDF, waveform, video target size, cartelle, Group by type) provata solo con test
 - Date: 2026-12-15
 - Status: open
@@ -50,7 +58,7 @@
 
 - **3D mesh e vettori** (STL OBJ PLY GLB GLTF 3MF DAE FBX, SVG↔DXF) e quindi anche l'**anteprima QuickLook 3D** (Orbit/four-view): richiedono un renderer mesh e conversione vettoriale, non esistono crate Rust maturi equivalenti al motore Windows. (GPX/KML/GeoJSON invece supportati in wave 3; l'anteprima waveform audio è arrivata in wave 4.)
 - **RAR in creazione**: l'archivio RAR si estrae (`unrar`/`unar` di sistema) ma non si crea; servirebbe il CLI `rar` di RARLAB, non incluso.
-- **GPS nelle foto incorporate nei PDF** (Strip Metadata): rimossi metadati di documento, XMP di pagina e autori dei commenti; il GPS dentro le immagini JPEG incorporate resta, perché PDFKit ricopia gli stream `DCTDecode` byte per byte e la rimozione richiederebbe una riscrittura a basso livello dell'xref.
+- **GPS nelle foto incorporate nei PDF** (Strip Metadata): rimossi metadati di documento, XMP di pagina, PieceInfo e autori dei commenti (con ricontrollo del file prima della consegna); il GPS dentro le immagini JPEG incorporate resta, perché PDFKit ricopia gli stream `DCTDecode` byte per byte e la rimozione richiederebbe una riscrittura a basso livello dell'xref. Il caso resta contato in `unstrippableGPS` nel risultato.
 - **Ebook Calibre** (MOBI, AZW3, KEPUB, LIT, LRF, PDB): dipende da Calibre installato dall'utente, non incluso nel port.
 - **Output Office / LibreOffice** (Office→DOCX/ODP/ODS/ODT/PPTX/RTF/XLSX, DOC, XLSB, PPT, PUB, WPS): richiede LibreOffice come motore esterno; il port non lo integra. Da wave 3 il port **legge** XLS/XLSM/XLTX/ODS come sorgenti dati (→ CSV/JSON/YAML/XLSX/…).
 - **AMR in scrittura**: questo FFmpeg non compila un encoder AMR; resta solo in lettura.

@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- **Wave 5 — data and metadata fidelity.** Closes the gaps where the port quietly changed the user's files, which is what FLIP 1.0.1 fixed upstream:
+  - **Text that looks like a number keeps its written form**: `00123`, `007`, `0815551234`, `+39081` and `1.50` stay text in CSV/TSV/INI/XML instead of becoming `123`, `815551234`, `39081`, `1.5`; `0`, `42`, `-15`, `0.5`, `-0.25` stay numbers. The rule is a canonical round-trip (a token is a number only when its canonical rendering is byte-identical), so no precision is invented either. JSON keeps serde's types and XLSX keeps the file's real numbers.
+  - **CSV files with `;` or an Excel `sep=` header** parse with the right delimiter (comma wins ties); **non-UTF-8 files** decode as Windows-1252 instead of failing; **duplicate column headers** no longer collapse (`a`, `a_2`, `a_3`); **XML mixed content** keeps text that sits next to child elements; the UTF-8 BOM is dropped on every text format.
+  - **Strip Metadata keeps only the image data.** WebP drops every chunk outside the image-data whitelist (C2PA and unknown blocks included) and clears the VP8X presence flags; PNG drops the C2PA `caBX` chunk as well as text/EXIF/time chunks; JPEG drops APP11/JUMBF (where a C2PA manifest lives) and XMP. Pixels are never re-encoded: the remaining chunks are preserved byte for byte.
+  - **Strip Metadata for PDFs is verified before delivery**: author keys are cleared on every non-Widget annotation type (not only the classic markup ones) and the catalogue/page `PieceInfo` and XMP go; the written file is then re-read and, if any targeted item survived, the partial output is deleted and the conversion fails naming what remained.
+  - **PDF/A no longer exposes the source's metadata**: the Ghostscript run clears Title/Author/Subject/Keywords/Creator once the input has been read (a PostScript prefix cannot do it — measured with Ghostscript 10.08, where it also aborted the run), and the acceptance check refuses an output that still carries those fields or a `PieceInfo`; `pdfa-inspect` in the bridge now reports `metadata` and `pieceInfo`.
+  - **Transcription no longer stalls at "progress = 96%"**: when the transcript file is complete and whisper-cli stays quiet for 15 seconds the run is treated as finished and the child is stopped; the old 4-hour total cap is gone and only total silence (10 minutes) fails, so long transcriptions are not truncated by a clock. Cancellation stays reactive.
+
 ### Added
 
 - **Wave 4 — the remaining FLIP 1.0.x functions.** Parity now covers every function of the original except the QuickLook 3D preview (mesh support is a declared non-goal) and RAR creation (needs an external `rar` tool):
