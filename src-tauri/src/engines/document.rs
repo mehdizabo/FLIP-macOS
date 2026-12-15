@@ -567,6 +567,9 @@ pub fn convert_via_pandoc(
         "TXT" => "plain".to_string(),
         "MD" => "gfm".to_string(),
         "HTML" => "html5".to_string(),
+        "ADOC" => "asciidoc".to_string(),
+        "TEX" => "latex".to_string(),
+        "TYP" => "typst".to_string(),
         other => other.to_ascii_lowercase(),
     };
 
@@ -5451,6 +5454,65 @@ pub fn convert(
         return Ok(vec![output]);
     }
 
+    // Pandoc-only sources and targets (LaTeX, Typst, AsciiDoc, Org, Jupyter, PowerPoint).
+    // Without Pandoc, convert_via_pandoc returns Unsupported — exactly as the policy gate
+    // hides these edges when the capability is missing. PDF/image targets from a Pandoc-only
+    // source still go through the native bridge via a Pandoc-produced HTML intermediate
+    // (the `fb2`/`rst` -> PDF pattern below), never through Pandoc's own PDF pipeline,
+    // which would need a TeX engine. EPUB from a Pandoc-only source also goes via HTML so
+    // the native EPUB 3 writer validates it; only DOCX/ODT/HTML/MD/TXT/RTF/FB2/RST and the
+    // Pandoc-only targets go straight through Pandoc.
+    let pandoc_only_source = match ext.as_str() {
+        "tex" => Some("latex"),
+        "typ" => Some("typst"),
+        "adoc" => Some("asciidoc"),
+        "org" => Some("org"),
+        "ipynb" => Some("ipynb"),
+        "pptx" => Some("pptx"),
+        _ => None,
+    };
+    let pandoc_only_target = matches!(fmt.as_str(), "ADOC" | "IPYNB" | "ORG" | "TEX" | "TYP" | "PPTX");
+    if pandoc_only_source.is_some() || pandoc_only_target {
+        let from_pandoc = match pandoc_only_source {
+            Some(reader) => reader,
+            None => match ext.as_str() {
+                "md" | "markdown" => "markdown",
+                "htm" | "html" => "html",
+                "txt" => "plain",
+                "docx" | "odt" | "rtf" | "epub" | "fb2" | "rst" | "doc" => ext.as_str(),
+                _ => ext.as_str(),
+            },
+        };
+        if pandoc_only_target {
+            convert_via_pandoc(source, from_pandoc, &fmt, &output, staging_dir, tools, cancel)?;
+            return Ok(vec![output]);
+        }
+        match fmt.as_str() {
+            "PDF" => {
+                let html_mid = staging_dir.join("pandoc-only-mid.html");
+                convert_via_pandoc(source, from_pandoc, "HTML", &html_mid, staging_dir, tools, cancel)?;
+                bridge::convert_doc(&html_mid, "PDF", &output, &prefs.pdf_page_size, Some(cancel))?;
+                return Ok(vec![output]);
+            }
+            "EPUB" => {
+                let html_mid = staging_dir.join("pandoc-only-to-epub.html");
+                convert_via_pandoc(source, from_pandoc, "HTML", &html_mid, staging_dir, tools, cancel)?;
+                write_epub_from_html(source_title, &read_html_file_safe(&html_mid, MAX_HTML_READ_BYTES)?, &output)?;
+                return Ok(vec![output]);
+            }
+            "PNG" | "JPG" | "WEBP" | "HEIC" => {
+                let html_mid = staging_dir.join("pandoc-only-mid.html");
+                convert_via_pandoc(source, from_pandoc, "HTML", &html_mid, staging_dir, tools, cancel)?;
+                bridge::convert_doc(&html_mid, "PDF", &output, &prefs.pdf_page_size, Some(cancel))?;
+                return pdf::convert(&output, &fmt, staging_dir, prefs, tools, cancel, unit_progress);
+            }
+            _ => {
+                convert_via_pandoc(source, from_pandoc, &fmt, &output, staging_dir, tools, cancel)?;
+                return Ok(vec![output]);
+            }
+        }
+    }
+
     // 2) Render document to images via intermediate PDF
     if matches!(fmt.as_str(), "PNG" | "JPG" | "WEBP" | "HEIC") {
         let inter_pdf = staging_dir.join("intermediate.pdf");
@@ -6390,5 +6452,143 @@ Intro before quote:
         let txt_content = fs::read_to_string(&txt_outputs[0]).unwrap();
         assert!(txt_content.contains("3D Snow Sphere & Scene"), "txt={txt_content}");
         assert!(txt_content.contains("console.log(\"snow\")"), "txt={txt_content}");
+    }
+
+    #[test]
+    fn pandoc_only_sources_and_targets_are_unsupported_without_pandoc() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = AppPreferences::default();
+        let tools = DetectedTools {
+            ffmpeg: None,
+            ffprobe: None,
+            pandoc: None,
+            bridge: None,
+            pages: false,
+            numbers: false,
+            keynote: false,
+            whisper: None,
+            whisper_model: None,
+            ghostscript: None,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // Every Pandoc-only source with a mainstream target must say Unsupported (not fall
+        // through to the bridge, which would try to read e.g. a .tex file as AppKit content).
+        for (name, target) in [
+            ("paper.tex", "MD"),
+            ("paper.typ", "DOCX"),
+            ("notes.adoc", "HTML"),
+            ("notes.org", "TXT"),
+            ("book.ipynb", "MD"),
+            ("slides.pptx", "TXT"),
+        ] {
+            let src = dir.path().join(name);
+            fs::write(&src, "sample\n").unwrap();
+            let stage = tempfile::tempdir().unwrap();
+            let err = convert(&src, target, stage.path(), &prefs, &tools, &cancel, &|_| {})
+                .expect_err("Pandoc-only source without Pandoc must be Unsupported");
+            assert!(
+                matches!(err, EngineError::Unsupported(_)),
+                "{name} -> {target} without Pandoc: {err}"
+            );
+            assert!(err.to_string().contains("Pandoc"), "{name} -> {target}: {err}");
+        }
+
+        // A native source to a Pandoc-only target also needs Pandoc.
+        let md = dir.path().join("note.md");
+        fs::write(&md, "# Title\n\nBody.\n").unwrap();
+        for target in ["TEX", "TYP", "ADOC", "ORG", "IPYNB", "PPTX"] {
+            let stage = tempfile::tempdir().unwrap();
+            let err = convert(&md, target, stage.path(), &prefs, &tools, &cancel, &|_| {})
+                .expect_err("Pandoc-only target without Pandoc must be Unsupported");
+            assert!(
+                matches!(err, EngineError::Unsupported(_)),
+                "MD -> {target} without Pandoc: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn pandoc_only_routes_use_the_fake_pandoc_and_write_the_expected_extension() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = AppPreferences::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // A fake `pandoc` that records its --from/--to arguments and writes a marker into
+        // the --output file, so the routing can be checked without a real Pandoc install.
+        let fake = dir.path().join("fake-pandoc");
+        fs::write(
+            &fake,
+            "#!/bin/sh\n\
+             from=\"\"; to=\"\"; out=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in\n\
+                 --from) from=\"$2\"; shift 2 ;;\n\
+                 --to) to=\"$2\"; shift 2 ;;\n\
+                 --output) out=\"$2\"; shift 2 ;;\n\
+                 *) shift ;;\n\
+               esac\n\
+             done\n\
+             printf 'from=%s to=%s\\n' \"$from\" \"$to\" > \"$out\"\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&fake).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&fake, perms).unwrap();
+
+        let mut tools = DetectedTools {
+            ffmpeg: None,
+            ffprobe: None,
+            pandoc: Some(fake.clone()),
+            bridge: None,
+            pages: false,
+            numbers: false,
+            keynote: false,
+            whisper: None,
+            whisper_model: None,
+            ghostscript: None,
+        };
+
+        // Pandoc-only target from a native Markdown source: reader `markdown`, writer `latex`.
+        let md = dir.path().join("note.md");
+        fs::write(&md, "# Title\n\nBody.\n").unwrap();
+        let stage = tempfile::tempdir().unwrap();
+        let outs = convert(&md, "TEX", stage.path(), &prefs, &tools, &cancel, &|_| {})
+            .expect("MD -> TEX via fake Pandoc should succeed");
+        assert_eq!(outs.len(), 1);
+        assert!(outs[0].to_string_lossy().ends_with("output.tex"), "unexpected output path: {}", outs[0].display());
+        let body = fs::read_to_string(&outs[0]).unwrap();
+        assert!(body.contains("from=markdown"), "reader must be markdown: {body}");
+        assert!(body.contains("to=latex"), "TEX must map to the latex writer: {body}");
+
+        // Pandoc-only source (.typ) to a native target: reader `typst`, writer `gfm` for MD.
+        let typ = dir.path().join("paper.typ");
+        fs::write(&typ, "= Title\n\nBody.\n").unwrap();
+        let stage2 = tempfile::tempdir().unwrap();
+        let outs2 = convert(&typ, "MD", stage2.path(), &prefs, &tools, &cancel, &|_| {})
+            .expect("TYP -> MD via fake Pandoc should succeed");
+        let body2 = fs::read_to_string(&outs2[0]).unwrap();
+        assert!(body2.contains("from=typst"), "reader must be typst: {body2}");
+        assert!(body2.contains("to=gfm"), "MD must map to the gfm writer: {body2}");
+
+        // Pandoc-only target ADOC from a DOCX source: reader `docx`, writer `asciidoc`.
+        let docx = dir.path().join("report.docx");
+        fs::write(&docx, "not a real docx").unwrap();
+        let stage3 = tempfile::tempdir().unwrap();
+        let outs3 = convert(&docx, "ADOC", stage3.path(), &prefs, &tools, &cancel, &|_| {})
+            .expect("DOCX -> ADOC via fake Pandoc should succeed");
+        assert!(outs3[0].to_string_lossy().ends_with("output.adoc"), "unexpected output path: {}", outs3[0].display());
+        let body3 = fs::read_to_string(&outs3[0]).unwrap();
+        assert!(body3.contains("from=docx"), "reader must be docx: {body3}");
+        assert!(body3.contains("to=asciidoc"), "ADOC must map to the asciidoc writer: {body3}");
+
+        // And without Pandoc the same edges are Unsupported.
+        tools.pandoc = None;
+        let stage4 = tempfile::tempdir().unwrap();
+        let err = convert(&docx, "ADOC", stage4.path(), &prefs, &tools, &cancel, &|_| {})
+            .expect_err("DOCX -> ADOC without Pandoc must be Unsupported");
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
     }
 }

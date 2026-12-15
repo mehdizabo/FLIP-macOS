@@ -6,7 +6,7 @@ use crate::engines::EngineError;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
-use sevenz_rust::{Password, SevenZReader};
+use sevenz_rust::{Password, SevenZArchiveEntry, SevenZReader, SevenZWriter};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -1053,6 +1053,334 @@ pub fn extract_archive(
     }
 }
 
+/// Gathers every regular file under `extract_dir` in deterministic order, preserving the
+/// relative paths so nested folders survive a repack. Symlinks and special files refuse,
+/// and the shared container budget (4096 entries / 256 MiB) applies to the extracted tree.
+fn gather_extracted_files(extract_dir: &Path) -> Result<Vec<PathBuf>, EngineError> {
+    let mut files = Vec::new();
+    let mut total: u64 = 0;
+    let mut stack = vec![extract_dir.to_path_buf()];
+
+    while let Some(dir) = stack.pop() {
+        let mut entries: Vec<PathBuf> = Vec::new();
+        for item in fs::read_dir(&dir)? {
+            entries.push(item?.path());
+        }
+        entries.sort();
+        // Push in reverse so the pop order (and thus `files`) stays sorted at every depth.
+        for path in entries.into_iter().rev() {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                return Err(PolicyError::InvalidContainer(format!(
+                    "Refusing symlink inside extracted archive: `{}`",
+                    path.display()
+                ))
+                .into());
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                if files.len() >= MAX_CONTAINER_ENTRIES {
+                    return Err(PolicyError::ContainerTooManyEntries.into());
+                }
+                total = total
+                    .checked_add(meta.len())
+                    .ok_or(PolicyError::ContainerBombDetected)?;
+                if total > MAX_CONTAINER_EXPANDED_BYTES {
+                    return Err(PolicyError::ContainerBombDetected.into());
+                }
+                files.push(path);
+            } else {
+                return Err(PolicyError::InvalidContainer(format!(
+                    "Refusing unsafe entry inside extracted archive: `{}`",
+                    path.display()
+                ))
+                .into());
+            }
+        }
+    }
+    Ok(files)
+}
+
+/// Entry name for an extracted file: its path relative to the extraction root, with `/`
+/// separators (`nested/deep/file.txt`). Duplicate basenames in different folders keep
+/// their path, so the writers' collision handling never sees them.
+fn repack_entry_name(extract_dir: &Path, file: &Path) -> Result<String, EngineError> {
+    let rel = file.strip_prefix(extract_dir).map_err(|_| {
+        EngineError::ConversionFailed(format!(
+            "Extracted file `{}` escaped its folder",
+            file.display()
+        ))
+    })?;
+    let mut name = String::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                if !name.is_empty() {
+                    name.push('/');
+                }
+                name.push_str(&seg.to_string_lossy());
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err(PolicyError::InvalidContainer(format!(
+                    "Unsafe extracted entry path: `{}`",
+                    file.display()
+                ))
+                .into());
+            }
+        }
+    }
+    if name.is_empty() {
+        return Err(PolicyError::InvalidContainer(format!(
+            "Empty extracted entry path: `{}`",
+            file.display()
+        ))
+        .into());
+    }
+    Ok(name)
+}
+
+/// Stamps a staged repack tree the same way `zip_files` treats its sources: compressed
+/// writers (`OpenOptions::create_new`) refuse an existing path, so a stale output from a
+/// retry fails loudly instead of being overwritten.
+fn write_sevenz_archive(
+    files: &[PathBuf],
+    entry_names: &[String],
+    output_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), EngineError> {
+    if fs::symlink_metadata(output_path).is_ok() {
+        return Err(EngineError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("Output already exists: {}", output_path.display()),
+        )));
+    }
+    let out_file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(output_path)?;
+    let mut writer = SevenZWriter::new(out_file)
+        .map_err(|e| EngineError::ConversionFailed(format!("Failed to create 7z archive: {e}")))?;
+    writer.set_encrypt_header(false);
+
+    for (file, entry_name) in files.iter().zip(entry_names) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        let entry = SevenZArchiveEntry::from_path(file, entry_name.clone());
+        writer
+            .push_archive_entry(entry, Some(CancelReader::new(File::open(file)?, cancel)))
+            .map_err(|e| {
+                if cancel.load(Ordering::Relaxed) {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::ConversionFailed(format!(
+                        "Failed to add `{entry_name}` to 7z archive: {e}"
+                    ))
+                }
+            })?;
+    }
+
+    let finished = writer
+        .finish()
+        .map_err(|e| EngineError::ConversionFailed(format!("Failed to finalize 7z archive: {e}")))?;
+    finished.sync_all()?;
+    Ok(())
+}
+
+/// Repacks one archive into another container: extracts the source into a fresh folder
+/// under `staging_dir` with the same guarded extractors UNZIP uses, then writes the
+/// target container (ZIP, TAR, TGZ, GZ or 7Z) from the extracted files, keeping nested
+/// folders. GZ is a single-file stream, so a multi-file archive is refused before any
+/// output is created, mirroring `gz_file`.
+pub fn repack_archive(
+    source: &Path,
+    target_format: &str,
+    out_path: &Path,
+    staging_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), EngineError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
+    let fmt = target_format.trim().to_ascii_uppercase();
+    if !matches!(fmt.as_str(), "ZIP" | "TAR" | "TGZ" | "GZ" | "7Z") {
+        return Err(EngineError::Unsupported(format!(
+            "Unsupported archive repack target `{target_format}`."
+        )));
+    }
+
+    let extract_dir = staging_dir.join("repack-extracted");
+    extract_archive(source, &extract_dir, cancel)?;
+    let files = gather_extracted_files(&extract_dir)?;
+    if files.is_empty() {
+        return Err(PolicyError::InvalidContainer(
+            "Archive contains no files to repack.".into(),
+        )
+        .into());
+    }
+    let entry_names: Vec<String> = files
+        .iter()
+        .map(|f| repack_entry_name(&extract_dir, f))
+        .collect::<Result<_, _>>()?;
+
+    if fmt == "GZ" && files.len() != 1 {
+        return Err(EngineError::Unsupported(
+            "GZ compresses a single file only: this archive holds more than one file (use TAR or TGZ instead)."
+                .to_string(),
+        ));
+    }
+
+    // The flat writers address sources by file name only, which would drop nested
+    // folders and rename same-named files in different folders. When every extracted
+    // file is flat and uniquely named, reuse them untouched.
+    let flat_unique = entry_names
+        .iter()
+        .all(|n| !n.contains('/'))
+        && {
+            let mut seen: HashSet<String> = HashSet::with_capacity(entry_names.len());
+            entry_names
+                .iter()
+                .all(|n| seen.insert(n.to_ascii_lowercase()))
+        };
+    if flat_unique {
+        return match fmt.as_str() {
+            "ZIP" => zip_files(&files, out_path, cancel),
+            "TAR" => tar_files(&files, out_path, cancel),
+            "TGZ" => tgz_files(&files, out_path, cancel),
+            "GZ" => gz_file(&files, out_path, cancel),
+            _ => write_sevenz_archive(&files, &entry_names, out_path, cancel),
+        };
+    }
+
+    write_repack_nested(&fmt, &files, &entry_names, out_path, cancel)
+}
+
+/// Writes a repack whose extracted tree is nested (or has same-named files in different
+/// folders): entry names keep their relative paths so no folder is flattened away.
+fn write_repack_nested(
+    fmt: &str,
+    files: &[PathBuf],
+    entry_names: &[String],
+    out_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), EngineError> {
+    match fmt {
+        "ZIP" => {
+            let use_zip64 = files.iter().try_fold(0u64, |acc, f| {
+                Ok::<u64, EngineError>(acc.saturating_add(fs::metadata(f)?.len()))
+            })? >= ZIP64_THRESHOLD_BYTES;
+            let mut writer = ZipWriter::new(
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(out_path)?,
+            );
+            let mut buf = vec![0u8; ZIP_COPY_CHUNK_BYTES];
+            for (file, entry_name) in files.iter().zip(entry_names) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(EngineError::Cancelled);
+                }
+                let meta = fs::symlink_metadata(file)?;
+                let mode = meta.permissions().mode();
+                let safe_mode = if (mode & 0o111) != 0 { 0o755 } else { 0o644 };
+                writer
+                    .start_file(
+                        entry_name,
+                        SimpleFileOptions::default()
+                            .compression_method(CompressionMethod::Deflated)
+                            .unix_permissions(safe_mode)
+                            .large_file(use_zip64),
+                    )
+                    .map_err(|e| {
+                        EngineError::ConversionFailed(format!(
+                            "Failed to add `{entry_name}` to zip: {e}"
+                        ))
+                    })?;
+                let mut in_f = File::open(file)?;
+                loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(EngineError::Cancelled);
+                    }
+                    let n = in_f.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    writer.write_all(&buf[..n])?;
+                }
+            }
+            let finished = writer.finish().map_err(|e| {
+                EngineError::ConversionFailed(format!("Failed to finalize zip archive: {e}"))
+            })?;
+            finished.sync_all()?;
+            Ok(())
+        }
+        "TAR" | "TGZ" => {
+            let out_file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(out_path)?;
+            if fmt == "TAR" {
+                let finished = write_tar_entries_named(files, entry_names, out_file, cancel)?;
+                finished.sync_all()?;
+            } else {
+                let encoder = GzEncoder::new(out_file, Compression::default());
+                let finished = write_tar_entries_named(files, entry_names, encoder, cancel)?;
+                let file = finished.finish().map_err(|e| {
+                    EngineError::ConversionFailed(format!("Failed to finalize tgz archive: {e}"))
+                })?;
+                file.sync_all()?;
+            }
+            Ok(())
+        }
+        _ => write_sevenz_archive(files, entry_names, out_path, cancel),
+    }
+}
+
+fn write_tar_entries_named<W: Write>(
+    files: &[PathBuf],
+    entry_names: &[String],
+    writer: W,
+    cancel: &Arc<AtomicBool>,
+) -> Result<W, EngineError> {
+    let mut builder = tar::Builder::new(writer);
+    for (file, entry_name) in files.iter().zip(entry_names) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        let meta = fs::symlink_metadata(file)?;
+        let mode = meta.permissions().mode();
+        let safe_mode = if (mode & 0o111) != 0 { 0o755 } else { 0o644 };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(meta.len());
+        header.set_mode(safe_mode);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(mtime);
+        let reader = CancelReader::new(File::open(file)?, cancel);
+        builder
+            .append_data(&mut header, entry_name, reader)
+            .map_err(|e| {
+                if is_cancel_io(&e) {
+                    EngineError::Cancelled
+                } else {
+                    EngineError::ConversionFailed(format!(
+                        "Failed to add `{entry_name}` to tar archive: {e}"
+                    ))
+                }
+            })?;
+    }
+    builder.into_inner().map_err(EngineError::Io)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1223,6 +1551,157 @@ mod tests {
         assert_eq!(
             fs::read(extract.join("inside.txt")).unwrap(),
             b"seven-z payload"
+        );
+    }
+
+    #[test]
+    fn repack_roundtrips_zip_tar_tgz_and_gz() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"bravo").unwrap();
+        let zip = dir.path().join("bundle.zip");
+        zip_files(&[a, b], &zip, &no_cancel()).unwrap();
+
+        // zip -> tar
+        let staging = dir.path().join("stage-zip-tar");
+        fs::create_dir(&staging).unwrap();
+        let tar = dir.path().join("bundle.tar");
+        repack_archive(&zip, "TAR", &tar, &staging, &no_cancel()).unwrap();
+        let tar_out = dir.path().join("tar-out");
+        untar_archive(&tar, &tar_out, &no_cancel()).unwrap();
+        assert_eq!(fs::read(tar_out.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(tar_out.join("b.txt")).unwrap(), b"bravo");
+
+        // tar -> tgz
+        let staging = dir.path().join("stage-tar-tgz");
+        fs::create_dir(&staging).unwrap();
+        let tgz = dir.path().join("bundle.tgz");
+        repack_archive(&tar, "TGZ", &tgz, &staging, &no_cancel()).unwrap();
+        let tgz_out = dir.path().join("tgz-out");
+        untgz_archive(&tgz, &tgz_out, &no_cancel()).unwrap();
+        assert_eq!(fs::read(tgz_out.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(tgz_out.join("b.txt")).unwrap(), b"bravo");
+
+        // tgz -> zip
+        let staging = dir.path().join("stage-tgz-zip");
+        fs::create_dir(&staging).unwrap();
+        let zip2 = dir.path().join("bundle2.zip");
+        repack_archive(&tgz, "ZIP", &zip2, &staging, &no_cancel()).unwrap();
+        let zip_out = dir.path().join("zip-out");
+        unzip_archive(&zip2, &zip_out, &no_cancel()).unwrap();
+        assert_eq!(fs::read(zip_out.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(zip_out.join("b.txt")).unwrap(), b"bravo");
+
+        // zip -> gz (single file)
+        let single_zip = dir.path().join("single.zip");
+        zip_files(&[dir.path().join("a.txt")], &single_zip, &no_cancel()).unwrap();
+        let staging = dir.path().join("stage-zip-gz");
+        fs::create_dir(&staging).unwrap();
+        let gz = dir.path().join("a.txt.gz");
+        repack_archive(&single_zip, "GZ", &gz, &staging, &no_cancel()).unwrap();
+        let gz_out = dir.path().join("gz-out");
+        gunzip_archive(&gz, &gz_out, &no_cancel()).unwrap();
+        assert_eq!(fs::read(gz_out.join("a.txt")).unwrap(), b"alpha");
+    }
+
+    #[test]
+    fn repack_roundtrips_zip_to_sevenz() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"bravo").unwrap();
+        let zip = dir.path().join("bundle.zip");
+        zip_files(&[a, b], &zip, &no_cancel()).unwrap();
+
+        let staging = dir.path().join("stage-zip-7z");
+        fs::create_dir(&staging).unwrap();
+        let sevenz = dir.path().join("bundle.7z");
+        repack_archive(&zip, "7Z", &sevenz, &staging, &no_cancel()).unwrap();
+        let raw = fs::read(&sevenz).unwrap();
+        assert_eq!(&raw[..6], b"7z\xBC\xAF\x27\x1C", "7z must start with its magic");
+
+        let out = dir.path().join("sevenz-out");
+        unsevenz_archive(&sevenz, &out, &no_cancel()).unwrap();
+        assert_eq!(fs::read(out.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(out.join("b.txt")).unwrap(), b"bravo");
+    }
+
+    #[test]
+    fn repack_rejects_gz_for_multi_file_archive() {
+        let dir = tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"alpha").unwrap();
+        fs::write(&b, b"bravo").unwrap();
+        let zip = dir.path().join("bundle.zip");
+        zip_files(&[a, b], &zip, &no_cancel()).unwrap();
+
+        let staging = dir.path().join("stage-zip-gz-multi");
+        fs::create_dir(&staging).unwrap();
+        let gz = dir.path().join("bundle.gz");
+        let res = repack_archive(&zip, "GZ", &gz, &staging, &no_cancel());
+        match res {
+            Err(EngineError::Unsupported(msg)) => {
+                assert!(msg.contains("single file"), "unexpected message: {msg}");
+            }
+            other => panic!("expected GZ multi-file rejection, got: {other:?}"),
+        }
+        assert!(!gz.exists(), "rejected GZ repack must not create output");
+    }
+
+    #[test]
+    fn repack_preserves_nested_directories() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("nested-source");
+        fs::create_dir_all(nested.join("deep")).unwrap();
+        fs::write(nested.join("top.txt"), b"top").unwrap();
+        fs::write(nested.join("deep").join("file.txt"), b"nested-data").unwrap();
+
+        // A hand-built tar with a nested entry (the tar writer flattens its sources).
+        let tar = dir.path().join("nested.tar");
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&raw_tar_entry("top.txt", b"top"));
+        bytes.extend_from_slice(&raw_tar_entry("nested/deep/file.txt", b"nested-data"));
+        bytes.extend_from_slice(&[0u8; 1024]);
+        fs::write(&tar, &bytes).unwrap();
+
+        let staging = dir.path().join("stage-tar-zip");
+        fs::create_dir(&staging).unwrap();
+        let zip = dir.path().join("nested.zip");
+        repack_archive(&tar, "ZIP", &zip, &staging, &no_cancel()).unwrap();
+
+        let out = dir.path().join("nested-out");
+        unzip_archive(&zip, &out, &no_cancel()).unwrap();
+        assert_eq!(fs::read(out.join("top.txt")).unwrap(), b"top");
+        assert_eq!(
+            fs::read(out.join("nested/deep/file.txt")).unwrap(),
+            b"nested-data"
+        );
+
+        // Nested repacks keep their paths for TGZ and 7Z too.
+        let staging = dir.path().join("stage-tar-tgz");
+        fs::create_dir(&staging).unwrap();
+        let tgz = dir.path().join("nested.tgz");
+        repack_archive(&tar, "TGZ", &tgz, &staging, &no_cancel()).unwrap();
+        let tgz_out = dir.path().join("nested-tgz-out");
+        untgz_archive(&tgz, &tgz_out, &no_cancel()).unwrap();
+        assert_eq!(
+            fs::read(tgz_out.join("nested/deep/file.txt")).unwrap(),
+            b"nested-data"
+        );
+
+        let staging = dir.path().join("stage-tar-7z");
+        fs::create_dir(&staging).unwrap();
+        let sevenz = dir.path().join("nested.7z");
+        repack_archive(&tar, "7Z", &sevenz, &staging, &no_cancel()).unwrap();
+        let sevenz_out = dir.path().join("nested-7z-out");
+        unsevenz_archive(&sevenz, &sevenz_out, &no_cancel()).unwrap();
+        assert_eq!(
+            fs::read(sevenz_out.join("nested/deep/file.txt")).unwrap(),
+            b"nested-data"
         );
     }
 }

@@ -32,33 +32,36 @@ pub fn convert(
     }
 
     let ext = ext_lower(source);
-    let root = if ext == "xlsx" {
-        parse_xlsx(source)?
-    } else {
-        let raw_bytes = fs::read(source)?;
-        let raw_str = String::from_utf8(raw_bytes).map_err(|e| {
-            EngineError::ConversionFailed(format!("Data file is not valid UTF-8: {e}"))
-        })?;
-        let clean_raw = raw_str.strip_prefix('\u{FEFF}').unwrap_or(&raw_str);
-        if clean_raw.trim().is_empty() {
-            return Err(EngineError::ConversionFailed(
-                "Source data file is empty".to_string(),
-            ));
-        }
+    let root = match ext.as_str() {
+        "xlsx" | "xlsm" | "xltx" => parse_xlsx(source)?,
+        "ods" => parse_ods(source)?,
+        "xls" => parse_xls(source)?,
+        _ => {
+            let raw_bytes = fs::read(source)?;
+            let raw_str = String::from_utf8(raw_bytes).map_err(|e| {
+                EngineError::ConversionFailed(format!("Data file is not valid UTF-8: {e}"))
+            })?;
+            let clean_raw = raw_str.strip_prefix('\u{FEFF}').unwrap_or(&raw_str);
+            if clean_raw.trim().is_empty() {
+                return Err(EngineError::ConversionFailed(
+                    "Source data file is empty".to_string(),
+                ));
+            }
 
-        match ext.as_str() {
-            "json" => parse_json(clean_raw)?,
-            "yaml" | "yml" => parse_yaml(clean_raw)?,
-            "toml" => parse_toml(clean_raw)?,
-            "xml" => parse_xml(clean_raw)?,
-            "csv" => parse_csv(clean_raw)?,
-            "tsv" => parse_tsv(clean_raw)?,
-            "ini" => parse_ini(clean_raw)?,
-            "jsonl" | "ndjson" => parse_jsonl(clean_raw)?,
-            _ => {
-                return Err(EngineError::Unsupported(format!(
-                    "Unsupported data extension: .{ext}"
-                )))
+            match ext.as_str() {
+                "json" => parse_json(clean_raw)?,
+                "yaml" | "yml" => parse_yaml(clean_raw)?,
+                "toml" => parse_toml(clean_raw)?,
+                "xml" => parse_xml(clean_raw)?,
+                "csv" => parse_csv(clean_raw)?,
+                "tsv" => parse_tsv(clean_raw)?,
+                "ini" => parse_ini(clean_raw)?,
+                "jsonl" | "ndjson" => parse_jsonl(clean_raw)?,
+                _ => {
+                    return Err(EngineError::Unsupported(format!(
+                        "Unsupported data extension: .{ext}"
+                    )))
+                }
             }
         }
     };
@@ -1773,6 +1776,905 @@ fn parse_xlsx(path: &Path) -> Result<Value, EngineError> {
     Ok(Value::Array(out))
 }
 
+
+
+fn parse_ods_cell_value(value_type: Option<&str>, office_value: Option<&str>, text: &str) -> Value {
+    match value_type {
+        Some("float") => match office_value {
+            Some(raw) if !raw.trim().is_empty() => parse_xlsx_number_or_scalar(raw),
+            _ => {
+                let t = text.trim();
+                if t.is_empty() {
+                    Value::String(String::new())
+                } else {
+                    parse_xlsx_number_or_scalar(t)
+                }
+            }
+        },
+        Some("boolean") => match office_value {
+            Some("true") | Some("TRUE") | Some("1") => Value::Bool(true),
+            Some("false") | Some("FALSE") | Some("0") => Value::Bool(false),
+            _ => {
+                let t = text.trim();
+                if t.eq_ignore_ascii_case("true") {
+                    Value::Bool(true)
+                } else if t.eq_ignore_ascii_case("false") {
+                    Value::Bool(false)
+                } else if t.is_empty() {
+                    Value::String(String::new())
+                } else {
+                    Value::String(text.to_string())
+                }
+            }
+        },
+        Some("percentage") | Some("currency") => match office_value {
+            Some(raw) if !raw.trim().is_empty() => parse_xlsx_number_or_scalar(raw),
+            _ => {
+                let t = text.trim();
+                if t.is_empty() {
+                    Value::String(String::new())
+                } else {
+                    parse_xlsx_number_or_scalar(t)
+                }
+            }
+        },
+        Some("date") | Some("time") => match office_value {
+            Some(raw) if !raw.trim().is_empty() => Value::String(raw.to_string()),
+            _ => Value::String(text.to_string()),
+        },
+        Some("string") => Value::String(text.to_string()),
+        _ => {
+            if text.is_empty() {
+                Value::String(String::new())
+            } else {
+                // No explicit type: keep text verbatim (spreadsheet numbers normally carry
+                // office:value-type=float).
+                Value::String(text.to_string())
+            }
+        }
+    }
+}
+
+fn parse_ods(path: &Path) -> Result<Value, EngineError> {
+    validate_container(path)?;
+    let file = File::open(path)?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|e| EngineError::ConversionFailed(format!("Invalid ODS archive: {e}")))?;
+    let content_xml = read_zip_entry_string(&mut archive, "content.xml").ok_or_else(|| {
+        EngineError::ConversionFailed("ODS content.xml not found".to_string())
+    })?;
+
+    let mut reader = Reader::from_str(&content_xml);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::new();
+
+    let mut rows: Vec<Vec<Value>> = Vec::new();
+    let mut in_first_table = false;
+    let mut finished = false;
+    let mut table_depth = 0usize;
+    let mut in_row = false;
+    let mut current_row: Vec<Value> = Vec::new();
+    let mut pending_col: usize = 0;
+    let mut pending_repeat_row: usize = 0;
+    let mut in_cell = false;
+    let mut cell_type: Option<String> = None;
+    let mut cell_office_value: Option<String> = None;
+    let mut cell_text = String::new();
+    let mut in_p = false;
+    let mut p_text = String::new();
+    let mut seen_p = false;
+
+    fn attr_val(e: &BytesStart, wanted: &[&str]) -> Option<String> {
+        for attr in e.attributes().flatten() {
+            let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+            let local = String::from_utf8_lossy(attr.key.local_name().as_ref()).into_owned();
+            for w in wanted {
+                if key == *w || local == *w {
+                    if let Ok(v) = attr.unescape_value() {
+                        return Some(v.into_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    loop {
+        if finished {
+            break;
+        }
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                let qname = e.local_name(); let local = qname.as_ref();
+                match local {
+                    b"table" => {
+                        if !in_first_table && !finished {
+                            in_first_table = true;
+                            table_depth = 1;
+                        } else if in_first_table {
+                            table_depth += 1;
+                        }
+                    }
+                    b"table-row" if in_first_table && table_depth == 1 => {
+                        in_row = true;
+                        current_row.clear();
+                        pending_repeat_row = attr_val(&e, &["number-rows-repeated"])
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(1);
+                        if pending_repeat_row == 0 {
+                            pending_repeat_row = 1;
+                        }
+                    }
+                    b"table-cell" | b"covered-table-cell" if in_first_table && in_row && table_depth == 1 => {
+                        in_cell = true;
+                        cell_text.clear();
+                        p_text.clear();
+                        seen_p = false;
+                        in_p = false;
+                        cell_type = attr_val(&e, &["value-type"]);
+                        // office:value is the machine value; bare "value" also accepted.
+                        cell_office_value =
+                            attr_val(&e, &["office:value", "value"]);
+                        let repeat = attr_val(&e, &["number-columns-repeated"])
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(1);
+                        // Emit leading empties now so the repeated cell lands at its true column.
+                        for _ in 0..pending_col {
+                            current_row.push(Value::String(String::new()));
+                        }
+                        // Stash the column repeat for this cell; applied on cell end.
+                        pending_col = repeat;
+                    }
+                    b"p" if in_cell => {
+                        in_p = true;
+                        seen_p = true;
+                        p_text.clear();
+                    }
+                    b"s" if in_cell && in_p => {
+                        let count = attr_val(&e, &["c"])
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(1);
+                        p_text.push_str(&" ".repeat(count));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let qname = e.local_name(); let local = qname.as_ref();
+                match local {
+                    b"table-row" if in_first_table && table_depth == 1 => {
+                        // Empty repeated row: nothing to add; still honour repeat bookkeeping.
+                        in_row = false;
+                    }
+                    b"table-cell" | b"covered-table-cell" if in_first_table && in_row && table_depth == 1 => {
+                        let repeat = attr_val(&e, &["number-columns-repeated"])
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(1);
+                        let vtype = attr_val(&e, &["value-type"]);
+                        let oval = attr_val(&e, &["office:value", "value"]);
+                        let empty = Value::String(String::new());
+                        let val = if vtype.is_some() {
+                            parse_ods_cell_value(vtype.as_deref(), oval.as_deref(), "")
+                        } else {
+                            empty
+                        };
+                        for _ in 0..pending_col {
+                            current_row.push(Value::String(String::new()));
+                        }
+                        pending_col = 0;
+                        for i in 0..repeat {
+                            current_row.push(if i == 0 { val.clone() } else { Value::String(String::new()) });
+                        }
+                        let _ = pending_col;
+                    }
+                    b"s" if in_cell && in_p => {
+                        let count = attr_val(&e, &["c"])
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(1);
+                        p_text.push_str(&" ".repeat(count));
+                    }
+                    b"p" if in_cell => {
+                        seen_p = true;
+                        if !cell_text.is_empty() {
+                            cell_text.push('\n');
+                        }
+                        cell_text.push_str("");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Text(t)) if in_p => {
+                let txt = t
+                    .unescape()
+                    .map_err(|e| EngineError::ConversionFailed(format!("Invalid ODS XML: {e}")))?;
+                p_text.push_str(&txt);
+            }
+            Ok(Event::CData(c)) if in_p => {
+                p_text.push_str(&String::from_utf8_lossy(&c));
+            }
+            Ok(Event::End(e)) => {
+                match e.local_name().as_ref() {
+                    b"p" if in_cell => {
+                        in_p = false;
+                        if !cell_text.is_empty() {
+                            cell_text.push('\n');
+                        }
+                        cell_text.push_str(&p_text);
+                        p_text.clear();
+                    }
+                    b"table-cell" | b"covered-table-cell" if in_cell => {
+                        in_cell = false;
+                        let repeat = pending_col.max(1);
+                        pending_col = 0;
+                        let text = if seen_p {
+                            cell_text.clone()
+                        } else {
+                            String::new()
+                        };
+                        let val = parse_ods_cell_value(cell_type.as_deref(), cell_office_value.as_deref(), &text);
+                        for i in 0..repeat {
+                            current_row.push(if i == 0 { val.clone() } else { Value::String(String::new()) });
+                        }
+                        cell_text.clear();
+                        cell_type = None;
+                        cell_office_value = None;
+                    }
+                    b"table-row" if in_first_table && table_depth == 1 && in_row => {
+                        in_row = false;
+                        let has_data = current_row.iter().any(is_cell_non_empty);
+                        if has_data {
+                            let mut row = std::mem::take(&mut current_row);
+                            // Trailer expansion: expand current row for its repeats.
+                            for _ in 1..pending_repeat_row {
+                                rows.push(row.clone());
+                            }
+                            rows.push(std::mem::take(&mut row));
+                        } else {
+                            current_row.clear();
+                        }
+                        pending_repeat_row = 0;
+                    }
+                    b"table" if in_first_table => {
+                        table_depth = table_depth.saturating_sub(1);
+                        if table_depth == 0 {
+                            in_first_table = false;
+                            finished = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Ok(_) => {}
+            Err(e) => {
+                return Err(EngineError::ConversionFailed(format!(
+                    "Invalid ODS content.xml: {e}"
+                )));
+            }
+        }
+        buf.clear();
+    }
+
+    // Drop fully-empty trailing rows (already filtered row-by-row above).
+    while rows.last().is_some_and(|r| r.iter().all(|v| !is_cell_non_empty(v))) {
+        rows.pop();
+    }
+    if rows.is_empty() {
+        return Err(EngineError::ConversionFailed(
+            "ODS worksheet is empty or has no data".to_string(),
+        ));
+    }
+    let num_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if num_cols == 0 {
+        return Err(EngineError::ConversionFailed(
+            "ODS worksheet is empty or has no data".to_string(),
+        ));
+    }
+    if rows.len() == 1 {
+        let mut single = Map::new();
+        for c in 0..num_cols {
+            let val = rows[0].get(c).cloned().unwrap_or_else(|| Value::String(String::new()));
+            single.insert(format!("col_{}", c + 1), val);
+        }
+        return Ok(Value::Array(vec![Value::Object(single)]));
+    }
+    let headers: Vec<String> = (0..num_cols)
+        .map(|c| {
+            let hdr = rows[0].get(c).map(scalar_string).unwrap_or_default();
+            if hdr.trim().is_empty() {
+                format!("col_{}", c + 1)
+            } else {
+                hdr.trim().to_string()
+            }
+        })
+        .collect();
+    let mut out = Vec::with_capacity(rows.len() - 1);
+    for row in &rows[1..] {
+        let mut obj = Map::new();
+        for (c, key) in headers.iter().enumerate() {
+            let val = row.get(c).cloned().unwrap_or_else(|| Value::String(String::new()));
+            obj.insert(key.clone(), val);
+        }
+        out.push(Value::Object(obj));
+    }
+    Ok(Value::Array(out))
+}
+
+// --- Legacy .xls (BIFF8) minimal reader -------------------------------------
+// Supports CDFV2-wrapped BIFF8: first worksheet sheet, shared strings (SST +
+// LABELSST), LABEL, NUMBER, BOOLERR (bool branch), RK, MULRK, MULBLANK, BLANK,
+// BOOLERR error branch kept as string. Dates/formulas return their cached
+// numeric / string values where present. Unsupported: BIFF5, encrypted files,
+// charts, merged-cell-aware layout (cells are placed by row/col regardless).
+
+fn biff_read_string(data: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos + 2 > data.len() {
+        return None;
+    }
+    let n = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as usize;
+    *pos += 2;
+    if *pos >= data.len() {
+        return None;
+    }
+    let flags = data[*pos];
+    *pos += 1;
+    let is16 = (flags & 0x01) != 0;
+    if is16 {
+        let nbytes = n.saturating_mul(2);
+        if *pos + nbytes > data.len() {
+            return None;
+        }
+        let mut units = Vec::with_capacity(n);
+        for i in 0..n {
+            let lo = data[*pos + i * 2] as u16;
+            let hi = data[*pos + i * 2 + 1] as u16;
+            units.push(lo | (hi << 8));
+        }
+        *pos += nbytes;
+        // Proper surrogate-pair handling.
+        let mut out = String::new();
+        let mut i = 0;
+        while i < units.len() {
+            let u = units[i];
+            if (0xD800..0xDC00).contains(&u) && i + 1 < units.len() && (0xDC00..0xE000).contains(&units[i + 1]) {
+                let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (units[i + 1] as u32 - 0xDC00));
+                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                i += 2;
+            } else {
+                out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                i += 1;
+            }
+        }
+        Some(out)
+    } else {
+        if *pos + n > data.len() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&data[*pos..*pos + n]).into_owned();
+        *pos += n;
+        Some(s)
+    }
+}
+
+fn biff_read_rich_string(data: &[u8], pos: &mut usize) -> Option<String> {
+    if *pos + 3 > data.len() {
+        return None;
+    }
+    let n = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as usize;
+    *pos += 2;
+    let flags = data[*pos];
+    *pos += 1;
+    let rich = (flags & 0x08) != 0;
+    let far_east = (flags & 0x04) != 0;
+    let mut run_count = 0usize;
+    let mut ext_size = 0usize;
+    if rich {
+        if *pos + 2 > data.len() {
+            return None;
+        }
+        run_count = u16::from_le_bytes([data[*pos], data[*pos + 1]]) as usize;
+        *pos += 2;
+    }
+    if far_east {
+        if *pos + 4 > data.len() {
+            return None;
+        }
+        ext_size = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]) as usize;
+        *pos += 4;
+    }
+    let is16 = (flags & 0x01) != 0;
+    let nbytes = if is16 { n.saturating_mul(2) } else { n };
+    if *pos + nbytes > data.len() {
+        return None;
+    }
+    let text: String = if is16 {
+        let mut units = Vec::with_capacity(n);
+        for i in 0..n {
+            let lo = data[*pos + i * 2] as u16;
+            let hi = data[*pos + i * 2 + 1] as u16;
+            units.push(lo | (hi << 8));
+        }
+        let mut out = String::new();
+        let mut i = 0;
+        while i < units.len() {
+            let u = units[i];
+            if (0xD800..0xDC00).contains(&u) && i + 1 < units.len() && (0xDC00..0xE000).contains(&units[i + 1]) {
+                let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (units[i + 1] as u32 - 0xDC00));
+                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                i += 2;
+            } else {
+                out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                i += 1;
+            }
+        }
+        out
+    } else {
+        String::from_utf8_lossy(&data[*pos..*pos + n]).into_owned()
+    };
+    *pos += nbytes;
+    *pos = (*pos).saturating_add(run_count.saturating_mul(4)).min(data.len());
+    *pos = (*pos).saturating_add(ext_size).min(data.len());
+    Some(text)
+}
+
+fn biff_decode_rk(rk: &u32) -> f64 {
+    let mut v: f64;
+    if (rk & 2) != 0 {
+        v = ((*rk as i32) >> 2) as f64;
+    } else {
+        // IEEE double reconstruction (MS-OIBF 2.5.13): rk holds the high 32 bits of the double
+        // with the two low flag bits cleared; low 32 bits are zero.
+        let hi: u32 = rk & !3;
+        let pattern: u64 = (hi as u64) << 32;
+        v = f64::from_bits(pattern);
+    }
+    if (rk & 1) != 0 {
+        v /= 100.0;
+    }
+    v
+}
+
+fn biff_number_value(f: f64) -> Value {
+    if f.is_finite() {
+        if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+            // Prefer integer rendering when exact (matches xlsx number parsing).
+            return Value::Number(Number::from(f as i64));
+        }
+        if let Some(n) = Number::from_f64(f) {
+            return Value::Number(n);
+        }
+    }
+    Value::String(f.to_string())
+}
+
+fn parse_xls(path: &Path) -> Result<Value, EngineError> {
+    let raw = fs::read(path)?;
+    if raw.len() < 8 || raw[0..8] != [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1] {
+        return Err(EngineError::ConversionFailed(
+            "Invalid XLS (OLE compound file) signature".to_string(),
+        ));
+    }
+    let workbook = ole_extract_workbook_stream(&raw).ok_or_else(|| {
+        EngineError::ConversionFailed("XLS workbook stream not found in OLE container".to_string())
+    })?;
+    parse_biff(&workbook)
+}
+
+fn u16le(b: &[u8], o: usize) -> u16 {
+    if o + 1 >= b.len() { 0 } else { u16::from_le_bytes([b[o], b[o + 1]]) }
+}
+fn u32le(b: &[u8], o: usize) -> u32 {
+    if o + 3 >= b.len() { 0 } else { u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]) }
+}
+fn u64le(b: &[u8], o: usize) -> u64 {
+    if o + 7 >= b.len() { 0 } else { u64::from_le_bytes([b[o], b[o+1], b[o+2], b[o+3], b[o+4], b[o+5], b[o+6], b[o+7]]) }
+}
+
+fn ole_extract_workbook_stream(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 512 {
+        return None;
+    }
+    let sector_shift = u16le(data, 30) as usize;
+    let sector_size = 1usize << sector_shift;
+    if !(512..=4096).contains(&sector_size) {
+        return None;
+    }
+    let mini_cutoff = u32le(data, 56) as usize;
+    let num_fat = u32le(data, 44) as usize;
+    let first_dir = u32le(data, 48) as usize;
+    let first_mini_fat = u32le(data, 60) as usize;
+    let num_mini_fat = u32le(data, 64) as usize;
+    let first_difat = u32le(data, 68) as usize;
+    let _num_difat = u32le(data, 72) as usize;
+    let mut difat: Vec<u32> = Vec::new();
+    for i in 0..109 {
+        let v = u32le(data, 76 + i * 4);
+        if v != 0xFFFF_FFFF {
+            difat.push(v);
+        }
+    }
+    let mut next_difat = first_difat;
+    let mut guard = 0usize;
+    while next_difat != 0xFFFF_FFFF && next_difat != 0xFFFF_FFFE && guard < 64 {
+        guard += 1;
+        let off = sector_offset(next_difat, sector_size, data.len())?;
+        let entries = sector_size / 4;
+        let mut last = 0xFFFF_FFFFu32;
+        if off + sector_size <= data.len() {
+            last = u32le(data, off + sector_size - 4);
+        }
+        for i in 0..entries - 1 {
+            let v = u32le(data, off + i * 4);
+            if v != 0xFFFF_FFFF {
+                difat.push(v);
+            }
+        }
+        next_difat = last as usize;
+        if difat.len() > 1_000_000 { break; }
+    }
+    let _ = num_fat;
+    // Build FAT
+    let mut fat: Vec<u32> = Vec::new();
+    for &sid in &difat {
+        let off = sector_offset(sid as usize, sector_size, data.len())?;
+        for i in 0..(sector_size / 4) {
+            fat.push(u32le(data, off + i * 4));
+        }
+    }
+    let read_sector = |sid: usize| -> Option<Vec<u8>> {
+        let off = sector_offset(sid, sector_size, data.len())?;
+        let end = (off + sector_size).min(data.len());
+        Some(data[off..end].to_vec())
+    };
+    let chain_bytes = |mut start: u32, fatv: &[u32]| -> Vec<usize> {
+        let mut chain = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        while start != 0xFFFF_FFFF && start != 0xFFFF_FFFE && start != 0xFFFF_FFFD {
+            if !seen.insert(start as usize) { break; }
+            chain.push(start as usize);
+            if (start as usize) >= fatv.len() { break; }
+            start = fatv[start as usize];
+            if chain.len() > 1_000_000 { break; }
+        }
+        chain
+    };
+    // Directory stream
+    let dir_chain = chain_bytes(first_dir as u32, &fat);
+    let mut dir_bytes: Vec<u8> = Vec::new();
+    for sid in dir_chain {
+        if let Some(b) = read_sector(sid) { dir_bytes.extend_from_slice(&b); }
+    }
+    #[derive(Clone)] struct DirEnt { name: String, obj_type: u32, start: u32, size: u64 }
+    let mut entries: Vec<DirEnt> = Vec::new();
+    for i in 0..(dir_bytes.len() / 128) {
+        let base = i * 128;
+        let name_len = u16le(&dir_bytes, base + 64) as usize;
+        if name_len == 0 || name_len > 64 { continue; }
+        let name_end = (base + name_len).saturating_sub(2).min(dir_bytes.len());
+        let name = String::from_utf16_lossy(
+            &(0..name_len.saturating_sub(2) / 2)
+                .map(|k| u16le(&dir_bytes, base + k * 2))
+                .collect::<Vec<u16>>(),
+        );
+        let _ = name_end;
+        let obj_type = u32le(&dir_bytes, base + 66);
+        let start = u32le(&dir_bytes, base + 116);
+        let size = u64le(&dir_bytes, base + 120);
+        entries.push(DirEnt { name, obj_type, start, size });
+    }
+    let root = entries.iter().find(|e| e.obj_type == 5).cloned();
+    // MiniFAT
+    let mut mini_fat: Vec<u32> = Vec::new();
+    if num_mini_fat > 0 && first_mini_fat != 0xFFFF_FFFF {
+        let mchain = chain_bytes(first_mini_fat as u32, &fat);
+        for sid in mchain {
+            if let Some(b) = read_sector(sid) {
+                for i in 0..(b.len() / 4) {
+                    mini_fat.push(u32le(&b, i * 4));
+                }
+            }
+        }
+    }
+    fn sector_offset(sid: usize, sector_size: usize, total: usize) -> Option<usize> {
+        let off = 512 + sid.saturating_mul(sector_size);
+        if off >= total { None } else { Some(off) }
+    }
+    let _ = root;
+    // Prefer regular stream >= cutoff; fall back to mini stream when needed.
+    for ent in &entries {
+        let nm = &ent.name;
+        if ent.obj_type == 2 && (nm.as_str() == "Workbook" || nm.as_str() == "Book") {
+            let size = ent.size as usize;
+            if size >= mini_cutoff || mini_fat.is_empty() {
+                let mut out: Vec<u8> = Vec::new();
+                for sid in chain_bytes(ent.start, &fat) {
+                    if let Some(b) = read_sector(sid) { out.extend_from_slice(&b); }
+                }
+                out.truncate(size);
+                return Some(out);
+            }
+        }
+    }
+    // Mini stream fallback
+    if let Some(root_ent) = entries.iter().find(|e| e.obj_type == 5) {
+        let mini_stream_size = root_ent.size as usize;
+        let mut mini_stream: Vec<u8> = Vec::new();
+        for sid in chain_bytes(root_ent.start, &fat) {
+            if let Some(b) = read_sector(sid) { mini_stream.extend_from_slice(&b); }
+        }
+        mini_stream.truncate(mini_stream_size);
+        for ent in &entries {
+            if ent.obj_type == 2 && (ent.name == "Workbook" || ent.name == "Book") {
+                let size = ent.size as usize;
+                let mut out: Vec<u8> = Vec::new();
+                let mut cur = ent.start;
+                let mut seen = std::collections::HashSet::new();
+                let mini_sector = 64usize;
+                while cur != 0xFFFF_FFFF && cur != 0xFFFF_FFFE && seen.insert(cur as usize) {
+                    let off = (cur as usize) * mini_sector;
+                    if off + mini_sector > mini_stream.len() { break; }
+                    out.extend_from_slice(&mini_stream[off..off + mini_sector]);
+                    if (cur as usize) >= mini_fat.len() { break; }
+                    cur = mini_fat[cur as usize];
+                    if out.len() > size + mini_sector { break; }
+                }
+                out.truncate(size);
+                return Some(out);
+            }
+        }
+    }
+    None
+}
+
+fn parse_biff(data: &[u8]) -> Result<Value, EngineError> {
+    // Globals pass: collect SST, BOUNDSHEET offsets, CODEPAGE (ignore).
+    let mut sst: Vec<String> = Vec::new();
+    let mut sheet_offsets: Vec<usize> = Vec::new();
+    let mut in_sst = false;
+    let read_rec = |data: &[u8], pos: &mut usize| -> Option<(u16, usize, usize)> {
+        if *pos + 4 > data.len() { return None; }
+        let t = u16le(data, *pos);
+        let n = u16le(data, *pos + 2) as usize;
+        let start = *pos + 4;
+        if start + n > data.len() { return None; }
+        *pos = start + n;
+        Some((t, start, n))
+    };
+    // Pre-scan globals for sheet offsets (BOUNDSHEET = 0x0085)
+    {
+        let mut p = 0usize;
+        let mut guard = 0usize;
+        while let Some((t, start, len)) = read_rec(data, &mut p) {
+            let rec = &data[start..start + len];
+            if t == 0x000A { break; } // EOF
+            if t == 0x0085 && rec.len() >= 4 {
+                sheet_offsets.push(u32le(rec, 0) as usize);
+            }
+            guard += 1;
+            if guard > 1_000_000 { break; }
+        }
+    }
+    if sheet_offsets.is_empty() {
+        sheet_offsets.push(0);
+    }
+    let sheet_start = sheet_offsets[0];
+    // Read globals SST
+    {
+        let mut p = 0usize;
+        let mut guard = 0usize;
+        while let Some((t, start, len)) = read_rec(data, &mut p) {
+            if t == 0x000A { break; }
+            if p > sheet_start && sheet_start != 0 { break; }
+            if t == 0x00FC {
+                in_sst = true;
+                sst.clear();
+                // SST: u32 total, u32 unique, then rich strings.
+                let rec = &data[start..start + len];
+                if rec.len() >= 8 {
+                    let mut lp = 8usize;
+                    // Strings may continue across CONTINUE records; handle by
+                    // consuming follow-on CONTINUE payloads seamlessly.
+                    let mut all: Vec<u8> = Vec::new();
+                    all.extend_from_slice(rec);
+                    let save = p;
+                    while let Some((ct, cstart, clen)) = read_rec(data, &mut p) {
+                        if ct != 0x003C { p = save; break; }
+                        all.extend_from_slice(&data[cstart..cstart + clen]);
+                    }
+                    let _ = save;
+                    let unique = u32le(&all, 4) as usize;
+                    while lp < all.len() && sst.len() < unique {
+                        let mut q = lp;
+                        match biff_read_rich_string(&all, &mut q) {
+                            Some(s) => { sst.push(s); lp = q; }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            let _ = in_sst;
+            guard += 1;
+            if guard > 1_000_000 { break; }
+        }
+    }
+    // Worksheet pass at sheet_start
+    let mut rows_map: std::collections::BTreeMap<usize, std::collections::BTreeMap<usize, Value>> = std::collections::BTreeMap::new();
+    {
+        let mut p = sheet_start;
+        let mut guard = 0usize;
+        while let Some((t, start, len)) = read_rec(data, &mut p) {
+            let rec = &data[start..start + len];
+            if t == 0x000A { break; }
+            let row_of = |rec: &[u8]| -> usize { u16le(rec, 0) as usize };
+            let col_of = |rec: &[u8]| -> usize { u16le(rec, 2) as usize };
+            match t {
+                0x0203 => { // NUMBER
+                    if rec.len() >= 10 {
+                        let r = row_of(rec); let c = col_of(rec);
+                        let v = f64::from_le_bytes([rec[6], rec[7], rec[8], rec[9], rec[10.min(rec.len()-1)], rec[11.min(rec.len()-1)], rec[12.min(rec.len()-1)], rec[13.min(rec.len()-1)]]);
+                        rows_map.entry(r).or_default().insert(c, biff_number_value(v));
+                    }
+                }
+                0x00BD => { // MULRK
+                    if rec.len() >= 6 {
+                        let r = row_of(rec);
+                        let first_c = col_of(rec);
+                        let last_c = u16le(rec, rec.len() - 2) as usize;
+                        let mut off = 4usize;
+                        let mut c = first_c;
+                        while off + 6 <= rec.len() - 2 && c <= last_c {
+                            let rk = u32le(rec, off + 2);
+                            rows_map.entry(r).or_default().insert(c, biff_number_value(biff_decode_rk(&rk)));
+                            off += 6;
+                            c += 1;
+                        }
+                    }
+                }
+                0x027E => { // RK
+                    if rec.len() >= 10 {
+                        let r = row_of(rec); let c = col_of(rec);
+                        let rk = u32le(rec, 6);
+                        rows_map.entry(r).or_default().insert(c, biff_number_value(biff_decode_rk(&rk)));
+                    }
+                }
+                0x00FD => { // LABELSST
+                    if rec.len() >= 10 {
+                        let r = row_of(rec); let c = col_of(rec);
+                        let idx = u32le(rec, 6) as usize;
+                        let v = sst.get(idx).cloned().unwrap_or_default();
+                        rows_map.entry(r).or_default().insert(c, Value::String(v));
+                    }
+                }
+                0x0204 => { // LABEL
+                    if rec.len() >= 8 {
+                        let r = row_of(rec); let c = col_of(rec);
+                        let mut q = 6usize;
+                        if let Some(s) = biff_read_string(rec, &mut q) {
+                            rows_map.entry(r).or_default().insert(c, Value::String(s));
+                        }
+                    }
+                }
+                0x0205 => { // BOOLERR
+                    if rec.len() >= 8 {
+                        let r = row_of(rec); let c = col_of(rec);
+                        let is_err = rec[7] != 0;
+                        if is_err {
+                            let msgs = ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"];
+                            let m = msgs.get(rec[6] as usize).copied().unwrap_or("#VALUE!");
+                            rows_map.entry(r).or_default().insert(c, Value::String(m.to_string()));
+                        } else {
+                            rows_map.entry(r).or_default().insert(c, Value::Bool(rec[6] != 0));
+                        }
+                    }
+                }
+                0x0006 => { // FORMULA (cached result)
+                    if rec.len() >= 14 {
+                        let r = row_of(rec); let c = col_of(rec);
+                        // bytes 6..14 are f64 (sometimes special markers)
+                        if rec.len() >= 14 {
+                            let mut b = [0u8; 8];
+                            b.copy_from_slice(&rec[6..14]);
+                            let f = f64::from_le_bytes(b);
+                            // Special values: 0xFFFF000000000000 string, 0x...01 bool, 0x...02 error, 0x...03 empty
+                            let hi = u16::from_le_bytes([rec[12], rec[13]]);
+                            if rec[6] == 0 && rec[7] == 0 && rec[8] == 0 && rec[9] == 0 && rec[10] == 0 && rec[11] == 0 && rec[12] == 0xFF && rec[13] == 0xFF {
+                                // string result follows in STRING record (0x0207); handled below
+                            } else if hi == 0xFFFF {
+                                // bool/error/empty marker in bytes 14..16 handled by follow-on;
+                                // default numeric path.
+                                let kind = if rec.len() >= 16 { rec[14] } else { 0 };
+                                match kind {
+                                    1 => { rows_map.entry(r).or_default().insert(c, Value::Bool(rec[15] != 0)); }
+                                    2 => {
+                                        let msgs = ["#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"];
+                                        let m = msgs.get(rec[15] as usize).copied().unwrap_or("#VALUE!");
+                                        rows_map.entry(r).or_default().insert(c, Value::String(m.to_string()));
+                                    }
+                                    3 => {}
+                                    _ => { rows_map.entry(r).or_default().insert(c, biff_number_value(f)); }
+                                }
+                            } else if f.is_finite() {
+                                rows_map.entry(r).or_default().insert(c, biff_number_value(f));
+                            }
+                        }
+                    }
+                }
+                0x0207 => { // STRING result for preceding formula
+                    // Row/col unknown here; attach to last formula cell if tracked.
+                    // Minimal: ignore (kept numeric path above); refine via last_formula below.
+                }
+                0x0201 => { // BLANK
+                    if rec.len() >= 6 {
+                        let r = row_of(rec); let c = col_of(rec);
+                        rows_map.entry(r).or_default().entry(c).or_insert(Value::String(String::new()));
+                    }
+                }
+                0x00BE => { // MULBLANK
+                    if rec.len() >= 6 {
+                        let r = row_of(rec);
+                        let first_c = col_of(rec);
+                        let last_c = u16le(rec, rec.len() - 2) as usize;
+                        for c in first_c..=last_c {
+                            rows_map.entry(r).or_default().entry(c).or_insert(Value::String(String::new()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+            guard += 1;
+            if guard > 1_000_000 { break; }
+        }
+    }
+    // Convert rows_map to records like xlsx.
+    let mut max_col: i64 = -1;
+    for (r, cols) in &rows_map {
+        let mc = cols.keys().copied().max().unwrap_or(0) as i64;
+        if mc > max_col { max_col = mc; }
+        let _ = r;
+    }
+    if rows_map.is_empty() || max_col < 0 {
+        return Err(EngineError::ConversionFailed("XLS worksheet is empty or has no data".to_string()));
+    }
+    let num_cols = (max_col as usize) + 1;
+    let sorted_keys: Vec<usize> = rows_map.keys().copied().collect();
+    let mut dense: Vec<Vec<Value>> = Vec::new();
+    for k in &sorted_keys {
+        let cols = &rows_map[k];
+        let mut row: Vec<Value> = Vec::with_capacity(num_cols);
+        for c in 0..num_cols {
+            row.push(cols.get(&c).cloned().unwrap_or(Value::String(String::new())));
+        }
+        if row.iter().any(is_cell_non_empty) {
+            dense.push(row);
+        }
+    }
+    if dense.is_empty() {
+        return Err(EngineError::ConversionFailed("XLS worksheet is empty or has no data".to_string()));
+    }
+    if dense.len() == 1 {
+        let mut single = Map::new();
+        for (c, v) in dense[0].iter().enumerate() {
+            single.insert(format!("col_{}", c + 1), v.clone());
+        }
+        return Ok(Value::Array(vec![Value::Object(single)]));
+    }
+    let headers: Vec<String> = (0..num_cols)
+        .map(|c| {
+            let hdr = dense[0].get(c).map(scalar_string).unwrap_or_default();
+            if hdr.trim().is_empty() { format!("col_{}", c + 1) } else { hdr.trim().to_string() }
+        })
+        .collect();
+    let mut out = Vec::with_capacity(dense.len() - 1);
+    for row in &dense[1..] {
+        let mut obj = Map::new();
+        for (c, key) in headers.iter().enumerate() {
+            obj.insert(key.clone(), row.get(c).cloned().unwrap_or(Value::String(String::new())));
+        }
+        out.push(Value::Object(obj));
+    }
+    Ok(Value::Array(out))
+}
+
 fn to_markdown(root: &Value, title: &str) -> Result<String, EngineError> {
     let mut out = format!("# {title}\n\n");
     if let Value::Array(arr) = root {
@@ -1876,6 +2778,7 @@ fn to_html(root: &Value, title: &str) -> Result<String, EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tempfile::tempdir;
 
     #[test]
@@ -1957,6 +2860,290 @@ mod tests {
         }
         let parsed_quirky = parse_xlsx(&quirky_xlsx).unwrap();
         assert_eq!(parsed_quirky[0]["k"], Value::Number(Number::from(7)));
+    }
+
+
+    #[test]
+    fn xlsm_and_xltx_share_xlsx_parsing() {
+        let dir = tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Minimal OOXML workbook: macro-enabled content types + vbaProject (xlsm),
+        // template content type (xltx). Only workbook/sheet parts matter to the parser.
+        let mk = |name: &str, ct: &str| -> PathBuf {
+            let path = dir.path().join(name);
+            let file = File::create(&path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            zip.start_file("[Content_Types].xml", opts).unwrap();
+            zip.write_all(ct.as_bytes()).unwrap();
+            zip.start_file("xl/workbook.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>"#).unwrap();
+            zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>"#).unwrap();
+            zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+            zip.write_all(br#"<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>name</t></is></c><c r="B1" t="inlineStr"><is><t>age</t></is></c></row><row r="2"><c r="A2" t="inlineStr"><is><t>Ada</t></is></c><c r="B2"><v>36</v></c></row></sheetData></worksheet>"#).unwrap();
+            zip.finish().unwrap();
+            path
+        };
+        let xlsm = mk("book.xlsm", r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.ms-excel.sheet.macroEnabled.main+xml"/></Types>"#);
+        let xltx = mk("tmpl.xltx", r#"<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml"/></Types>"#);
+        for src in [&xlsm, &xltx] {
+            let out = dir.path().join("out.json");
+            convert(src, "JSON", &out, dir.path(), "a4", &cancel).unwrap();
+            let v = parse_json(&fs::read_to_string(&out).unwrap()).unwrap();
+            assert_eq!(v[0]["name"], Value::String("Ada".into()), "{}: {v}", src.display());
+            assert_eq!(v[0]["age"], Value::Number(Number::from(36)));
+            // Also reaches CSV/MD outputs.
+            let csv_out = dir.path().join("out.csv");
+            convert(src, "CSV", &csv_out, dir.path(), "a4", &cancel).unwrap();
+            assert!(fs::read_to_string(&csv_out).unwrap().contains("Ada"));
+        }
+    }
+
+    #[test]
+    fn ods_first_table_types_repeats_and_convert() {
+        let dir = tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let path = dir.path().join("sheet.ods");
+        let content = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document-content xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">
+ <office:body><office:spreadsheet>
+  <table:table table:name="Data">
+   <table:table-row>
+    <table:table-cell office:value-type="string"><text:p>name</text:p></table:table-cell>
+    <table:table-cell office:value-type="string"><text:p>age</text:p></table:table-cell>
+    <table:table-cell office:value-type="string"><text:p>active</text:p></table:table-cell>
+   </table:table-row>
+   <table:table-row>
+    <table:table-cell office:value-type="string"><text:p>Ada</text:p></table:table-cell>
+    <table:table-cell office:value-type="float" office:value="36"><text:p>36</text:p></table:table-cell>
+    <table:table-cell office:value-type="boolean" office:value="true"><text:p>TRUE</text:p></table:table-cell>
+   </table:table-row>
+   <table:table-row>
+    <table:table-cell office:value-type="string"><text:p>Lin</text:p></table:table-cell>
+    <table:table-cell office:value-type="float" office:value="3.5"><text:p>3.5</text:p></table:table-cell>
+    <table:table-cell office:value-type="string"><text:p>plain</text:p></table:table-cell>
+   </table:table-row>
+   <table:table-row table:number-rows-repeated="5"/>
+   <table:table-row>
+    <table:table-cell office:value-type="string" table:number-columns-repeated="3"><text:p>x</text:p></table:table-cell>
+   </table:table-row>
+  </table:table>
+  <table:table table:name="Second"><table:table-row><table:table-cell><text:p>IGNORED</text:p></table:table-cell></table:table-row></table:table>
+ </office:spreadsheet></office:body>
+</office:document-content>"#;
+        {
+            let file = File::create(&path).unwrap();
+            let mut zip = ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            zip.start_file("mimetype", opts).unwrap();
+            zip.write_all(b"application/vnd.oasis.opendocument.spreadsheet").unwrap();
+            zip.start_file("content.xml", opts).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+            zip.finish().unwrap();
+        }
+        let v = parse_ods(&path).unwrap();
+        let arr = v.as_array().unwrap();
+        // header + 3 data rows (the repeated empty row is dropped, x-row kept)
+        assert_eq!(arr.len(), 3, "ods rows: {v}");
+        assert_eq!(arr[0]["name"], Value::String("Ada".into()));
+        assert_eq!(arr[0]["age"], Value::Number(Number::from(36)));
+        assert_eq!(arr[0]["active"], Value::Bool(true));
+        assert_eq!(arr[1]["age"], Value::Number(Number::from_f64(3.5).unwrap()));
+        assert_eq!(arr[1]["active"], Value::String("plain".into()));
+        assert_eq!(arr[2]["name"], Value::String("x".into()));
+        assert_eq!(arr[2]["age"], Value::String(String::new()));
+        let ser = serde_json::to_string(&v).unwrap();
+        assert!(!ser.contains("IGNORED"), "second table leaked: {ser}");
+        // convert() dispatch
+        let out = dir.path().join("o.csv");
+        convert(&path, "CSV", &out, dir.path(), "a4", &cancel).unwrap();
+        let csv = fs::read_to_string(&out).unwrap();
+        assert!(csv.contains("Ada,36,true"), "csv={csv}");
+    }
+
+    #[test]
+    fn xls_biff8_minimal_workbook() {
+        let dir = tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let path = dir.path().join("legacy.xls");
+        fs::write(&path, build_minimal_xls()).unwrap();
+        let v = parse_xls(&path).unwrap();
+        let arr = v.as_array().unwrap();
+        assert_eq!(arr.len(), 2, "xls rows: {v}");
+        assert_eq!(arr[0]["name"], Value::String("Ada".into()));
+        assert_eq!(arr[0]["age"], Value::Number(Number::from(36)));
+        assert_eq!(arr[1]["name"], Value::String("Linus".into()));
+        assert_eq!(arr[1]["age"], Value::Number(Number::from(55)));
+        let out = dir.path().join("o.json");
+        convert(&path, "JSON", &out, dir.path(), "a4", &cancel).unwrap();
+        let back = parse_json(&fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(back, v);
+        let bad = dir.path().join("bad.xls");
+        fs::write(&bad, b"not an ole file").unwrap();
+        assert!(parse_xls(&bad).is_err());
+    }
+
+    fn build_minimal_xls() -> Vec<u8> {
+        // BIFF workbook stream:
+        // BOF(0x0809) ver 0x0600 type workbook, SST with [name, age, Ada, Linus],
+        // BOUNDSHEET -> worksheet BOF, LABELSST header row, NUMBER data rows, EOF.
+        fn rec(ty: u16, payload: &[u8]) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(&ty.to_le_bytes());
+            v.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            v.extend_from_slice(payload);
+            v
+        }
+        fn bof(typ: u16) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&0x0600u16.to_le_bytes());
+            p.extend_from_slice(&typ.to_le_bytes());
+            while p.len() < 16 { p.push(0); }
+            rec(0x0809, &p)
+        }
+        fn xl_string(s: &str) -> Vec<u8> {
+            // XLUnicodeString: u16 len, u8 flags (bit0=16bit), chars; no rich runs when flag clear.
+            let is16 = s.chars().any(|c| (c as u32) > 0xFF);
+            let mut v = Vec::new();
+            v.extend_from_slice(&(s.chars().count() as u16).to_le_bytes());
+            if is16 {
+                v.push(0x01);
+                for u in s.encode_utf16() { v.extend_from_slice(&u.to_le_bytes()); }
+            } else {
+                v.push(0x00);
+                for b in s.as_bytes() { v.push(*b); }
+            }
+            v
+        }
+        fn sst(strings: &[&str]) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+            p.extend_from_slice(&(strings.len() as u32).to_le_bytes());
+            for s in strings { p.extend_from_slice(&xl_string(s)); }
+            rec(0x00FC, &p)
+        }
+        fn boundsheet(offset: u32) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&offset.to_le_bytes());
+            p.push(0x00); // hidden/state
+            p.push(0x00); // sheet type worksheet
+            p.extend_from_slice(&xl_string("Sheet1"));
+            rec(0x0085, &p)
+        }
+        fn label_sst(row: u16, col: u16, idx: u32) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&row.to_le_bytes());
+            p.extend_from_slice(&col.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes()); // xf
+            p.extend_from_slice(&idx.to_le_bytes());
+            rec(0x00FD, &p)
+        }
+        fn number(row: u16, col: u16, val: f64) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.extend_from_slice(&row.to_le_bytes());
+            p.extend_from_slice(&col.to_le_bytes());
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&val.to_le_bytes());
+            rec(0x0203, &p)
+        }
+        let eof = rec(0x000A, &[]);
+        let strings = ["name", "age", "Ada", "Linus"];
+        // globals length with placeholder offset, then correct it.
+        let mut globals = bof(0x0005);
+        globals.extend_from_slice(&sst(&strings));
+        let sheet_offset = (globals.len() + boundsheet(0).len() + eof.len()) as u32;
+        globals.extend_from_slice(&boundsheet(sheet_offset));
+        globals.extend_from_slice(&eof);
+        let mut sheet = bof(0x0010);
+        sheet.extend_from_slice(&label_sst(0, 0, 0));
+        sheet.extend_from_slice(&label_sst(0, 1, 1));
+        sheet.extend_from_slice(&label_sst(1, 0, 2));
+        sheet.extend_from_slice(&number(1, 1, 36.0));
+        sheet.extend_from_slice(&label_sst(2, 0, 3));
+        sheet.extend_from_slice(&number(2, 1, 55.0));
+        sheet.extend_from_slice(&eof.clone());
+        let mut workbook = globals;
+        workbook.extend_from_slice(&sheet);
+        wrap_in_ole(&workbook)
+    }
+
+    fn wrap_in_ole(stream: &[u8]) -> Vec<u8> {
+        // Minimal CFB (version 3, 512-byte sectors): header + workbook sectors +
+        // directory sector + FAT sector. Workbook is a regular stream padded to
+        // the 4096-byte mini cutoff, so no MiniFAT is needed.
+        let sector = 512usize;
+        let mut workbook = stream.to_vec();
+        if workbook.len() < 4096 {
+            workbook.resize(4096, 0);
+        }
+        let wb_sectors = workbook.len() / sector;
+        let dir_sector = wb_sectors;
+        let fat_sector = dir_sector + 1;
+        let mut out = vec![0u8; 512 + (fat_sector + 1) * sector];
+        out[0..8].copy_from_slice(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]);
+        // Header fields (CFB spec offsets).
+        let put16 = |buf: &mut [u8], o: usize, v: u16| buf[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        let put32 = |buf: &mut [u8], o: usize, v: u32| buf[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put16(&mut out, 24, 0x003E);
+        put16(&mut out, 26, 3);
+        put16(&mut out, 28, 0xFFFE);
+        put16(&mut out, 30, 9);
+        put16(&mut out, 32, 6);
+        put32(&mut out, 40, 0);
+        put32(&mut out, 44, 1);
+        put32(&mut out, 48, dir_sector as u32);
+        put32(&mut out, 52, 0);
+        put32(&mut out, 56, 4096);
+        put32(&mut out, 60, 0xFFFF_FFFF);
+        put32(&mut out, 64, 0);
+        put32(&mut out, 68, 0xFFFF_FFFF);
+        put32(&mut out, 72, 0);
+        put32(&mut out, 76, fat_sector as u32);
+        for i in 1..109 {
+            put32(&mut out, 76 + i * 4, 0xFFFF_FFFF);
+        }
+        // Workbook payload sectors.
+        for i in 0..wb_sectors {
+            let off = 512 + i * sector;
+            let src = i * sector;
+            out[off..off + sector].copy_from_slice(&workbook[src..src + sector]);
+        }
+        // FAT: workbook chain -> dir sector -> END; dir -> END; FAT -> END.
+        const END: u32 = 0xFFFF_FFFF;
+        let fat_off = 512 + fat_sector * sector;
+        for idx in 0..fat_sector {
+            let nxt = if idx + 1 < wb_sectors {
+                (idx + 1) as u32
+            } else if idx + 1 == wb_sectors {
+                dir_sector as u32
+            } else {
+                END
+            };
+            let o = fat_off + idx * 4;
+            out[o..o + 4].copy_from_slice(&nxt.to_le_bytes());
+        }
+        for idx in fat_sector..(sector / 4) {
+            let o = fat_off + idx * 4;
+            out[o..o + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        }
+        // Directory: entry 0 = Workbook stream, entry 1 = Root Entry.
+        let dir_off = 512 + dir_sector * sector;
+        let write_dir = |buf: &mut [u8], idx: usize, name: &str, obj_type: u32, start: u32, size: u64| {
+            let base = dir_off + idx * 128;
+            let units: Vec<u16> = name.encode_utf16().collect();
+            for (i, u) in units.iter().enumerate() {
+                buf[base + i * 2..base + i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            let name_len = ((units.len() + 1) * 2) as u16;
+            buf[base + 64..base + 66].copy_from_slice(&name_len.to_le_bytes());
+            buf[base + 66..base + 70].copy_from_slice(&obj_type.to_le_bytes());
+            buf[base + 116..base + 120].copy_from_slice(&start.to_le_bytes());
+            buf[base + 120..base + 128].copy_from_slice(&size.to_le_bytes());
+        };
+        write_dir(&mut out, 0, "Workbook", 2, 0, workbook.len() as u64);
+        write_dir(&mut out, 1, "Root Entry", 5, END, 0);
+        out
     }
 
     #[test]

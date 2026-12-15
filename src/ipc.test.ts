@@ -139,7 +139,7 @@ describe("Frontend IPC surface & contract alignment", () => {
 
       const zipInspect = await inspectFiles(["/tmp/archive.zip"]);
       expect(zipInspect.family).toBe("archive");
-      expect(zipInspect.compatibleFormats).toEqual(["UNZIP"]);
+      expect(zipInspect.compatibleFormats).toEqual(["UNZIP", "TAR", "TGZ", "GZ", "7Z"]);
       expect(zipInspect.batchActions).toEqual([]);
 
       const bgConv = await executeConversion(["/tmp/photo.jpg"], ["REMOVE_BG"]);
@@ -457,6 +457,39 @@ describe("Frontend IPC surface & contract alignment", () => {
 
     expect(defaultPreferences().preferredFormats.data).toContain("XLSX");
     expect(defaultPreferences().preferredFormats.data.slice(0, 7)).toContain("XLSX");
+  });
+
+  test("mirror policy: spreadsheet variants, archive repack, audio whisper cues, Pandoc-only sources", () => {
+    for (const ext of ["xlsm", "xltx", "ods", "xls"]) {
+      const res = inspectFilesLocally([`/tmp/book.${ext}`]);
+      expect(res.family).toBe("data");
+      for (const target of ["CSV", "JSON", "MD", "TSV", "TXT", "XLSX", "XML", "YAML", "HTML", "PDF"]) {
+        expect(res.compatibleFormats).toContain(target);
+      }
+      expect(res.compatibleFormats).not.toContain(ext.toUpperCase());
+    }
+
+    const mp3NoWhisper = inspectFilesLocally(["/tmp/voice.mp3"], { whisper: false });
+    expect(mp3NoWhisper.compatibleFormats).not.toContain("SRT");
+    expect(mp3NoWhisper.compatibleFormats).not.toContain("VTT");
+    const mp3Whisper = inspectFilesLocally(["/tmp/voice.mp3"], { whisper: true });
+    expect(mp3Whisper.compatibleFormats).toContain("SRT");
+    expect(mp3Whisper.compatibleFormats).toContain("VTT");
+
+    const texNoPandoc = inspectFilesLocally(["/tmp/paper.tex"], { pandoc: false });
+    expect(texNoPandoc.family).toBe("document");
+    for (const target of ["ADOC", "IPYNB", "ORG", "TYP", "PPTX"]) {
+      expect(texNoPandoc.compatibleFormats).not.toContain(target);
+    }
+    const texPandoc = inspectFilesLocally(["/tmp/paper.tex"], { pandoc: true });
+    for (const target of ["PDF", "DOCX", "MD", "HTML", "EPUB", "ADOC", "IPYNB", "ORG", "TYP", "PPTX"]) {
+      expect(texPandoc.compatibleFormats).toContain(target);
+    }
+    const docxNoPandoc = inspectFilesLocally(["/tmp/report.docx"], { pandoc: false });
+    expect(docxNoPandoc.compatibleFormats).not.toContain("ADOC");
+    const docxPandoc = inspectFilesLocally(["/tmp/report.docx"], { pandoc: true });
+    expect(docxPandoc.compatibleFormats).toContain("ADOC");
+    expect(docxPandoc.compatibleFormats).toContain("TYP");
   });
 
   test("getEngineStatus keeps whisper and whisperModel from the mock and from raw payloads", async () => {

@@ -304,7 +304,10 @@ let mockQuickActions: QuickActionsStatus = {
 
 let mockCancelRequested = false;
 
-const DATA_EXTS = new Set(["json", "yaml", "yml", "toml", "xml", "csv", "xlsx", "tsv", "jsonl", "ini"]);
+const DATA_EXTS = new Set([
+  "json", "yaml", "yml", "toml", "xml", "csv", "xlsx", "tsv", "jsonl", "ini",
+  "xlsm", "xltx", "ods", "xls",
+]);
 export const AUDIO_NATIVE_EXTS = new Set(["wav", "aiff", "aif", "m4a", "aac", "alac", "caf", "flac", "mp3"]);
 const AUDIO_EXTS = new Set([
   "mp3", "wav", "flac", "ogg", "m4a", "aac", "wma", "opus", "aiff", "aif", "alac", "caf",
@@ -322,6 +325,7 @@ const EXTENDED_VIDEO_TARGETS = [
 ];
 const SUBTITLE_TARGETS = ["SRT", "VTT", "ASS"];
 const ARCHIVE_EXTS = new Set(["zip", "tar", "gz", "tgz", "7z", "rar", "cbz"]);
+const ARCHIVE_TARGETS = ["ZIP", "TAR", "TGZ", "GZ", "7Z"];
 export const DOC_NATIVE_EXTS = new Set([
   "txt",
   "md",
@@ -336,7 +340,7 @@ export const DOC_NATIVE_EXTS = new Set([
   "fb2",
   "rst",
 ]);
-export const DOC_PANDOC_ONLY_EXTS = new Set<string>([]);
+export const DOC_PANDOC_ONLY_EXTS = new Set(["tex", "typ", "adoc", "org", "ipynb", "pptx"]);
 
 function canonicalForExt(ext: string): string {
   switch (ext) {
@@ -361,9 +365,11 @@ function canonicalForExt(ext: string): string {
 
 function mockTargetsForExt(
   ext: string,
-  caps: { pandoc?: boolean; ffmpeg?: boolean } = {},
+  caps: { pandoc?: boolean; ffmpeg?: boolean; whisper?: boolean } = {},
 ): { targets: string[]; family: FormatFamily | null } {
   const hasFfmpeg = caps.ffmpeg ?? true;
+  const hasWhisper = caps.whisper ?? true;
+  const hasPandoc = caps.pandoc ?? false;
   if (IMAGE_EXTS.has(ext)) {
     return {
       targets: ["PNG", "JPG", "WEBP", "HEIC", "PDF", "REMOVE_BG", "TIFF", "GIF", "BMP", "ICO", "ICNS", "TXT"],
@@ -371,7 +377,7 @@ function mockTargetsForExt(
     };
   }
   if (ARCHIVE_EXTS.has(ext)) {
-    return { targets: ["UNZIP"], family: "archive" };
+    return { targets: ["UNZIP", ...ARCHIVE_TARGETS], family: "archive" };
   }
   if (DATA_EXTS.has(ext)) {
     return {
@@ -385,16 +391,20 @@ function mockTargetsForExt(
     if (hasFfmpeg) {
       return {
         targets: [
-          "MP3", "M4A", "WAV", "TRANSCRIBE", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC",
+          "MP3", "M4A", "WAV", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC",
           ...EXTENDED_AUDIO_TARGETS,
           "MD",
+          ...(hasWhisper ? ["TRANSCRIBE", "SRT", "VTT"] : []),
         ],
         family: "audio",
       };
     }
     if (AUDIO_NATIVE_EXTS.has(ext)) {
       return {
-        targets: ["M4A", "WAV", "FLAC", "AIFF", "ALAC", "CAF"],
+        targets: [
+          "M4A", "WAV", "FLAC", "AIFF", "ALAC", "CAF",
+          ...(hasWhisper ? ["TRANSCRIBE", "SRT", "VTT"] : []),
+        ],
         family: "audio",
       };
     }
@@ -404,7 +414,8 @@ function mockTargetsForExt(
     if (hasFfmpeg) {
       return {
         targets: [
-          "MP4", "MOV", "GIF", "TRANSCRIBE", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V",
+          "MP4", "MOV", "GIF", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V",
+          ...(hasWhisper ? ["TRANSCRIBE"] : []),
           ...EXTENDED_VIDEO_TARGETS,
           "FLAC", "OGG", "OPUS", "AAC", "AIFF", "ALAC", "CAF",
           ...EXTENDED_AUDIO_TARGETS,
@@ -459,10 +470,19 @@ function mockTargetsForExt(
       "FB2",
       "RST",
     ];
+    if (hasPandoc) {
+      targets.push("ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX");
+    }
     return { targets, family: "document" };
   }
   if (DOC_PANDOC_ONLY_EXTS.has(ext)) {
-    return { targets: [], family: "document" };
+    const targets = hasPandoc
+      ? [
+          "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP", "HEIC", "EPUB", "FB2",
+          "RST", "ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX",
+        ]
+      : [];
+    return { targets, family: "document" };
   }
   if (ext === "pages") return { targets: ["PDF", "DOCX", "RTF", "TXT", "EPUB"], family: "iwork" };
   if (ext === "numbers") return { targets: ["PDF", "XLSX", "CSV"], family: "iwork" };
@@ -472,7 +492,7 @@ function mockTargetsForExt(
 
 export function inspectFilesLocally(
   paths: string[],
-  caps: { pandoc?: boolean; ffmpeg?: boolean } = {},
+  caps: { pandoc?: boolean; ffmpeg?: boolean; whisper?: boolean } = {},
 ): InspectFilesResult {
   if (paths.length === 0) {
     return {

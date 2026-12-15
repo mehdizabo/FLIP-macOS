@@ -89,7 +89,10 @@ pub const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif", "heic", "heif", "avif", "icns",
     "ico", "svg",
 ];
-pub const DATA_EXTS: &[&str] = &["json", "yaml", "yml", "toml", "xml", "csv", "xlsx", "tsv", "jsonl", "ini"];
+pub const DATA_EXTS: &[&str] = &[
+    "json", "yaml", "yml", "toml", "xml", "csv", "xlsx", "xlsm", "xltx", "ods", "xls", "tsv", "jsonl",
+    "ini",
+];
 pub const AUDIO_NATIVE_EXTS: &[&str] = &[
     "wav", "aiff", "aif", "m4a", "aac", "alac", "caf", "flac", "mp3",
 ];
@@ -114,9 +117,11 @@ pub const SUBTITLE_EXTS: &[&str] = &["srt", "vtt", "ass", "ssa"];
 pub const DOC_NATIVE_EXTS: &[&str] = &[
     "txt", "md", "markdown", "html", "htm", "docx", "odt", "rtf", "doc", "epub", "fb2", "rst",
 ];
-pub const DOC_PANDOC_ONLY_EXTS: &[&str] = &[];
+/// File extensions only readable/writable through Pandoc (LaTeX, Typst, AsciiDoc, Org, Jupyter, PowerPoint).
+pub const DOC_PANDOC_ONLY_EXTS: &[&str] = &["tex", "typ", "adoc", "org", "ipynb", "pptx"];
 pub const IWORK_EXTS: &[&str] = &["pages", "numbers", "key"];
 pub const ARCHIVE_EXTS: &[&str] = &["zip", "tar", "gz", "tgz", "7z", "rar", "cbz"];
+pub const GEO_EXTS: &[&str] = &["gpx", "kml", "geojson"];
 
 pub fn ext_lower(path: &Path) -> String {
     path.extension()
@@ -144,7 +149,7 @@ pub fn family_for_ext(ext: &str) -> Option<FormatFamily> {
     let es = e.as_str();
     if IMAGE_EXTS.contains(&es) {
         Some(FormatFamily::Image)
-    } else if DATA_EXTS.contains(&es) {
+    } else if DATA_EXTS.contains(&es) || GEO_EXTS.contains(&es) {
         Some(FormatFamily::Data)
     } else if AUDIO_ALL_EXTS.contains(&es) {
         Some(FormatFamily::Audio)
@@ -232,6 +237,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             }
             out
         }
+        e if GEO_EXTS.contains(&e) => vec!["GPX", "KML", "GEOJSON"],
         e if DATA_EXTS.contains(&e) => {
             let mut out = vec![
                 "JSON", "JSONL", "YAML", "TOML", "XML", "CSV", "TSV", "INI", "XLSX", "TXT", "HTML",
@@ -252,12 +258,16 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
                 out.push("MD");
                 if caps.whisper {
                     out.push("TRANSCRIBE");
+                    out.push("SRT");
+                    out.push("VTT");
                 }
                 out
             } else if AUDIO_NATIVE_EXTS.contains(&e) {
                 let mut out = vec!["M4A", "WAV", "FLAC", "AIFF", "ALAC", "CAF"];
                 if caps.whisper {
                     out.push("TRANSCRIBE");
+                    out.push("SRT");
+                    out.push("VTT");
                 }
                 out
             } else {
@@ -306,6 +316,9 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
                 "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP", "HEIC",
                 "EPUB", "FB2", "RST",
             ];
+            if caps.pandoc {
+                out.extend(["ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX"]);
+            }
             // PDF/A through an intermediate PDF, same capability as a PDF source.
             if caps.ghostscript {
                 out.push("PDFA");
@@ -316,7 +329,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             if caps.pandoc {
                 vec![
                     "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP",
-                    "HEIC", "EPUB", "FB2", "RST",
+                    "HEIC", "EPUB", "FB2", "RST", "ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX",
                 ]
             } else {
                 vec![]
@@ -343,7 +356,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             }
             out
         }
-        e if ARCHIVE_EXTS.contains(&e) => vec!["UNZIP"],
+        e if ARCHIVE_EXTS.contains(&e) => vec!["UNZIP", "ZIP", "TAR", "TGZ", "GZ", "7Z"],
         e if SUBTITLE_EXTS.contains(&e) => {
             if caps.ffmpeg {
                 subtitle_targets()
@@ -708,7 +721,10 @@ pub fn validate_input_files<P: AsRef<Path>>(paths: &[P]) -> Result<Vec<PathBuf>,
 
 pub fn validate_container(path: &Path) -> Result<(), PolicyError> {
     let ext = ext_lower(path);
-    if !matches!(ext.as_str(), "docx" | "epub" | "odt" | "xlsx" | "pptx") {
+    if !matches!(
+        ext.as_str(),
+        "docx" | "epub" | "odt" | "xlsx" | "xlsm" | "xltx" | "ods" | "pptx"
+    ) {
         return Ok(());
     }
     let file = File::open(path).map_err(|e| PolicyError::InvalidContainer(e.to_string()))?;
@@ -856,6 +872,20 @@ mod tests {
         assert!(!DOC_PANDOC_ONLY_EXTS.contains(&"epub"));
         assert!(!DOC_PANDOC_ONLY_EXTS.contains(&"fb2"));
         assert!(!DOC_PANDOC_ONLY_EXTS.contains(&"rst"));
+        // Pandoc-only sources/targets (LaTeX, Typst, AsciiDoc, Org, Jupyter, PowerPoint).
+        for ext in ["tex", "typ", "adoc", "org", "ipynb", "pptx"] {
+            assert!(DOC_PANDOC_ONLY_EXTS.contains(&ext), ".{ext} must be a Pandoc-only extension");
+            assert!(!DOC_NATIVE_EXTS.contains(&ext), ".{ext} must not be native");
+            assert_eq!(
+                family_for_ext(ext),
+                Some(FormatFamily::Document),
+                ".{ext} must be in the Document family"
+            );
+            // Without Pandoc only ZIP remains; with Pandoc the Pandoc-only targets appear
+            // (minus the source's own format).
+            let sans = outputs(&[format!("probe.{ext}")], &native);
+            assert!(sans.iter().all(|o| o == "ZIP"), ".{ext} without Pandoc must offer only ZIP, got {sans:?}");
+        }
 
         let txt_native = outputs(&["note.txt"], &native);
         assert!(txt_native.contains(&"PDF".to_string()));
@@ -913,7 +943,24 @@ mod tests {
         assert!(txt_pd.contains(&"FB2".to_string()));
         assert!(txt_pd.contains(&"RST".to_string()));
         assert!(txt_pd.contains(&"ZIP".to_string()));
-        assert_eq!(txt_pd.len(), 14);
+        // 14 direct targets (PDF, DOCX, MD, HTML, TXT, RTF, ODT, PNG, JPG, WEBP, HEIC, EPUB,
+        // FB2, RST) + 6 Pandoc-only targets, minus TXT itself (the source format), plus ZIP.
+        // = 13 + 6 + 1 = 20.
+        for needed in ["ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX"] {
+            assert!(txt_pd.contains(&needed.to_string()), "TXT with Pandoc missing {needed}: {txt_pd:?}");
+        }
+        assert_eq!(txt_pd.len(), 20);
+
+        // A Pandoc-only source offers the full document matrix minus its own format.
+        let tex_pd = outputs(&["paper.tex"], &with_pd);
+        for needed in [
+            "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "EPUB", "FB2", "RST",
+            "ADOC", "IPYNB", "ORG", "TYP", "PPTX",
+        ] {
+            assert!(tex_pd.contains(&needed.to_string()), "TEX with Pandoc missing {needed}: {tex_pd:?}");
+        }
+        assert!(!tex_pd.contains(&"TEX".to_string()), "TEX must not target itself: {tex_pd:?}");
+        assert_eq!(tex_pd.len(), 20);
 
         // Order formats preserves set membership
         let ordered = order_formats(&txt_pd, Some(FormatFamily::Document), None);
@@ -979,7 +1026,38 @@ mod tests {
         let pdf_out = outputs(&["doc.pdf"], &native);
         assert!(pdf_out.contains(&"OPTIMIZE_PDF".to_string()));
         assert!(pdf_out.contains(&"ZIP".to_string()));
-        assert_eq!(outputs(&["bundle.zip"], &native), vec!["UNZIP".to_string()]);
+        assert_eq!(
+            outputs(&["bundle.zip"], &native),
+            vec![
+                "UNZIP".to_string(),
+                "TAR".to_string(),
+                "TGZ".to_string(),
+                "GZ".to_string(),
+                "7Z".to_string()
+            ]
+        );
+        // Every archive source offers repacking to the other archive containers; the
+        // same-as-source token is already removed by `outputs()`. RAR/CBZ have no matching
+        // token, so they offer all five.
+        for ext in ["tar", "tgz", "gz", "7z"] {
+            let out = outputs(&[&format!("bundle.{ext}")], &native);
+            assert!(out.contains(&"UNZIP".to_string()), "{ext}: {out:?}");
+            assert!(
+                !out.contains(&canonical_format_for_ext(ext)),
+                "{ext} must not offer itself: {out:?}"
+            );
+            for target in ["ZIP", "TAR", "TGZ", "GZ", "7Z"] {
+                if target != canonical_format_for_ext(ext) {
+                    assert!(out.contains(&target.to_string()), "{ext} missing {target}: {out:?}");
+                }
+            }
+        }
+        for ext in ["rar", "cbz"] {
+            let out = outputs(&[&format!("bundle.{ext}")], &native);
+            for target in ["UNZIP", "ZIP", "TAR", "TGZ", "GZ", "7Z"] {
+                assert!(out.contains(&target.to_string()), "{ext} missing {target}: {out:?}");
+            }
+        }
         assert_eq!(
             batch_actions(&["a.zip", "b.zip"]),
             vec!["ZIP".to_string()]
@@ -1021,9 +1099,32 @@ mod tests {
                 on.contains(&"TRANSCRIBE".to_string()),
                 "{file} misses TRANSCRIBE with whisper: {on:?}"
             );
-            let mut base = on.clone();
-            base.retain(|f| f != "TRANSCRIBE");
-            assert_eq!(base, off, "{file} changed its other targets");
+            let is_audio = crate::core::policy::AUDIO_ALL_EXTS.contains(&ext);
+            if is_audio {
+                // Audio also gains whisper-generated SRT/VTT, and nothing else changes.
+                assert!(!off.contains(&"SRT".to_string()), "{file} offers SRT without whisper: {off:?}");
+                assert!(!off.contains(&"VTT".to_string()), "{file} offers VTT without whisper: {off:?}");
+                assert!(on.contains(&"SRT".to_string()), "{file} misses SRT with whisper: {on:?}");
+                assert!(on.contains(&"VTT".to_string()), "{file} misses VTT with whisper: {on:?}");
+                let mut base = on.clone();
+                base.retain(|f| f != "TRANSCRIBE" && f != "SRT" && f != "VTT");
+                assert_eq!(base, off, "{file} changed its other targets");
+            } else {
+                let mut base = on.clone();
+                base.retain(|f| f != "TRANSCRIBE");
+                assert_eq!(base, off, "{file} changed its other targets");
+            }
+        }
+
+        // Every gap-listed audio extension offers SRT and VTT with whisper, and neither without it.
+        for ext in ["aac", "flac", "m4a", "mp3", "ogg", "opus", "wav"] {
+            let file = format!("clip.{ext}");
+            let off = outputs(&[file.as_str()], &without);
+            let on = outputs(&[file.as_str()], &with);
+            assert!(on.contains(&"SRT".to_string()), "{file} misses SRT with whisper: {on:?}");
+            assert!(on.contains(&"VTT".to_string()), "{file} misses VTT with whisper: {on:?}");
+            assert!(!off.contains(&"SRT".to_string()), "{file} offers SRT without whisper: {off:?}");
+            assert!(!off.contains(&"VTT".to_string()), "{file} offers VTT without whisper: {off:?}");
         }
 
         for ext in ["png", "jpg", "txt", "docx", "pdf", "json", "zip"] {

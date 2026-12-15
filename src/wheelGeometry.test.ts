@@ -287,7 +287,7 @@ describe("router and IPC policy/escaping helpers", () => {
 
     const singleZip = inspectFilesLocally(["/tmp/bundle.zip"]);
     expect(singleZip.family).toBe("archive");
-    expect(singleZip.compatibleFormats).toEqual(["UNZIP"]);
+    expect(singleZip.compatibleFormats).toEqual(["UNZIP", "TAR", "TGZ", "GZ", "7Z"]);
     expect(singleZip.batchActions).toEqual([]);
 
     const singleOther = inspectFilesLocally(["/tmp/notes.bin"]);

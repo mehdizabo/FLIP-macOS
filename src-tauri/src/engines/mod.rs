@@ -3,6 +3,7 @@ pub mod bridge;
 pub mod create_new;
 pub mod data;
 pub mod document;
+pub mod geo;
 pub mod image;
 pub mod image_tools;
 pub mod media;
@@ -15,7 +16,7 @@ use crate::core::logging::log_event;
 use crate::core::naming::format_extension;
 use crate::core::policy::{
     batch_actions, ext_lower, is_media_ext, outputs, validate_container, validate_input_files,
-    EngineCapabilities, ARCHIVE_EXTS, IMAGE_EXTS,
+    EngineCapabilities, ARCHIVE_EXTS, GEO_EXTS, IMAGE_EXTS,
 };
 use crate::core::preferences::{expand_tilde_path, AppPreferences};
 use crate::core::staging::JobStaging;
@@ -620,6 +621,40 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
+        "TAR" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 512];
+            let n = f.read(&mut hdr)?;
+            // ustar magic at offset 257 (GNU tar writes "ustar " there too).
+            if n < 265 || (&hdr[257..263] != b"ustar\0" && &hdr[257..263] != b"ustar ") {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid TAR ustar magic".to_string(),
+                ));
+            }
+        }
+        "TGZ" | "GZ" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 2];
+            let n = f.read(&mut hdr)?;
+            if n < 2 || hdr != [0x1F, 0x8B] {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    format!("Invalid {fmt} gzip header"),
+                ));
+            }
+        }
+        "7Z" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 6];
+            let n = f.read(&mut hdr)?;
+            if n < 6 || hdr != [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C] {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid 7z signature".to_string(),
+                ));
+            }
+        }
         "SRT" | "VTT" | "ASS" => {
             let raw = fs::read_to_string(path).map_err(|e| {
                 EngineError::ValidationFailed(
@@ -958,10 +993,18 @@ pub fn convert_files_with_options(
     let caps = tools.capabilities();
     let mut results = Vec::new();
 
-    // Handle batch-wide formats first (COMBINE_PDF / ANIMATE_GIF / MERGE_PDF / ZIP)
+    // Handle batch-wide formats first (COMBINE_PDF / ANIMATE_GIF / MERGE_PDF / ZIP).
+    // A lone archive asked for ZIP is a per-file repack (tar -> ZIP), not a batch zip of
+    // the archive file itself, so it stays on the per-file path below.
+    let single_archive_zip_repack =
+        validated.len() == 1 && ARCHIVE_EXTS.contains(&ext_lower(&validated[0]).as_str());
     let mut per_file_formats = Vec::new();
     for fmt in &distinct_formats {
-        if fmt == "COMBINE_PDF" || fmt == "ANIMATE_GIF" || fmt == "MERGE_PDF" || fmt == "ZIP" {
+        if fmt == "COMBINE_PDF"
+            || fmt == "ANIMATE_GIF"
+            || fmt == "MERGE_PDF"
+            || (fmt == "ZIP" && !single_archive_zip_repack)
+        {
             if cancel.load(Ordering::Relaxed) {
                 return Err(EngineError::Cancelled);
             }
@@ -1254,8 +1297,11 @@ fn convert_raw_text_unit(
 }
 
 /// Transcribes one audio or video file; every tool arrives from `DetectedTools`, nothing is searched.
+/// `format` is the output token: `TRANSCRIBE` writes plain text, while `SRT`/`VTT` (audio sources
+/// only, routed here by `convert_standard_unit`) write whisper's timed subtitle cues.
 fn convert_transcribe_unit(
     source: &Path,
+    format: &str,
     staging: &JobStaging,
     tools: &DetectedTools,
     cancel: &Arc<AtomicBool>,
@@ -1279,13 +1325,26 @@ fn convert_transcribe_unit(
         )
     })?;
 
-    let out = staging.staged_path(&format!("output.{}", format_extension("TRANSCRIBE")));
+    let out = staging.staged_path(&format!("output.{}", format_extension(format)));
     let engine_tools = transcribe::TranscribeTools {
         whisper_cli,
         model,
         ffmpeg,
     };
-    transcribe::transcribe(source, &out, &engine_tools, staging.dir(), cancel, unit_progress)?;
+    let transcribe_fmt = match format {
+        "SRT" => transcribe::TranscribeFormat::Srt,
+        "VTT" => transcribe::TranscribeFormat::Vtt,
+        _ => transcribe::TranscribeFormat::Txt,
+    };
+    transcribe::transcribe_format(
+        source,
+        &out,
+        &engine_tools,
+        staging.dir(),
+        cancel,
+        unit_progress,
+        transcribe_fmt,
+    )?;
     Ok(vec![out])
 }
 
@@ -1341,7 +1400,7 @@ fn convert_standard_unit(
             )
         {
             if format == "TRANSCRIBE" {
-                return convert_transcribe_unit(source, staging, tools, cancel, unit_progress);
+                return convert_transcribe_unit(source, format, staging, tools, cancel, unit_progress);
             }
             let out = staging.staged_path(&format!("output.{}", format_extension(format)));
             media::convert(source, format, &out, tools, cancel, unit_progress)?;
@@ -1407,10 +1466,14 @@ fn convert_standard_unit(
         media::convert(source, format, &out, tools, cancel, unit_progress)?;
         Ok(vec![out])
     } else if is_media_ext(ext) {
-        if format == "TRANSCRIBE" {
+        // Audio sources get SRT/VTT from whisper (there is no subtitle track to extract);
+        // video sources keep extracting their embedded subtitle track via FFmpeg.
+        let audio_whisper_subs = crate::core::policy::AUDIO_ALL_EXTS.contains(&ext)
+            && matches!(format, "SRT" | "VTT");
+        if format == "TRANSCRIBE" || audio_whisper_subs {
             // The whole job holds the global conversion gate, so a long transcription blocks other
             // conversions until it finishes. That is intentional: one external tool at a time.
-            return convert_transcribe_unit(source, staging, tools, cancel, unit_progress);
+            return convert_transcribe_unit(source, format, staging, tools, cancel, unit_progress);
         }
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
         media::convert(source, format, &out, tools, cancel, unit_progress)?;
@@ -1424,9 +1487,20 @@ fn convert_standard_unit(
         pdf::convert(source, format, staging.dir(), prefs, tools, cancel, unit_progress)
     } else if ARCHIVE_EXTS.contains(&ext) {
         unit_progress(35);
-        let extract_dir = staging.staged_path("extracted");
-        archive::extract_archive(source, &extract_dir, cancel)?;
-        Ok(vec![extract_dir])
+        if format == "UNZIP" {
+            let extract_dir = staging.staged_path("extracted");
+            archive::extract_archive(source, &extract_dir, cancel)?;
+            Ok(vec![extract_dir])
+        } else {
+            let out = staging.staged_path(&format!("output.{}", format_extension(format)));
+            archive::repack_archive(source, format, &out, staging.dir(), cancel)?;
+            Ok(vec![out])
+        }
+    } else if GEO_EXTS.contains(&ext) {
+        unit_progress(40);
+        let out = staging.staged_path(&format!("output.{}", format_extension(format)));
+        geo::convert(source, format, &out)?;
+        Ok(vec![out])
     } else {
         // Text documents reach PDF/A through an intermediate PDF; the sub-folder keeps the
         // intermediate PDF from colliding with the PDF/A output name inside the staging dir.
@@ -1589,6 +1663,40 @@ mod tests {
                 "{fmt}: a junk file must fail the output check"
             );
         }
+    }
+
+    #[test]
+    fn archive_repack_outputs_are_checked_by_their_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let junk = dir.path().join("junk.bin");
+        std::fs::write(&junk, b"this is not an archive at all, just text padding padding padding").unwrap();
+        for fmt in ["TAR", "TGZ", "GZ", "7Z"] {
+            assert!(
+                validate_output(&junk, fmt).is_err(),
+                "{fmt}: a junk file must fail the output check"
+            );
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let src = dir.path().join("payload.txt");
+        std::fs::write(&src, b"payload").unwrap();
+
+        let tar = dir.path().join("payload.tar");
+        archive::tar_files(std::slice::from_ref(&src), &tar, &cancel).unwrap();
+        assert!(validate_output(&tar, "TAR").is_ok());
+
+        let tgz = dir.path().join("payload.tgz");
+        archive::tgz_files(std::slice::from_ref(&src), &tgz, &cancel).unwrap();
+        assert!(validate_output(&tgz, "TGZ").is_ok());
+
+        let gz = dir.path().join("payload.txt.gz");
+        archive::gz_file(std::slice::from_ref(&src), &gz, &cancel).unwrap();
+        assert!(validate_output(&gz, "GZ").is_ok());
+
+        let sevenz = dir.path().join("payload.7z");
+        sevenz_rust::compress_to_path(&src, &sevenz).unwrap();
+        assert!(validate_output(&sevenz, "7Z").is_ok());
+        assert!(validate_output(&tar, "ZIP").is_err(), "a tar must not pass as ZIP");
     }
 
     #[test]

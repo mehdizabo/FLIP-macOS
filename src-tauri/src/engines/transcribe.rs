@@ -1,7 +1,7 @@
 //! Local speech-to-text: ffmpeg decodes to 16 kHz mono WAV, `whisper-cli` writes the transcript.
 //!
 //! The engine is pure: the tools and the model arrive as explicit paths and nothing is searched or
-//! read from the environment. The whisper.cpp flags in `whisper_args` follow upstream's documented
+//! read from the environment. The whisper.cpp flags in `whisper_args_format` follow upstream's documented
 //! command line, but they have never been run against a real binary in this repository (it is not
 //! installed on the build machine), so they are kept in that single function to be corrected easily.
 
@@ -48,6 +48,34 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// that, so such files are refused before whisper-cli runs.
 const SILENCE_PEAK_DB: f64 = -50.0;
 
+/// Output shape of a whisper run. `Tx` is the existing plain-text transcript; the subtitle
+/// shapes keep whisper's cue timings verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranscribeFormat {
+    Txt,
+    Srt,
+    Vtt,
+}
+
+impl TranscribeFormat {
+    /// File extension (and whisper.cpp `-o…` flag suffix) for this shape.
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Txt => "txt",
+            Self::Srt => "srt",
+            Self::Vtt => "vtt",
+        }
+    }
+
+    fn whisper_flag(self) -> &'static str {
+        match self {
+            Self::Txt => "-otxt",
+            Self::Srt => "-osrt",
+            Self::Vtt => "-ovtt",
+        }
+    }
+}
+
 /// Decode `source` with ffmpeg, run whisper-cli, write the transcript to `out_txt`. Errors: `EngineError`.
 pub fn transcribe(
     source: &Path,
@@ -57,10 +85,32 @@ pub fn transcribe(
     cancel: &Arc<AtomicBool>,
     unit_progress: &dyn Fn(u8),
 ) -> Result<(), EngineError> {
+    transcribe_format(
+        source,
+        out_txt,
+        tools,
+        work_dir,
+        cancel,
+        unit_progress,
+        TranscribeFormat::Txt,
+    )
+}
+
+/// Like [`transcribe`], but asks whisper-cli for `fmt` (`-otxt`/`-osrt`/`-ovtt`) and writes that
+/// shape to `out_path`. Subtitle shapes keep their cue timings instead of the plain-text cleanup.
+pub fn transcribe_format(
+    source: &Path,
+    out_path: &Path,
+    tools: &TranscribeTools<'_>,
+    work_dir: &Path,
+    cancel: &Arc<AtomicBool>,
+    unit_progress: &dyn Fn(u8),
+    fmt: TranscribeFormat,
+) -> Result<(), EngineError> {
     let wav = work_dir.join("transcribe-input.wav");
     let out_prefix = work_dir.join("transcript");
-    let transcript_file = work_dir.join("transcript.txt");
-    let out_existed = out_txt.exists();
+    let transcript_file = work_dir.join(format!("transcript.{}", fmt.extension()));
+    let out_existed = out_path.exists();
 
     // A stale transcript from an earlier run must never be mistaken for this run's output.
     let _ = std::fs::remove_file(&wav);
@@ -73,7 +123,7 @@ pub fn transcribe(
                 "No speech was recognised in this file. Nothing was written.".to_string(),
             ));
         }
-        run_whisper(&out_prefix, &wav, tools, cancel, unit_progress)?;
+        run_whisper(&out_prefix, &wav, tools, fmt, cancel, unit_progress)?;
 
         let raw = std::fs::read_to_string(&transcript_file).map_err(|e| {
             EngineError::ConversionFailed(format!(
@@ -81,16 +131,36 @@ pub fn transcribe(
                 transcript_file.display()
             ))
         })?;
-        let text = clean_transcript(&raw);
+        let (text, empty_msg) = match fmt {
+            TranscribeFormat::Txt => (
+                clean_transcript(&raw),
+                "No speech was recognised in this file. Nothing was written.".to_string(),
+            ),
+            TranscribeFormat::Srt | TranscribeFormat::Vtt => (clean_subtitle(&raw), {
+                "No speech was recognised in this file. Nothing was written.".to_string()
+            }),
+        };
         if text.is_empty() {
+            return Err(EngineError::ConversionFailed(empty_msg));
+        }
+        if matches!(fmt, TranscribeFormat::Srt) && !text.contains("-->") {
+            return Err(EngineError::ConversionFailed(
+                "No speech was recognised in this file. Nothing was written.".to_string(),
+            ));
+        }
+        if matches!(fmt, TranscribeFormat::Vtt)
+            && !(text.starts_with("WEBVTT") || text.contains("-->"))
+        {
             return Err(EngineError::ConversionFailed(
                 "No speech was recognised in this file. Nothing was written.".to_string(),
             ));
         }
 
         let mut output = text;
-        output.push('\n');
-        std::fs::write(out_txt, output.as_bytes())?;
+        if !output.ends_with('\n') {
+            output.push('\n');
+        }
+        std::fs::write(out_path, output.as_bytes())?;
         unit_progress(100);
         Ok(())
     })();
@@ -98,7 +168,7 @@ pub fn transcribe(
     let _ = std::fs::remove_file(&wav);
     let _ = std::fs::remove_file(&transcript_file);
     if result.is_err() && !out_existed {
-        let _ = std::fs::remove_file(out_txt);
+        let _ = std::fs::remove_file(out_path);
     }
     result
 }
@@ -182,7 +252,12 @@ fn ffmpeg_error(err: BridgeError) -> EngineError {
 }
 
 /// The whisper.cpp command line, kept in one place so the flags can be corrected together.
-fn whisper_args(model: &Path, wav: &Path, out_prefix: &Path) -> Vec<String> {
+fn whisper_args_format(
+    model: &Path,
+    wav: &Path,
+    out_prefix: &Path,
+    fmt: TranscribeFormat,
+) -> Vec<String> {
     vec![
         "-m".to_string(),
         model.to_string_lossy().into_owned(),
@@ -190,7 +265,7 @@ fn whisper_args(model: &Path, wav: &Path, out_prefix: &Path) -> Vec<String> {
         wav.to_string_lossy().into_owned(),
         "-l".to_string(),
         "auto".to_string(),
-        "-otxt".to_string(),
+        fmt.whisper_flag().to_string(),
         "-of".to_string(),
         out_prefix.to_string_lossy().into_owned(),
         // `-pp` makes whisper.cpp print its `progress = NN%` lines.
@@ -202,10 +277,11 @@ fn run_whisper(
     out_prefix: &Path,
     wav: &Path,
     tools: &TranscribeTools<'_>,
+    fmt: TranscribeFormat,
     cancel: &Arc<AtomicBool>,
     unit_progress: &dyn Fn(u8),
 ) -> Result<(), EngineError> {
-    let args = whisper_args(tools.model, wav, out_prefix);
+    let args = whisper_args_format(tools.model, wav, out_prefix, fmt);
     let mut child = Command::new(tools.whisper_cli)
         .args(&args)
         .stdin(Stdio::null())
@@ -341,6 +417,49 @@ fn clean_transcript(raw: &str) -> String {
         .to_string()
 }
 
+/// Trimmed subtitle text: drops placeholder-only cues but keeps cue numbers and `-->` timings.
+/// An all-placeholder subtitle collapses to empty so the caller reports "no speech" instead of
+/// writing a cue file with nothing in it.
+fn clean_subtitle(raw: &str) -> String {
+    // Split into cues on blank-line boundaries, keeping each cue's lines intact.
+    let mut cues: Vec<Vec<&str>> = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                cues.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        cues.push(current);
+    }
+
+    let kept: Vec<String> = cues
+        .into_iter()
+        .filter(|cue| {
+            // The cue's text is every line that is not a cue number nor a timing line.
+            let text_lines: Vec<&str> = cue
+                .iter()
+                .copied()
+                .filter(|l| {
+                    let t = l.trim();
+                    !t.is_empty() && !t.contains("-->") && t.parse::<u64>().is_err()
+                })
+                .collect();
+            !text_lines.is_empty()
+                && text_lines
+                    .iter()
+                    .any(|t| !is_placeholder_line(t.trim()))
+        })
+        .map(|cue| cue.join("\n"))
+        .collect();
+
+    kept.join("\n\n").trim().to_string()
+}
+
 fn is_placeholder_line(line: &str) -> bool {
     line.len() > 2
         && ((line.starts_with('[') && line.ends_with(']'))
@@ -393,6 +512,30 @@ mod tests {
         format!(
             "#!/bin/sh\nprefix=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -of) prefix=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncat '{}' > \"$prefix.txt\"\n",
             content_file.display()
+        )
+    }
+
+    /// Fake whisper that honours the `-o…` flag: writes `$prefix.<ext>` from the content file
+    /// named for that extension. Args are logged when `args_log` is given.
+    fn fake_whisper_format(
+        dir: &Path,
+        stem: &str,
+        ext: &str,
+        content: &str,
+        args_log: Option<&Path>,
+    ) -> PathBuf {
+        let content_path = dir.join(format!("{stem}-content.{ext}"));
+        fs::write(&content_path, content).unwrap();
+        let log = args_log
+            .map(|p| format!("printf '%s\\n' \"$@\" >> '{}'\n", p.display()))
+            .unwrap_or_default();
+        fake_tool(
+            dir,
+            &format!("whisper-fake-{stem}"),
+            &format!(
+                "#!/bin/sh\n{log}prefix=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -of) prefix=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\ncat '{}' > \"$prefix.{ext}\"\n",
+                content_path.display()
+            ),
         )
     }
 
@@ -692,7 +835,7 @@ printf 'Testo.\n' > "$prefix.txt"
         let model = Path::new("/models/ggml-small.bin");
         let wav = Path::new("/work/transcribe-input.wav");
         let prefix = Path::new("/work/transcript");
-        let args = whisper_args(model, wav, prefix);
+        let args = whisper_args_format(model, wav, prefix, TranscribeFormat::Txt);
 
         let model_s = model.to_string_lossy().into_owned();
         let wav_s = wav.to_string_lossy().into_owned();
@@ -763,5 +906,95 @@ printf 'Testo.\n' > "$prefix.txt"
         assert_eq!(parse_max_volume("max_volume: -inf dB"), Some(f64::NEG_INFINITY));
         assert_eq!(parse_max_volume("no report here"), None);
         assert_eq!(parse_max_volume("max_volume: loud dB"), None);
+    }
+
+    #[test]
+    fn transcribe_format_srt_writes_timed_cues_and_cleans_up() {
+        let e = env();
+        let root = e.work.parent().unwrap().to_path_buf();
+        let args_log = root.join("whisper-args-srt.txt");
+        let ffmpeg = fake_tool(&e.bin, "ffmpeg", &fake_ffmpeg(None));
+        let srt_body = "1\n00:00:00,000 --> 00:00:01,500\nCiao, mondo.\n\n2\n00:00:01,500 --> 00:00:03,000\nSecondo cue.\n";
+        let whisper = fake_whisper_format(&root, "srt", "srt", srt_body, Some(&args_log));
+        let out = e.work.parent().unwrap().join("audio.srt");
+        let tools = TranscribeTools {
+            whisper_cli: &whisper,
+            model: &e.model,
+            ffmpeg: &ffmpeg,
+        };
+        transcribe_format(&e.source, &out, &tools, &e.work, &no_cancel(), &|_| {}, TranscribeFormat::Srt).unwrap();
+
+        let written = fs::read_to_string(&out).unwrap();
+        assert!(written.contains("-->"), "timings must survive: {written}");
+        assert!(written.contains("Ciao, mondo."), "{written}");
+        assert!(written.contains("Secondo cue."), "{written}");
+        assert!(written.ends_with('\n'));
+        assert!(!e.work.join("transcript.srt").exists());
+        assert!(!e.work.join("transcribe-input.wav").exists());
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(logged.lines().any(|l| l == "-osrt"), "expected -osrt in: {logged}");
+    }
+
+    #[test]
+    fn transcribe_format_vtt_writes_webvtt_and_cleans_up() {
+        let e = env();
+        let root = e.work.parent().unwrap().to_path_buf();
+        let args_log = root.join("whisper-args-vtt.txt");
+        let ffmpeg = fake_tool(&e.bin, "ffmpeg", &fake_ffmpeg(None));
+        let vtt_body = "WEBVTT\n\n00:00.000 --> 00:01.500\nHello world.\n";
+        let whisper = fake_whisper_format(&root, "vtt", "vtt", vtt_body, Some(&args_log));
+        let out = e.work.parent().unwrap().join("audio.vtt");
+        let tools = TranscribeTools {
+            whisper_cli: &whisper,
+            model: &e.model,
+            ffmpeg: &ffmpeg,
+        };
+        transcribe_format(&e.source, &out, &tools, &e.work, &no_cancel(), &|_| {}, TranscribeFormat::Vtt).unwrap();
+
+        let written = fs::read_to_string(&out).unwrap();
+        assert!(written.starts_with("WEBVTT"), "{written}");
+        assert!(written.contains("-->"), "{written}");
+        assert!(written.contains("Hello world."), "{written}");
+        assert!(!e.work.join("transcript.vtt").exists());
+        let logged = fs::read_to_string(&args_log).unwrap();
+        assert!(logged.lines().any(|l| l == "-ovtt"), "expected -ovtt in: {logged}");
+    }
+
+    #[test]
+    fn transcribe_format_srt_rejects_placeholder_only_cues() {
+        let e = env();
+        let root = e.work.parent().unwrap().to_path_buf();
+        let ffmpeg = fake_tool(&e.bin, "ffmpeg", &fake_ffmpeg(None));
+        let body = "1\n00:00:00,000 --> 00:00:01,000\n[BLANK_AUDIO]\n";
+        let whisper = fake_whisper_format(&root, "blank-srt", "srt", body, None);
+        let out = e.work.parent().unwrap().join("audio.srt");
+        let tools = TranscribeTools {
+            whisper_cli: &whisper,
+            model: &e.model,
+            ffmpeg: &ffmpeg,
+        };
+        let err = transcribe_format(&e.source, &out, &tools, &e.work, &no_cancel(), &|_| {}, TranscribeFormat::Srt)
+            .expect_err("placeholder-only srt fails");
+        assert!(err.to_string().contains("No speech was recognised"), "{err}");
+        assert!(!out.exists());
+        assert!(!e.work.join("transcript.srt").exists());
+    }
+
+    #[test]
+    fn whisper_args_format_uses_per_format_flags() {
+        let model = Path::new("/models/ggml-small.bin");
+        let wav = Path::new("/work/transcribe-input.wav");
+        let prefix = Path::new("/work/transcript");
+        for (fmt, flag) in [
+            (TranscribeFormat::Txt, "-otxt"),
+            (TranscribeFormat::Srt, "-osrt"),
+            (TranscribeFormat::Vtt, "-ovtt"),
+        ] {
+            let args = whisper_args_format(model, wav, prefix, fmt);
+            assert!(args.iter().any(|a| a == flag), "{fmt:?} missing {flag}: {args:?}");
+        }
+        // The txt format stays on -otxt for the existing txt path.
+        let base = whisper_args_format(model, wav, prefix, TranscribeFormat::Txt);
+        assert!(base.iter().any(|a| a == "-otxt"));
     }
 }
