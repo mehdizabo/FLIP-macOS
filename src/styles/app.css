@@ -505,6 +505,15 @@ html[data-route="settings"][data-tauri="1"] .settings-sidebar {
   line-height: 1.42;
 }
 
+.setting-inline-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
 .setting-desc code,
 .settings-group-footer code,
 .card-subtitle code {

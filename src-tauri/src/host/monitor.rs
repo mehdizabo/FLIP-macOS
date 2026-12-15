@@ -230,6 +230,35 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
                 }
             });
         }
+        "trigger_hold_wheel" => {
+            if state.is_converting.load(Ordering::Relaxed) {
+                return;
+            }
+            let x = val.get("x").and_then(|v| v.as_f64());
+            let y = val.get("y").and_then(|v| v.as_f64());
+            let screen = parse_screen(&val);
+            let app_h = app.clone();
+            let state_arc = Arc::clone(state);
+            std::thread::spawn(move || {
+                let prefs = state_arc.prefs.lock().map(|g| g.clone()).unwrap_or_default();
+                let (selected, folder) = query_finder_context_or_fallback(&prefs);
+                if selected.is_empty() {
+                    resync_monitor_wheel_state(&state_arc);
+                    return;
+                }
+                let _ = present_wheel_at(
+                    &app_h,
+                    &state_arc,
+                    "convert",
+                    selected,
+                    false,
+                    Some(folder),
+                    x,
+                    y,
+                    screen.as_ref(),
+                );
+            });
+        }
         "trigger_idle_wheel" => {
             if state.is_converting.load(Ordering::Relaxed) {
                 return;

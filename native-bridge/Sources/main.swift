@@ -282,6 +282,19 @@ func runCLI() {
         writeJSON(res)
         if (res["ok"] as? Bool) != true { exit(1) }
 
+    case "trash":
+        let paths = Array(args.dropFirst())
+        guard !paths.isEmpty else { failExit("trash <path>...") }
+        writeJSON(FinderBridge.trashFiles(paths))
+
+    case "restore-from-trash":
+        guard args.count >= 2 else { failExit("restore-from-trash <json-items>") }
+        guard let data = args[1].data(using: .utf8),
+              let items = try? JSONSerialization.jsonObject(with: data) as? [[String: String]] else {
+            failExit("restore-from-trash: invalid JSON (expected array of {trashed, original})")
+        }
+        writeJSON(FinderBridge.restoreFromTrash(items))
+
     default:
         printUsage()
         failExit("Unknown command: \(cmd)")

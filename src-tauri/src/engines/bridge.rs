@@ -578,6 +578,26 @@ pub fn notify(title: &str, body: &str, reveal_path: Option<&Path>) -> Result<Val
     run_bridge_json(&args, 8, None)
 }
 
+/// Moves files to the user's Trash. Returns the JSON payload with `trashed` paths.
+pub fn trash_paths(paths: &[String]) -> Result<Value, BridgeError> {
+    let mut args = vec!["trash".to_string()];
+    args.extend(paths.iter().cloned());
+    run_bridge_json(&args, 15, None)
+}
+
+/// Restores files from the Trash. `items` must be JSON objects with `trashed`/`original` keys.
+pub fn restore_from_trash(items: &serde_json::Value) -> Result<Value, BridgeError> {
+    let payload = items.to_string();
+    run_bridge_json(
+        &[
+            "restore-from-trash".to_string(),
+            payload,
+        ],
+        15,
+        None,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

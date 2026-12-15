@@ -521,4 +521,53 @@ enum FinderBridge {
             "revealPath": effectiveReveal as Any? ?? NSNull()
         ]
     }
+
+    /// Moves the given files to the user's Trash (Finder "recoverable" delete).
+    /// Returns the paths that were actually moved, so the caller can restore them with
+    /// `restore-from-trash`.
+    static func trashFiles(_ paths: [String]) -> [String: Any] {
+        var trashed: [String] = []
+        var failed: [[String: String]] = []
+        for path in paths {
+            let url = URL(fileURLWithPath: path)
+            var resultingURL: NSURL?
+            do {
+                try FileManager.default.trashItem(at: url, resultingItemURL: &resultingURL)
+                trashed.append(resultingURL?.path ?? path)
+            } catch {
+                failed.append(["path": path, "error": error.localizedDescription])
+            }
+        }
+        return [
+            "ok": failed.isEmpty,
+            "trashed": trashed,
+            "failed": failed
+        ]
+    }
+
+    /// Moves a file back from the Trash to its original location (used by Undo).
+    static func restoreFromTrash(_ items: [[String: String]]) -> [String: Any] {
+        var restored = 0
+        var failed: [[String: String]] = []
+        for item in items {
+            guard let trashed = item["trashed"], let original = item["original"] else { continue }
+            let src = URL(fileURLWithPath: trashed)
+            let dst = URL(fileURLWithPath: original)
+            do {
+                try FileManager.default.createDirectory(
+                    at: dst.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                if FileManager.default.fileExists(atPath: original) {
+                    failed.append(["path": original, "error": "destination exists"])
+                    continue
+                }
+                try FileManager.default.moveItem(at: src, to: dst)
+                restored += 1
+            } catch {
+                failed.append(["path": original, "error": error.localizedDescription])
+            }
+        }
+        return ["ok": failed.isEmpty, "restored": restored, "failed": failed]
+    }
 }

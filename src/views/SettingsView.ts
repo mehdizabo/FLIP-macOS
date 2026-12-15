@@ -58,7 +58,8 @@ type SettingsTab =
   | "formats"
   | "newfile"
   | "engines"
-  | "about";
+  | "about"
+  | "automation";
 
 const SETTINGS_TABS: SettingsTab[] = [
   "general",
@@ -67,6 +68,7 @@ const SETTINGS_TABS: SettingsTab[] = [
   "newfile",
   "engines",
   "about",
+  "automation",
 ];
 
 const DRAG_PRESETS: Array<{ id: string; key: TranslationKey }> = [
@@ -141,6 +143,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <button type="button" class="nav-item" data-tab="newfile">${UI_ICONS.newFile}<span data-nav-label="newfile">${escapeHtml(t(lang(), "nav.newFile"))}</span></button>
           <button type="button" class="nav-item" data-tab="engines">${UI_ICONS.shield}<span data-nav-label="engines">${escapeHtml(t(lang(), "nav.engines"))}</span></button>
           <button type="button" class="nav-item" data-tab="about">${UI_ICONS.info}<span data-nav-label="about">${escapeHtml(t(lang(), "nav.about"))}</span></button>
+          <button type="button" class="nav-item" data-tab="automation">${UI_ICONS.sliders}<span data-nav-label="automation">${escapeHtml(t(lang(), "nav.automation"))}</span></button>
         </nav>
         <div class="sidebar-footer">
           <button type="button" class="sidebar-action-btn" id="nav-open-batch">${UI_ICONS.convert}<span id="nav-batch-label">${escapeHtml(t(lang(), "nav.batchConverter"))}</span></button>
@@ -184,6 +187,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
       newfile: "nav.newFile",
       engines: "nav.engines",
       about: "nav.about",
+      automation: "nav.automation",
     };
     for (const tab of Object.keys(navMap) as SettingsTab[]) {
       const span = navEl.querySelector<HTMLElement>(`[data-nav-label="${tab}"]`);
@@ -268,6 +272,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
       newfile: t(l, "settings.title.newfile"),
       engines: t(l, "settings.title.engines"),
       about: t(l, "settings.title.about"),
+      automation: t(l, "settings.title.automation"),
     };
 
     const sameTab = lastRenderedTab === activeTab;
@@ -297,6 +302,9 @@ export function mountSettingsView(root: HTMLElement): () => void {
         break;
       case "about":
         bodyHtml = renderAboutTab();
+        break;
+      case "automation":
+        bodyHtml = renderAutomationTab();
         break;
     }
 
@@ -563,6 +571,123 @@ export function mountSettingsView(root: HTMLElement): () => void {
               <option value="3" ${mouseVal === "3" ? "selected" : ""}>${escapeHtml(t(l, "settings.shortcuts.mouseBtn3"))}</option>
               <option value="4" ${mouseVal === "4" ? "selected" : ""}>${escapeHtml(t(l, "settings.shortcuts.mouseBtn4"))}</option>
             </select>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <div class="settings-section-header">
+          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.shortcuts.holdTitle"))}</h2>
+        </div>
+        <div class="settings-group">
+          <div class="setting-row">
+            <div class="setting-row-copy">
+              <div class="setting-label">${escapeHtml(t(l, "settings.shortcuts.holdLabel"))}</div>
+              <div class="setting-desc">${escapeHtml(t(l, "settings.shortcuts.holdSub"))}</div>
+            </div>
+            <label class="mac-switch">
+              <input type="checkbox" id="pref-holdToOpenEnabled" ${prefs.holdToOpenEnabled ? "checked" : ""} />
+              <span class="mac-switch-track"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div class="setting-row-copy">
+              <div class="setting-label">${escapeHtml(t(l, "settings.shortcuts.holdMsLabel"))}</div>
+            </div>
+            <select class="mac-select" id="pref-holdToOpenMs" aria-label="${escapeHtml(t(l, "settings.shortcuts.holdMsLabel"))}">
+              ${[1, 2, 3, 4, 5, 6, 8]
+                .map((sec) => {
+                  const ms = sec * 1000;
+                  return `<option value="${ms}" ${(prefs.holdToOpenMs ?? 3000) === ms ? "selected" : ""}>${sec}${escapeHtml(t(l, "settings.shortcuts.holdMsUnit"))}</option>`;
+                })
+                .join("")}
+            </select>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderAutomationTab(): string {
+    const l = lang();
+    const watchFolders = prefs.watchFolders ?? [];
+    const recipes = prefs.recipes ?? [];
+    const watchRows = watchFolders
+      .map(
+        (rule, i) => `
+        <div class="setting-row-block" data-watch-rule="${i}">
+          <div class="setting-row">
+            <div class="setting-row-copy">
+              <div class="setting-label">${escapeHtml(t(l, "settings.automation.watchFolder"))}</div>
+            </div>
+            <label class="mac-switch">
+              <input type="checkbox" data-watch-enabled="${i}" ${rule.enabled ? "checked" : ""} />
+              <span class="mac-switch-track"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <input class="mac-input" type="text" data-watch-folder="${i}" value="${escapeHtml(rule.folderPath)}" placeholder="/Users/you/Downloads" aria-label="${escapeHtml(t(l, "settings.automation.watchFolder"))}" />
+            <input class="mac-input" type="text" data-watch-target="${i}" value="${escapeHtml(rule.targetExtension)}" placeholder="webp" aria-label="${escapeHtml(t(l, "settings.automation.watchTarget"))}" />
+            <button type="button" class="btn btn-sm" data-watch-remove="${i}">${escapeHtml(t(l, "settings.automation.watchRemove"))}</button>
+          </div>
+          <div class="setting-row">
+            <input class="mac-input" type="text" data-watch-include="${i}" value="${escapeHtml(rule.includeExtensions.join(", "))}" placeholder="png, jpg" aria-label="${escapeHtml(t(l, "settings.automation.watchInclude"))}" />
+            <label class="setting-inline-check">
+              <input type="checkbox" data-watch-delete="${i}" ${rule.deleteSourceToTrash ? "checked" : ""} />
+              <span>${escapeHtml(t(l, "settings.automation.watchDeleteSource"))}</span>
+            </label>
+          </div>
+        </div>`,
+      )
+      .join("");
+    const recipeRows = recipes
+      .map(
+        (recipe, i) => `
+        <div class="setting-row-block" data-recipe="${i}">
+          <div class="setting-row">
+            <label class="mac-switch">
+              <input type="checkbox" data-recipe-enabled="${i}" ${recipe.enabled ? "checked" : ""} />
+              <span class="mac-switch-track"></span>
+            </label>
+            <input class="mac-input" type="text" data-recipe-name="${i}" value="${escapeHtml(recipe.name)}" placeholder="${escapeHtml(t(l, "settings.automation.recipeName"))}" aria-label="${escapeHtml(t(l, "settings.automation.recipeName"))}" />
+            <input class="mac-input" type="text" data-recipe-target="${i}" value="${escapeHtml(recipe.targetExtension)}" placeholder="jpg" aria-label="${escapeHtml(t(l, "settings.automation.recipeTarget"))}" />
+            <button type="button" class="btn btn-sm" data-recipe-remove="${i}">${escapeHtml(t(l, "settings.automation.recipeRemove"))}</button>
+          </div>
+          <div class="setting-row">
+            <input class="mac-input" type="number" min="0" data-recipe-maxdim="${i}" value="${recipe.maxDimensionPx}" aria-label="${escapeHtml(t(l, "settings.automation.recipeMaxDim"))}" title="${escapeHtml(t(l, "settings.automation.recipeMaxDim"))}" />
+            <input class="mac-input" type="number" min="0" max="100" data-recipe-quality="${i}" value="${recipe.quality}" aria-label="${escapeHtml(t(l, "settings.automation.recipeQuality"))}" title="${escapeHtml(t(l, "settings.automation.recipeQuality"))}" />
+            <input class="mac-input" type="number" min="0" step="0.1" data-recipe-maxmb="${i}" value="${recipe.targetMaxMegabytes}" aria-label="${escapeHtml(t(l, "settings.automation.recipeMaxMb"))}" title="${escapeHtml(t(l, "settings.automation.recipeMaxMb"))}" />
+            <label class="setting-inline-check">
+              <input type="checkbox" data-recipe-strip="${i}" ${recipe.stripMetadata ? "checked" : ""} />
+              <span>${escapeHtml(t(l, "settings.automation.recipeStrip"))}</span>
+            </label>
+          </div>
+        </div>`,
+      )
+      .join("");
+    return `
+      <section class="settings-section">
+        <div class="settings-section-header">
+          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.automation.watchTitle"))}</h2>
+        </div>
+        <div class="settings-group">
+          <div class="setting-row-block"><p class="setting-desc">${escapeHtml(t(l, "settings.automation.watchSub"))}</p></div>
+          ${watchRows || `<div class="setting-row-block"><p class="setting-desc">${escapeHtml(t(l, "settings.automation.watchEmpty"))}</p></div>`}
+          <div class="setting-row">
+            <button type="button" class="btn btn-sm" id="btn-add-watch-folder">${escapeHtml(t(l, "settings.automation.watchAdd"))}</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="settings-section">
+        <div class="settings-section-header">
+          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.automation.recipesTitle"))}</h2>
+        </div>
+        <div class="settings-group">
+          <div class="setting-row-block"><p class="setting-desc">${escapeHtml(t(l, "settings.automation.recipesSub"))}</p></div>
+          ${recipeRows || `<div class="setting-row-block"><p class="setting-desc">${escapeHtml(t(l, "settings.automation.recipesEmpty"))}</p></div>`}
+          <div class="setting-row">
+            <button type="button" class="btn btn-sm" id="btn-add-recipe">${escapeHtml(t(l, "settings.automation.recipeAdd"))}</button>
           </div>
         </div>
       </section>
@@ -1567,6 +1692,177 @@ export function mountSettingsView(root: HTMLElement): () => void {
       btn.addEventListener("click", () => {
         const item = recent[Number(btn.dataset.revealRecent!)];
         if (item) void revealInFinder([item.outputPath]);
+      });
+    });
+
+    // Hold-to-open (Shortcuts tab)
+    mainEl.querySelector<HTMLInputElement>("#pref-holdToOpenEnabled")?.addEventListener("change", (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      void persistPrefs((d) => {
+        d.holdToOpenEnabled = checked;
+      });
+    });
+    mainEl.querySelector<HTMLSelectElement>("#pref-holdToOpenMs")?.addEventListener("change", (e) => {
+      const ms = Number((e.target as HTMLSelectElement).value);
+      void persistPrefs((d) => {
+        d.holdToOpenMs = ms;
+      });
+    });
+
+    // Automation tab: watch folders
+    mainEl.querySelector<HTMLButtonElement>("#btn-add-watch-folder")?.addEventListener("click", () => {
+      const id = `wf-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      void persistPrefs((d) => {
+        const list = d.watchFolders ?? [];
+        list.push({ id, folderPath: "", enabled: true, includeExtensions: [], targetExtension: "", deleteSourceToTrash: false });
+        d.watchFolders = list;
+      }).then((ok) => {
+        if (ok && !disposed) renderMain();
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-watch-enabled]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.watchEnabled);
+        void persistPrefs((d) => {
+          if (d.watchFolders?.[i]) d.watchFolders[i].enabled = el.checked;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-watch-folder]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.watchFolder);
+        const v = el.value.trim();
+        void persistPrefs((d) => {
+          if (d.watchFolders?.[i]) d.watchFolders[i].folderPath = v;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-watch-target]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.watchTarget);
+        const v = el.value.trim().replace(/^\./, "").toLowerCase();
+        void persistPrefs((d) => {
+          if (d.watchFolders?.[i]) d.watchFolders[i].targetExtension = v;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-watch-include]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.watchInclude);
+        const list = el.value.split(",").map((s) => s.trim().replace(/^\./, "").toLowerCase()).filter(Boolean);
+        void persistPrefs((d) => {
+          if (d.watchFolders?.[i]) d.watchFolders[i].includeExtensions = list;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-watch-delete]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.watchDelete);
+        void persistPrefs((d) => {
+          if (d.watchFolders?.[i]) d.watchFolders[i].deleteSourceToTrash = el.checked;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLButtonElement>("[data-watch-remove]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const i = Number(el.dataset.watchRemove);
+        void persistPrefs((d) => {
+          d.watchFolders?.splice(i, 1);
+        }).then((ok) => {
+          if (ok && !disposed) renderMain();
+        });
+      });
+    });
+
+    // Automation tab: recipes
+    mainEl.querySelector<HTMLButtonElement>("#btn-add-recipe")?.addEventListener("click", () => {
+      const id = `rc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      void persistPrefs((d) => {
+        const list = d.recipes ?? [];
+        list.push({
+          id,
+          enabled: true,
+          name: "",
+          targetExtension: "",
+          maxDimensionPx: 0,
+          quality: 0,
+          stripMetadata: false,
+          targetMaxMegabytes: 0,
+        });
+        d.recipes = list;
+      }).then((ok) => {
+        if (ok && !disposed) renderMain();
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-recipe-enabled]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.recipeEnabled);
+        void persistPrefs((d) => {
+          if (d.recipes?.[i]) d.recipes[i].enabled = el.checked;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-recipe-name]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.recipeName);
+        const v = el.value.trim();
+        void persistPrefs((d) => {
+          if (d.recipes?.[i]) d.recipes[i].name = v;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-recipe-target]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.recipeTarget);
+        const v = el.value.trim().replace(/^\./, "").toLowerCase();
+        void persistPrefs((d) => {
+          if (d.recipes?.[i]) d.recipes[i].targetExtension = v;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-recipe-maxdim]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.recipeMaxdim);
+        const v = Math.max(0, Math.round(Number(el.value) || 0));
+        void persistPrefs((d) => {
+          if (d.recipes?.[i]) d.recipes[i].maxDimensionPx = v;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-recipe-quality]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.recipeQuality);
+        const v = Math.max(0, Math.min(100, Math.round(Number(el.value) || 0)));
+        void persistPrefs((d) => {
+          if (d.recipes?.[i]) d.recipes[i].quality = v;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-recipe-maxmb]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.recipeMaxmb);
+        const v = Math.max(0, Number(el.value) || 0);
+        void persistPrefs((d) => {
+          if (d.recipes?.[i]) d.recipes[i].targetMaxMegabytes = v;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLInputElement>("[data-recipe-strip]").forEach((el) => {
+      el.addEventListener("change", () => {
+        const i = Number(el.dataset.recipeStrip);
+        void persistPrefs((d) => {
+          if (d.recipes?.[i]) d.recipes[i].stripMetadata = el.checked;
+        });
+      });
+    });
+    mainEl.querySelectorAll<HTMLButtonElement>("[data-recipe-remove]").forEach((el) => {
+      el.addEventListener("click", () => {
+        const i = Number(el.dataset.recipeRemove);
+        void persistPrefs((d) => {
+          d.recipes?.splice(i, 1);
+        }).then((ok) => {
+          if (ok && !disposed) renderMain();
+        });
       });
     });
   }

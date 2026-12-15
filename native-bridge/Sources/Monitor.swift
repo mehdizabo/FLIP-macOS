@@ -1138,6 +1138,15 @@ final class MonitorController {
     private var mouseTriggerButton: Int64? = nil // e.g. 2 = middle, 3/4 = side buttons
     private var wheelOpen = false
 
+    // Hold-to-open: holding the left mouse button on a Finder file opens the wheel.
+    private var holdToOpenEnabled = false
+    private var holdToOpenMs = 3000
+    private var holdArmed = false
+    private var holdStartedAt: TimeInterval = 0
+    private var holdOrigin = CGPoint.zero
+    private var holdRingShown = false
+    private var holdTriggered = false
+
     private let dragPasteboard = NSPasteboard(name: .drag)
     private var lastChangeCount: Int = -1
     private var pendingChangeCount: Int = -1
@@ -1178,8 +1187,17 @@ final class MonitorController {
     private var dragTimer: Timer?
     private var feedback = FeedbackPlayer()
 
-    func configure(dragKey: String?, idleShortcutSpec: String?, mouseButton: Int?, wavPath: String?, isWheelOpen: Bool?, hapticIntensity: String? = nil, auraEnabled: Bool? = nil) {
+    func configure(dragKey: String?, idleShortcutSpec: String?, mouseButton: Int?, wavPath: String?, isWheelOpen: Bool?, hapticIntensity: String? = nil, auraEnabled: Bool? = nil, holdToOpenEnabled: Bool? = nil, holdToOpenMs: Int? = nil) {
         let previousIdleShortcut = idleShortcut
+        if let holdEnabled = holdToOpenEnabled {
+            self.holdToOpenEnabled = holdEnabled
+            if !holdEnabled {
+                cancelHoldToOpen()
+            }
+        }
+        if let holdMs = holdToOpenMs {
+            self.holdToOpenMs = max(1000, min(8000, holdMs))
+        }
         if let dk = dragKey {
             dragKeyHeld = false
             dragKeyConsumed = false
@@ -1274,12 +1292,15 @@ final class MonitorController {
                             wavPath: json["wavPath"] as? String,
                             isWheelOpen: json["wheelOpen"] as? Bool,
                             hapticIntensity: json["hapticIntensity"] as? String,
-                            auraEnabled: json["auraEnabled"] as? Bool
+                            auraEnabled: json["auraEnabled"] as? Bool,
+                            holdToOpenEnabled: json["holdToOpenEnabled"] as? Bool,
+                            holdToOpenMs: json["holdToOpenMs"] as? Int
                         )
                     case "wheel_state":
                         let nextOpen = (json["open"] as? Bool) ?? false
                         self.wheelOpen = nextOpen
                         if !nextOpen {
+                            self.cancelHoldToOpen()
                             self.dragWheelTriggeredForDrag = false
                             self.rawToggleKeyConsumed = false
                             self.faceToggleKeyConsumed = false
@@ -1336,6 +1357,67 @@ final class MonitorController {
         }
     }
 
+    /// Hold-to-open: called on a global left mouse down. Arms only when enabled, the wheel is
+    /// closed, and Finder is the frontmost app (the file icon / desktop belongs to Finder).
+    private func armHoldToOpen() {
+        guard holdToOpenEnabled, !wheelOpen else { return }
+        let frontmost = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        guard frontmost == "com.apple.finder" else { return }
+        let pos = currentCursorAndScreen()
+        holdArmed = true
+        holdTriggered = false
+        holdRingShown = false
+        holdStartedAt = ProcessInfo.processInfo.systemUptime
+        holdOrigin = CGPoint(x: pos.x, y: pos.y)
+    }
+
+    /// Cancels an in-flight hold (mouse moved too far, mouse up, right click, Esc, wheel opened).
+    private func cancelHoldToOpen() {
+        if holdArmed || holdRingShown {
+            holdArmed = false
+            holdRingShown = false
+            HoldRingController.shared.hide()
+        }
+    }
+
+    /// Called on every timer tick: advances the hold timer, shows the ring after 0.5 s and fires
+    /// `trigger_hold_wheel` once the configured duration has elapsed.
+    private func tickHoldToOpen() {
+        guard holdArmed else { return }
+        if wheelOpen || !holdToOpenEnabled {
+            cancelHoldToOpen()
+            return
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - holdStartedAt
+        let threshold = Double(holdToOpenMs) / 1000.0
+        if elapsed >= 0.5 {
+            let progress = CGFloat(min(1.0, elapsed / max(threshold, 0.001)))
+            HoldRingController.shared.show(at: holdOrigin, progress: progress)
+            holdRingShown = true
+        }
+        if elapsed >= threshold && !holdTriggered {
+            holdTriggered = true
+            holdArmed = false
+            holdRingShown = false
+            HoldRingController.shared.hide()
+            let pos = currentCursorAndScreen()
+            wheelOpen = true
+            feedback.warmUp()
+            AuraOverlayController.shared.showActive()
+            writeJSON([
+                "event": "trigger_hold_wheel",
+                "x": pos.x,
+                "y": pos.y,
+                "screen": pos.screen.toDict()
+            ])
+        }
+    }
+
+    private func holdMovedTooFar() -> Bool {
+        let pos = currentCursorAndScreen()
+        return hypot(pos.x - holdOrigin.x, pos.y - holdOrigin.y) > 8.0
+    }
+
     private func triggerDragWheelIfNeeded(files: [String]) {
         guard !dragWheelTriggeredForDrag, !files.isEmpty else { return }
         dragWheelTriggeredForDrag = true
@@ -1361,6 +1443,7 @@ final class MonitorController {
         dragTimer = Timer.scheduledTimer(withTimeInterval: 0.016, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             self.checkDragState()
+            self.tickHoldToOpen()
             if self.wheelOpen || self.mouseTriggerHeld {
                 self.emitMouseMoveIfChanged()
             }
@@ -1372,17 +1455,33 @@ final class MonitorController {
         }
         RunLoop.main.add(dragTimer!, forMode: .common)
 
-        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDragged, .leftMouseUp, .mouseMoved, .otherMouseDragged]) { [weak self] event in
+        NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .mouseMoved, .otherMouseDragged]) { [weak self] event in
             guard let self = self else { return }
-            if event.type == .leftMouseUp {
+            if event.type == .leftMouseDown {
+                self.armHoldToOpen()
+            } else if event.type == .rightMouseDown {
+                if self.wheelOpen {
+                    writeJSON(["event": "escape"])
+                }
+                self.cancelHoldToOpen()
+            } else if event.type == .leftMouseUp {
+                self.cancelHoldToOpen()
                 self.checkDragState(forceEndIfUp: true)
             } else if event.type == .leftMouseDragged {
+                if self.holdArmed && self.holdMovedTooFar() {
+                    self.cancelHoldToOpen()
+                }
                 self.checkDragState()
                 if self.wheelOpen || self.mouseTriggerHeld {
                     self.emitMouseMoveIfChanged(force: true)
                 }
-            } else if (event.type == .mouseMoved || event.type == .otherMouseDragged) && (self.wheelOpen || self.mouseTriggerHeld) {
-                self.emitMouseMoveIfChanged(force: true)
+            } else if (event.type == .mouseMoved || event.type == .otherMouseDragged) {
+                if self.holdArmed && self.holdMovedTooFar() {
+                    self.cancelHoldToOpen()
+                }
+                if self.wheelOpen || self.mouseTriggerHeld {
+                    self.emitMouseMoveIfChanged(force: true)
+                }
             }
         }
     }
@@ -1762,6 +1861,7 @@ final class MonitorController {
         let isRepeat = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
 
         if type == .keyDown && keyCode == 53 {
+            cancelHoldToOpen()
             writeJSON(["event": "escape"])
             if wheelOpen {
                 return nil

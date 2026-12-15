@@ -1366,18 +1366,27 @@ fn convert_standard_unit(
             return convert_pdfa_unit(&intermediate, staging, tools, cancel, unit_progress);
         }
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
+        let recipe = prefs.recipe_for_format(format);
+        let quality_pct = recipe
+            .filter(|r| r.quality >= 10)
+            .map(|r| r.quality)
+            .unwrap_or(prefs.image_quality);
+        let strip_all = recipe.is_some_and(|r| r.strip_metadata);
         image::convert(
             source,
             format,
             &out,
             staging.dir(),
             image::ImageEncodeOptions {
-                quality_pct: prefs.image_quality,
-                preserve_exif: prefs.preserve_exif,
-                strip_gps_exif: prefs.strip_gps_exif,
+                quality_pct,
+                preserve_exif: prefs.preserve_exif && !strip_all,
+                strip_gps_exif: prefs.strip_gps_exif || strip_all,
             },
             cancel,
         )?;
+        if let Some(r) = recipe {
+            image::apply_recipe_limits(&out, format, r, quality_pct, cancel)?;
+        }
         Ok(vec![out])
     } else if crate::core::policy::DATA_EXTS.contains(&ext) {
         unit_progress(40);

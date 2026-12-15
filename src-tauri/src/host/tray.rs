@@ -272,6 +272,13 @@ pub fn build_tray_menu_with_templates(
         true,
         None::<&str>,
     )?;
+    let undo_last = MenuItem::with_id(
+        app,
+        "undo_last",
+        "Undo Last Conversion",
+        true,
+        None::<&str>,
+    )?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let settings = MenuItem::with_id(
         app,
@@ -304,6 +311,7 @@ pub fn build_tray_menu_with_templates(
             &new_file_submenu,
             &recent_submenu,
             &batch,
+            &undo_last,
             &sep1,
             &settings,
             &check_updates,
@@ -538,6 +546,11 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                             }
                         }
                     });
+                }
+                "undo_last" => {
+                    let payload = crate::host::commands::undo_last_conversion_internal(&state);
+                    let _ = crate::engines::bridge::notify("FLIP Undo", &payload.message, None);
+                    dispatch_feedback(&state, if payload.undone { "success" } else { "error" });
                 }
                 "settings" => {
                     let _ = show_standard_window(app, &state, "settings");

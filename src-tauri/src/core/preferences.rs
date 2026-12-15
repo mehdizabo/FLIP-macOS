@@ -15,6 +15,61 @@ pub struct RecentConversion {
     pub timestamp_utc: String,
 }
 
+/// One watch-folder rule: when a new file appears in `folder_path` with an extension in
+/// `include_extensions` (empty = all), convert it to `target_extension`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct WatchFolderRule {
+    pub id: String,
+    pub folder_path: String,
+    pub enabled: bool,
+    pub include_extensions: Vec<String>,
+    pub target_extension: String,
+    pub delete_source_to_trash: bool,
+}
+
+impl Default for WatchFolderRule {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            folder_path: String::new(),
+            enabled: true,
+            include_extensions: Vec::new(),
+            target_extension: String::new(),
+            delete_source_to_trash: false,
+        }
+    }
+}
+
+/// A named conversion preset automatically applied to conversions targeting `target_extension`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Recipe {
+    pub id: String,
+    pub enabled: bool,
+    pub name: String,
+    pub target_extension: String,
+    pub max_dimension_px: u32,
+    pub quality: u8,
+    pub strip_metadata: bool,
+    pub target_max_megabytes: f64,
+}
+
+impl Default for Recipe {
+    fn default() -> Self {
+        Self {
+            id: Uuid::new_v4().to_string(),
+            enabled: true,
+            name: String::new(),
+            target_extension: String::new(),
+            max_dimension_px: 0,
+            quality: 0,
+            strip_metadata: false,
+            target_max_megabytes: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AppPreferences {
@@ -49,6 +104,14 @@ pub struct AppPreferences {
     #[serde(default)]
     pub onboarding_completed: bool,
     pub language: String,
+    #[serde(default)]
+    pub watch_folders: Vec<WatchFolderRule>,
+    #[serde(default)]
+    pub recipes: Vec<Recipe>,
+    #[serde(default)]
+    pub hold_to_open_enabled: bool,
+    #[serde(default = "default_hold_to_open_ms")]
+    pub hold_to_open_ms: u32,
 }
 
 impl Default for AppPreferences {
@@ -80,8 +143,16 @@ impl Default for AppPreferences {
             recent_conversions: Vec::new(),
             onboarding_completed: false,
             language: "en".to_string(),
+            watch_folders: Vec::new(),
+            recipes: Vec::new(),
+            hold_to_open_enabled: false,
+            hold_to_open_ms: default_hold_to_open_ms(),
         }
     }
+}
+
+pub fn default_hold_to_open_ms() -> u32 {
+    3000
 }
 
 pub fn default_haptic_intensity() -> String {
@@ -267,6 +338,35 @@ impl AppPreferences {
         if self.recent_conversions.len() > 10 {
             self.recent_conversions.truncate(10);
         }
+        self.hold_to_open_ms = self.hold_to_open_ms.clamp(1000, 8000);
+        for rule in &mut self.watch_folders {
+            rule.include_extensions = rule
+                .include_extensions
+                .iter()
+                .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|e| !e.is_empty())
+                .collect();
+            rule.target_extension = rule
+                .target_extension
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            rule.folder_path = rule.folder_path.trim().to_string();
+        }
+        for recipe in &mut self.recipes {
+            recipe.target_extension = recipe
+                .target_extension
+                .trim()
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            if recipe.quality > 0 && recipe.quality < 10 {
+                recipe.quality = 10;
+            }
+            recipe.quality = recipe.quality.min(100);
+            if recipe.target_max_megabytes.is_nan() || recipe.target_max_megabytes < 0.0 {
+                recipe.target_max_megabytes = 0.0;
+            }
+        }
         for (family, defaults) in default_preferred_formats() {
             let entry = self
                 .preferred_formats
@@ -278,6 +378,13 @@ impl AppPreferences {
                 }
             }
         }
+    }
+
+    pub fn recipe_for_format(&self, format: &str) -> Option<&Recipe> {
+        let ext = crate::core::naming::format_extension(format);
+        self.recipes
+            .iter()
+            .find(|r| r.enabled && r.target_extension.eq_ignore_ascii_case(&ext))
     }
 
     pub fn push_recent(&mut self, item: RecentConversion) {

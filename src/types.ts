@@ -38,6 +38,26 @@ export interface RecentConversion {
   timestampUtc: string;
 }
 
+export interface WatchFolderRule {
+  id: string;
+  folderPath: string;
+  enabled: boolean;
+  includeExtensions: string[];
+  targetExtension: string;
+  deleteSourceToTrash: boolean;
+}
+
+export interface Recipe {
+  id: string;
+  enabled: boolean;
+  name: string;
+  targetExtension: string;
+  maxDimensionPx: number;
+  quality: number;
+  stripMetadata: boolean;
+  targetMaxMegabytes: number;
+}
+
 export interface AppPreferences {
   version: number;
   soundEnabled: boolean;
@@ -65,6 +85,10 @@ export interface AppPreferences {
   recentConversions: RecentConversion[];
   onboardingCompleted?: boolean;
   language: AppLanguage | string;
+  watchFolders?: WatchFolderRule[];
+  recipes?: Recipe[];
+  holdToOpenEnabled?: boolean;
+  holdToOpenMs?: number;
 }
 
 export interface ConversionResult {

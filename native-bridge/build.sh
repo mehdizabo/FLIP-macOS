@@ -35,6 +35,7 @@ SDK_PATH="$(xcrun --show-sdk-path)"
   -framework Carbon \
   "$ROOT_DIR/Sources/Common.swift" \
   "$ROOT_DIR/Sources/Aura.swift" \
+  "$ROOT_DIR/Sources/HoldRing.swift" \
   "$ROOT_DIR/Sources/FinderBridge.swift" \
   "$ROOT_DIR/Sources/MediaAndDocs.swift" \
   "$ROOT_DIR/Sources/Monitor.swift" \

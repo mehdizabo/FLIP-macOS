@@ -255,7 +255,7 @@ pub fn scaled_dimensions(w: u32, h: u32, scale: Scale) -> (u32, u32) {
 // Encoding
 // ---------------------------------------------------------------------------------------------
 
-fn encode_to(path: &Path, img: &DynamicImage, format: &str, quality: u8) -> Result<(), EngineError> {
+pub(crate) fn encode_to(path: &Path, img: &DynamicImage, format: &str, quality: u8) -> Result<(), EngineError> {
     let map_err =
         |e: ::image::ImageError| EngineError::ConversionFailed(format!("Failed to encode {format}: {e}"));
     match format {
@@ -278,7 +278,7 @@ fn encode_to(path: &Path, img: &DynamicImage, format: &str, quality: u8) -> Resu
 }
 
 /// Encodes until the file fits `limit` bytes: JPEG quality first (down to 60), then dimensions.
-fn encode_under(
+pub(crate) fn encode_under(
     path: &Path,
     img: &DynamicImage,
     format: &str,

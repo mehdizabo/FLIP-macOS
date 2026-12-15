@@ -181,6 +181,10 @@ export function defaultPreferences(): AppPreferences {
     recentConversions: [],
     onboardingCompleted: false,
     language: "en",
+    watchFolders: [],
+    recipes: [],
+    holdToOpenEnabled: false,
+    holdToOpenMs: 3000,
   };
 }
 
@@ -1111,6 +1115,20 @@ export async function getRecentConversions(): Promise<RecentConversion[]> {
     return loadMockPrefs().recentConversions;
   }
   return invoke<RecentConversion[]>("get_recent_conversions");
+}
+
+export interface UndoLastPayload {
+  undone: boolean;
+  movedToTrash: number;
+  restoredOriginals: number;
+  message: string;
+}
+
+export async function undoLastConversion(): Promise<UndoLastPayload> {
+  if (!isTauriRuntime()) {
+    return { undone: false, movedToTrash: 0, restoredOriginals: 0, message: "No files from the last conversion to undo." };
+  }
+  return invoke<UndoLastPayload>("undo_last_conversion");
 }
 
 export async function getQuickActionsStatus(): Promise<QuickActionsStatus> {

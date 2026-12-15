@@ -317,3 +317,72 @@ pub fn animate_into_gif(
 
     Ok(())
 }
+
+/// Applies a conversion recipe's image limits to an already-converted output: downscales the
+/// longest side to `max_dimension_px` (never upscales) and/or re-encodes under
+/// `target_max_megabytes`. No-op for formats the image encoder cannot rewrite.
+pub fn apply_recipe_limits(
+    output: &Path,
+    format: &str,
+    recipe: &crate::core::preferences::Recipe,
+    quality_pct: u8,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), EngineError> {
+    if recipe.max_dimension_px == 0 && recipe.target_max_megabytes <= 0.0 {
+        return Ok(());
+    }
+    let fmt = format.trim().to_ascii_uppercase();
+    if !matches!(fmt.as_str(), "JPG" | "PNG" | "WEBP" | "TIFF" | "BMP") {
+        return Ok(());
+    }
+    let img = image::open(output)
+        .map_err(|e| EngineError::ConversionFailed(format!("Failed to reopen output for recipe: {e}")))?;
+    let (w, h) = img.dimensions();
+    let mut out = img;
+    if recipe.max_dimension_px > 0 {
+        let longest = w.max(h);
+        if longest > recipe.max_dimension_px {
+            let scale = f64::from(recipe.max_dimension_px) / f64::from(longest);
+            let nw = ((f64::from(w) * scale).round() as u32).max(1);
+            let nh = ((f64::from(h) * scale).round() as u32).max(1);
+            out = out.resize_exact(nw, nh, FilterType::Lanczos3);
+        }
+    }
+    let q = if recipe.quality >= 10 { recipe.quality } else { quality_pct };
+    if recipe.target_max_megabytes > 0.0 {
+        let limit = (recipe.target_max_megabytes * 1024.0 * 1024.0) as u64;
+        crate::engines::image_tools::encode_under(output, &out, &fmt, q, limit, cancel)?;
+    } else if out.dimensions() != (w, h) {
+        crate::engines::image_tools::encode_to(output, &out, &fmt, q)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod recipe_tests {
+    use super::*;
+    use crate::core::preferences::Recipe;
+
+    #[test]
+    fn apply_recipe_limits_scales_longest_side_without_upscaling() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out.png");
+        let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(400, 200, image::Rgb([10u8, 20, 30])));
+        img.save_with_format(&out, ImageFormat::Png).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let recipe = Recipe {
+            max_dimension_px: 100,
+            ..Recipe::default()
+        };
+        apply_recipe_limits(&out, "PNG", &recipe, 90, &cancel).unwrap();
+        assert_eq!(image::image_dimensions(&out).unwrap(), (100, 50));
+
+        // A tiny image is never upscaled by the limit.
+        let small = dir.path().join("small.png");
+        let img = DynamicImage::ImageRgb8(ImageBuffer::from_pixel(40, 20, image::Rgb([10u8, 20, 30])));
+        img.save_with_format(&small, ImageFormat::Png).unwrap();
+        apply_recipe_limits(&small, "PNG", &recipe, 90, &cancel).unwrap();
+        assert_eq!(image::image_dimensions(&small).unwrap(), (40, 20));
+    }
+}

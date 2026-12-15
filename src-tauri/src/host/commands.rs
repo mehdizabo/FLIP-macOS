@@ -325,6 +325,17 @@ fn finish_conversion_outcome(
     let payload = match outcome {
         Ok(results) => {
             record_recent_conversion(app, state_arc, &results);
+            // Remember the outputs of this conversion so the user can undo it from the tray.
+            let outputs: Vec<String> = results
+                .iter()
+                .filter(|r| r.error.is_none())
+                .flat_map(|r| r.outputs.iter().cloned())
+                .collect();
+            if !outputs.is_empty() {
+                if let Ok(mut guard) = state_arc.last_outputs.lock() {
+                    *guard = outputs;
+                }
+            }
 
             let first_err = results.iter().find_map(|r| r.error.clone());
             let all_ok = first_err.is_none();
@@ -682,6 +693,104 @@ pub fn record_recent_conversion(
     if added {
         sync_tray_and_windows(app, state, &AppPreferences::templates_dir(), true);
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoLastPayload {
+    pub undone: bool,
+    pub moved_to_trash: usize,
+    pub restored_originals: usize,
+    pub message: String,
+}
+
+/// Moves the outputs of the last conversion to the Trash and restores any original that a
+/// watch-folder rule moved there during that conversion. Called from the tray menu and IPC.
+pub fn undo_last_conversion_internal(state: &HostState) -> UndoLastPayload {
+    let outputs = state
+        .last_outputs
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let existing: Vec<String> = outputs
+        .into_iter()
+        .filter(|p| Path::new(p).exists())
+        .collect();
+    if existing.is_empty() {
+        return UndoLastPayload {
+            undone: false,
+            moved_to_trash: 0,
+            restored_originals: 0,
+            message: "No files from the last conversion to undo.".to_string(),
+        };
+    }
+
+    // Restore originals first (the outputs they replaced are about to go to the Trash anyway).
+    let originals = state
+        .last_trashed_originals
+        .lock()
+        .map(|mut g| std::mem::take(&mut *g))
+        .unwrap_or_default();
+    let mut restored_originals = 0usize;
+    if !originals.is_empty() {
+        let payload = serde_json::Value::Array(originals);
+        match bridge::restore_from_trash(&payload) {
+            Ok(res) => {
+                restored_originals = res
+                    .get("restored")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+            }
+            Err(e) => log_event("undo.restore.error", Some(json!({ "error": e.to_string() }))),
+        }
+    }
+
+    let moved_to_trash = match bridge::trash_paths(&existing) {
+        Ok(res) => {
+            let count = res
+                .get("trashed")
+                .and_then(|v| v.as_array())
+                .map(|a| a.len())
+                .unwrap_or(0);
+            log_event(
+                "undo.last-conversion",
+                Some(json!({ "count": count, "restored": restored_originals, "files": existing })),
+            );
+            count
+        }
+        Err(e) => {
+            log_event("undo.trash.error", Some(json!({ "error": e.to_string() })));
+            // Put the list back so the user can retry.
+            if let Ok(mut guard) = state.last_outputs.lock() {
+                *guard = existing;
+            }
+            0
+        }
+    };
+
+    let undone = moved_to_trash > 0;
+    let message = if undone {
+        let mut m = format!(
+            "Undid last conversion: moved {moved_to_trash} file(s) to Trash."
+        );
+        if restored_originals > 0 {
+            m.push_str(&format!(" Originals restored: {restored_originals}."));
+        }
+        m
+    } else {
+        "Could not undo the last conversion.".to_string()
+    };
+    UndoLastPayload {
+        undone,
+        moved_to_trash,
+        restored_originals,
+        message,
+    }
+}
+
+#[tauri::command]
+pub fn undo_last_conversion(state: State<'_, Arc<HostState>>) -> UndoLastPayload {
+    undo_last_conversion_internal(state.inner())
 }
 
 #[tauri::command]
@@ -1187,5 +1296,15 @@ mod tests {
         assert_eq!(resolve_feedback_kind("success", false, false), None);
 
         assert_eq!(resolve_feedback_kind("unknown", true, true), None);
+    }
+
+    #[test]
+    fn undo_with_nothing_to_undo_is_a_noop() {
+        let state = HostState::new(AppPreferences::default());
+        let payload = undo_last_conversion_internal(&state);
+        assert!(!payload.undone);
+        assert_eq!(payload.moved_to_trash, 0);
+        assert_eq!(payload.restored_originals, 0);
+        assert!(payload.message.to_lowercase().contains("no files"));
     }
 }

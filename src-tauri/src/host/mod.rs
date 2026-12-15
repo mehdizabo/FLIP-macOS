@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod monitor;
 pub mod tray;
+pub mod watch;
 
 use crate::core::input_gate::{ShortcutOrderGate, ShortcutPressGate};
 use crate::core::logging::log_event;
@@ -320,6 +321,13 @@ pub struct HostState {
     pub last_tray_templates: Mutex<Vec<tray::TemplateMenuEntry>>,
     pub order_gate: Mutex<ShortcutOrderGate>,
     pub press_gate: Mutex<ShortcutPressGate>,
+    /// Outputs of the last successful conversion, for "Undo last conversion".
+    pub last_outputs: Mutex<Vec<String>>,
+    /// Originals moved to Trash by a watch-folder rule during the last conversion, as
+    /// `{"trashed": path, "original": path}` entries, so Undo can restore them.
+    pub last_trashed_originals: Mutex<Vec<serde_json::Value>>,
+    /// Format tokens (paths) created by watch folders, so the watcher never converts its own output.
+    pub watch_generated: Mutex<Vec<String>>,
 }
 
 impl HostState {
@@ -362,6 +370,9 @@ impl HostState {
             last_tray_templates: Mutex::new(Vec::new()),
             order_gate: Mutex::new(ShortcutOrderGate::default()),
             press_gate: Mutex::new(ShortcutPressGate::default()),
+            last_outputs: Mutex::new(Vec::new()),
+            last_trashed_originals: Mutex::new(Vec::new()),
+            watch_generated: Mutex::new(Vec::new()),
         }
     }
 
@@ -394,6 +405,8 @@ impl HostState {
             "wheelOpen": wheel_open,
             "hapticIntensity": prefs.haptic_intensity,
             "auraEnabled": prefs.aura_enabled,
+            "holdToOpenEnabled": prefs.hold_to_open_enabled,
+            "holdToOpenMs": prefs.hold_to_open_ms as i64,
         }));
     }
 

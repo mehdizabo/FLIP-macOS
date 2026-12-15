@@ -4,6 +4,13 @@
 
 ## Open
 
+### ISSUE-007 · limitation · Funzioni wave 1 (hold-to-open, watch folders, recipes, undo) provate solo con test
+- Date: 2026-12-15
+- Status: open
+- Context: Undo/watch folders/recipes hanno test Rust unit; hold-to-open compila (bridge Swift) e ha l'evento `trigger_hold_wheel` gestito in monitor.rs ma non è stato provato dal vivo con accessibilità/eventi mouse reali
+- Location: native-bridge/Sources/Monitor.swift, HoldRing.swift, src-tauri/src/host/watch.rs, commands.rs
+- Impact: Verificare nella app: hold sul file Finder (ring dopo 0,5s, wheel a 3s), cartella monitorata reale, recipe su conversione, tray Undo
+
 ### ISSUE-004 · limitation · Lettura di APE e AMR non provata con file veri
 - Date: 2026-12-09
 - Status: open

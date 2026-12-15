@@ -15,7 +15,7 @@ use host::{
     attach_window_close_guard,
     commands::{dispatch_feedback, record_recent_conversion, spawn_completion_notification},
     configure_wheel_overlay, monitor, present_wheel_at, query_finder_context_or_fallback,
-    resolve_wav_path, show_standard_window, tray, wheel_overlay_config, HostState,
+    resolve_wav_path, show_standard_window, tray, watch, wheel_overlay_config, HostState,
     WheelStatePayload,
 };
 use serde_json::json;
@@ -627,6 +627,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             }
 
             monitor::start_monitor_supervisor(app.handle().clone(), Arc::clone(&state_for_setup));
+            watch::start_watch_folders(app.handle().clone(), Arc::clone(&state_for_setup));
 
             let app_for_ipc = app.handle().clone();
             let state_for_ipc = Arc::clone(&state_for_setup);
@@ -715,6 +716,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             host::commands::reveal_logs,
             host::commands::reveal_in_finder,
             host::commands::get_recent_conversions,
+            host::commands::undo_last_conversion,
             host::commands::get_quick_actions_status,
             host::commands::install_finder_quick_actions,
             host::commands::uninstall_finder_quick_actions,
