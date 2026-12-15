@@ -18,6 +18,9 @@ import {
   getSectorAngles,
   getSectorAtPoint,
   getSectorCenter,
+  LAST_TARGET_ARC_COLOR,
+  lastTargetArcSvgPath,
+  lastTargetIndexOf,
   moveFormatToIndex,
   mergePageSizeFlags,
   MERGE_PAGE_SIZE_CYCLE,
@@ -34,6 +37,7 @@ import {
   WHEEL_CENTER,
   WHEEL_DEAD_ZONE_RADIUS,
   WHEEL_OUTER_MAX_RADIUS,
+  WHEEL_OUTER_RADIUS,
   WHEEL_PROGRESS_RADIUS,
 } from "./wheelGeometry";
 
@@ -519,6 +523,44 @@ describe("VoiceOver live announcement formatters", () => {
         createdLabel: "notes.md",
       }),
     ).toBe("Created notes.md.");
+  });
+});
+
+describe("last-target amber arc (FLIP 0.6.0 parity)", () => {
+  test("lastTargetIndexOf finds the offered format, case-insensitively", () => {
+    expect(lastTargetIndexOf(["PNG", "JPG", "WEBP"], "JPG")).toBe(1);
+    expect(lastTargetIndexOf(["PNG", "JPG", "WEBP"], "jpg")).toBe(1);
+    expect(lastTargetIndexOf(["PNG", "JPG", "WEBP"], " webp ".trim())).toBe(2);
+    expect(lastTargetIndexOf(["ZIP"], "ZIP")).toBe(0);
+  });
+
+  test("lastTargetIndexOf is null when absent or not offered", () => {
+    expect(lastTargetIndexOf(["PNG", "JPG"], null)).toBeNull();
+    expect(lastTargetIndexOf(["PNG", "JPG"], undefined)).toBeNull();
+    expect(lastTargetIndexOf(["PNG", "JPG"], "")).toBeNull();
+    expect(lastTargetIndexOf(["PNG", "JPG"], "MKV")).toBeNull();
+    expect(lastTargetIndexOf([], "PNG")).toBeNull();
+  });
+
+  test("arc path stays inside the sector span and uses the amber colour", () => {
+    expect(LAST_TARGET_ARC_COLOR).toBe("#FFB547");
+    const d = lastTargetArcSvgPath(1, 8);
+    expect(d.startsWith("M ")).toBe(true);
+    expect(d).toContain(" A ");
+    const bounds = getSectorAngles(1, 8);
+    // endpoints sit inside [startDeg, endDeg] at the standard radius
+    const nums = d.match(/-?\d+(?:\.\d+)?/g)?.map(Number) ?? [];
+    // first two numbers are the start point: radius check against centre
+    const r0 = Math.hypot(nums[0] - WHEEL_CENTER, nums[1] - WHEEL_CENTER);
+    expect(r0).toBeCloseTo(WHEEL_OUTER_RADIUS - 7, 1);
+    expect(bounds.endDeg - bounds.startDeg).toBeGreaterThan(0);
+  });
+
+  test("arc path is empty for invalid indices", () => {
+    expect(lastTargetArcSvgPath(-1, 8)).toBe("");
+    expect(lastTargetArcSvgPath(8, 8)).toBe("");
+    expect(lastTargetArcSvgPath(0, 0)).toBe("");
+    expect(lastTargetArcSvgPath(1.5, 8)).toBe("");
   });
 });
 

@@ -80,6 +80,19 @@ describe("EN/IT i18n dictionary and formatter", () => {
   });
 
   test("localizes built-in new-file kinds, disabled reasons, clipboard types, and availability messages", () => {
+    expect(t("en", "wheel.tool.waveform")).toBe("Export waveform as PNG");
+    expect(t("it", "wheel.tool.waveform")).toBe("Esporta la forma d'onda come PNG");
+    expect(t("en", "wheel.lastTarget", { fmt: "PNG" })).toBe("Last used: PNG");
+    expect(t("it", "wheel.lastTarget", { fmt: "PNG" })).toBe("Usato di recente: PNG");
+    expect(
+      t("en", "wheel.engineMissing", { engine: "pandoc", count: 3 }),
+    ).toBe("Missing pandoc: would unlock 3 formats");
+    expect(
+      t("it", "wheel.engineMissing", { engine: "pandoc", count: 3 }),
+    ).toBe("Manca pandoc: sbloccherebbe 3 formati");
+    expect(
+      t("en", "wheel.contrastProbe.ratio", { ratio: "21.00", grade: "AAA" }),
+    ).toBe("Contrast 21.00:1 · AAA");
     expect(localizeNewKindName("it", "folder", "Folder")).toBe("Cartella");
     expect(localizeNewKindName("it", "txt", "Plain Text")).toBe("Testo Semplice");
     expect(localizeNewKindName("en", "txt", "Plain Text")).toBe("Plain Text");

@@ -1,4 +1,5 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
+import { t } from "./i18n";
 
 // The mock conversion flow animates four progress steps per conversion and this file
 // exercises many of them, so the per-test budget is raised from bun's 5 s default.
@@ -151,6 +152,10 @@ describe("Frontend IPC surface & contract alignment", () => {
       expect(folderInspect.compatibleFormats).toEqual(["ZIP"]);
       expect(folderInspect.batchActions).toEqual(["ZIP"]);
       expect(folderInspect.availabilityMessage).toBe("");
+      // Wheel-ux mock contract: the new payload fields default safely.
+      expect(folderInspect.lastSuccessfulTarget).toBeNull();
+      expect(folderInspect.engineAdvice).toEqual([]);
+      expect(t("en", "wheel.tool.waveform")).toBe("Export waveform as PNG");
       const folderConv = await executeConversion(["/Users/demo/Desktop/My.Folder"], ["ZIP"]);
       expect(folderConv.success).toBe(true);
       expect(folderConv.results[0]?.outputs[0]).toBe("/Users/demo/Desktop/My.Folder.zip");

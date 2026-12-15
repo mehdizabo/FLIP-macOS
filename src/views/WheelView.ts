@@ -7,6 +7,13 @@ import {
 } from "../i18n";
 import { getFormatMeta, getNewKindMeta, getToolGroupMeta, UI_ICONS } from "../icons";
 import {
+  contrastRatio,
+  normalizeHexColor,
+  readableTextColor,
+  suggestedTextBackgroundPair,
+  wcagGrade,
+} from "../contrast";
+import {
   buildToolEntries,
   computeScaledDimensions,
   isImageToolToken,
@@ -15,6 +22,7 @@ import {
 import {
   cancelConversion,
   copyDiagnosticsToClipboard,
+  copyTextWithFallback,
   dismissWheel,
   escapeHtml,
   events,
@@ -44,6 +52,7 @@ import type {
   AppPreferences,
   ConversionCompletePayload,
   ConversionResult,
+  EngineAdvice,
   FileGroup,
   NewFileKindInfo,
   UserTemplateInfo,
@@ -61,6 +70,9 @@ import {
   GROUP_BY_TYPE_TOKEN,
   getSectorAtPoint,
   getSectorCenter,
+  LAST_TARGET_ARC_COLOR,
+  lastTargetArcSvgPath,
+  lastTargetIndexOf,
   mergePageSizeFlags,
   nextMergePageSizeOption,
   normalizeMergePageSizeOption,
@@ -117,6 +129,8 @@ type SlotNavigation =
 const TOOLS_UP_ITEM_ID = "__tools-up__";
 /** Group-by-type face: this slot returns from a kind's targets to the kind picker. */
 const TYPE_GROUP_UP_ITEM_ID = "__type-group-up__";
+/** `WAVEFORM_PNG`: the audio-selection tool token exported by the Rust engine/host. */
+export const WAVEFORM_PNG_TOKEN = "WAVEFORM_PNG";
 const OUTER_ARC_RADIUS = 184;
 const OUTER_ARC_STEP_DEG = 22;
 const OUTER_ARC_INNER_R = 162;
@@ -279,6 +293,8 @@ export function mountWheelView(root: HTMLElement): () => void {
     originX: WHEEL_CENTER,
     originY: WHEEL_CENTER,
     availabilityMessage: "",
+    lastSuccessfulTarget: null,
+    engineAdvice: [],
     family: null,
     imageWidth: null,
     imageHeight: null,
@@ -354,6 +370,9 @@ export function mountWheelView(root: HTMLElement): () => void {
   let spacePreviewFile = "";
   let spacePreviewPeaks: number[] | null = null;
   let spacePreviewAudioDuration: number | null = null;
+  let spacePreviewPalette: string[] = [];
+  let spacePreviewPaletteRequestId = 0;
+  let spacePreviewContrastFlipped = false;
   let cropModalOpen = false;
   let cropRect = { x: 0.1, y: 0.1, width: 0.8, height: 0.8 };
   let cropPreviewDataUrl: string | null = null;
@@ -670,6 +689,16 @@ export function mountWheelView(root: HTMLElement): () => void {
   function buildToolItems(): WheelActionItem[] {
     const l = lang();
     const leaf = (token: string): WheelActionItem => {
+      if (token === WAVEFORM_PNG_TOKEN) {
+        return {
+          id: WAVEFORM_PNG_TOKEN,
+          label: t(l, "wheel.tool.waveform_short" as Parameters<typeof t>[1]),
+          subtitle: t(l, "wheel.tool.waveform"),
+          accent: "#FF375F",
+          iconSvg: UI_ICONS.audio,
+          enabled: true,
+        };
+      }
       const meta = getFormatMeta(token, l);
       return {
         id: token,
@@ -682,8 +711,12 @@ export function mountWheelView(root: HTMLElement): () => void {
     };
 
     const entries = buildToolEntries(state.toolActions, state.compatibleFormats, state.batchActions);
+    const waveformEntry = { kind: "leaf" as const, token: WAVEFORM_PNG_TOKEN };
+    const withWaveform = (state.toolActions ?? []).includes(WAVEFORM_PNG_TOKEN)
+      ? [...entries, waveformEntry]
+      : entries;
     const open = toolGroup
-      ? entries.find((entry) => entry.kind === "group" && entry.id === toolGroup)
+      ? withWaveform.find((entry) => entry.kind === "group" && entry.id === toolGroup)
       : undefined;
     if (open && open.kind === "group") {
       return [
@@ -700,7 +733,7 @@ export function mountWheelView(root: HTMLElement): () => void {
       ];
     }
 
-    return entries.map((entry): WheelActionItem => {
+    return withWaveform.map((entry): WheelActionItem => {
       if (entry.kind === "leaf") return leaf(entry.token);
       const meta = getToolGroupMeta(entry.id, l);
       return {
@@ -898,6 +931,57 @@ export function mountWheelView(root: HTMLElement): () => void {
   /** MERGE_PDF is offered only for 2+ PDFs; `A` is a no-op without it. */
   function mergePdfAvailable(): boolean {
     return state.mode === "convert" && state.batchActions.includes("MERGE_PDF");
+  }
+
+  /** ZIP is archivable when the host offers it for this selection (formats or batch actions). */
+  function zipAvailable(): boolean {
+    return (
+      state.mode === "convert" &&
+      state.files.length > 0 &&
+      (state.compatibleFormats.includes("ZIP") || state.batchActions.includes("ZIP"))
+    );
+  }
+
+  /** Discreet engine advice line for the hub (no install button yet). */
+  function engineAdviceLine(): string {
+    const advice = (state.engineAdvice ?? []).filter(
+      (a) => a && a.engine && Array.isArray(a.unlocks) && a.unlocks.length > 0,
+    );
+    if (advice.length === 0) return "";
+    const l = lang();
+    const first = advice[0] as EngineAdvice;
+    return advice.length > 1
+      ? t(l, "wheel.engineMissingMany", {
+          engine: first.engine,
+          count: first.unlocks.length,
+          more: advice.length - 1,
+        })
+      : t(l, "wheel.engineMissing", {
+          engine: first.engine,
+          count: first.unlocks.length,
+        });
+  }
+
+  /** Index of the amber "last used" sector on the formats face, or null. */
+  function lastTargetIndex(): number | null {
+    if (state.mode !== "convert" || isToolsFaceActive() || isGroupFaceActive()) return null;
+    const ordered = orderFormats(
+      state.compatibleFormats,
+      getPreferredListForState(),
+    );
+    const allTargets = Array.from(new Set([...state.batchActions, ...ordered]));
+    return lastTargetIndexOf(allTargets, state.lastSuccessfulTarget);
+  }
+
+  function isTextEditingTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof Element)) return false;
+    const el = target as HTMLElement & { isContentEditable?: boolean };
+    return (
+      el.tagName === "INPUT" ||
+      el.tagName === "TEXTAREA" ||
+      el.tagName === "SELECT" ||
+      Boolean(el.isContentEditable)
+    );
   }
 
   function mergeSizeLabelKey(
@@ -1117,6 +1201,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     showKbd: boolean;
     includeSpec: boolean;
     earKind?: "more" | "back" | null;
+    lastTargetArc?: string;
   }): string {
     const d = sectorSvgPath(opts.index, opts.count, { cornerInset: 9 });
     const pos = getSectorCenter(opts.index, opts.count, 124);
@@ -1129,6 +1214,9 @@ export function mountWheelView(root: HTMLElement): () => void {
            <path class="wheel-bubble-ear-chevron" d="${opts.earKind === "back" ? "M 38.2 -3 L 35 0 L 38.2 3" : "M 35 -3 L 38.2 0 L 35 3"}" />
          </g>`
       : "";
+    const lastTargetMarkup = opts.lastTargetArc
+      ? `<path class="wheel-last-target-arc" d="${escapeHtml(opts.lastTargetArc)}" stroke="${LAST_TARGET_ARC_COLOR}" />`
+      : "";
     return `
       <g class="${opts.classes}"
          data-slot-index="${opts.index}"
@@ -1137,6 +1225,7 @@ export function mountWheelView(root: HTMLElement): () => void {
          style="--bubble-cx:${cx}px;--bubble-cy:${cy}px;${opts.style}"
          ${opts.attrs}>
         <path class="wheel-sector-path" d="${d}" />
+        ${lastTargetMarkup}
         <g class="wheel-bubble-body" style="transform-origin:${cx}px ${cy}px">
           ${earMarkup}
           <circle class="wheel-bubble-disc" cx="${cx}" cy="${cy}" r="33" />
@@ -1221,6 +1310,7 @@ export function mountWheelView(root: HTMLElement): () => void {
       phase,
       page,
       totalPages,
+      lastSuccessfulTarget: state.lastSuccessfulTarget ?? null,
       convertingLabel: phase === "converting" ? activeActionLabel : "",
       slots: slots.map((slot) =>
         slot.kind === "item"
@@ -1248,6 +1338,7 @@ export function mountWheelView(root: HTMLElement): () => void {
 
     renderedSlotsSignature = slotSignature;
     const count = slots.length;
+    const lastIdx = lastTargetIndex();
     const puckMarkups: string[] = [];
     sectorsLayer.innerHTML = slots
       .map((slot, i) => {
@@ -1285,6 +1376,8 @@ export function mountWheelView(root: HTMLElement): () => void {
         const isPulsing = Boolean(
           pulsingSlotId && slot.kind === "item" && slot.item.id === pulsingSlotId,
         );
+        const isLastTarget =
+          slot.kind === "item" && lastIdx !== null && slot.globalIndex === lastIdx;
 
         const classes = [
           "wheel-sector-group",
@@ -1293,6 +1386,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           isActive ? "is-active" : "",
           isDimmed ? "is-dimmed" : "",
           isPulsing ? "is-pulsing" : "",
+          isLastTarget ? "is-last-target" : "",
         ]
           .filter(Boolean)
           .join(" ");
@@ -1304,6 +1398,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           isActive ? "is-active" : "",
           isDimmed ? "is-dimmed" : "",
           isPulsing ? "is-pulsing" : "",
+          isLastTarget ? "is-last-target" : "",
         ]
           .filter(Boolean)
           .join(" ");
@@ -1322,12 +1417,13 @@ export function mountWheelView(root: HTMLElement): () => void {
           count,
           classes,
           style: `--sector-accent:${escapeHtml(accent)}`,
-          attrs: `role="button" tabindex="${enabled ? "0" : "-1"}" aria-disabled="${enabled ? "false" : "true"}" aria-current="${isActive ? "true" : "false"}" aria-label="${escapeHtml(ariaLabel)}"`,
+          attrs: `role="button" tabindex="${enabled ? "0" : "-1"}" aria-disabled="${enabled ? "false" : "true"}" aria-current="${isActive ? "true" : "false"}" aria-label="${escapeHtml(ariaLabel)}"${i === lastIdx ? ` data-last-target="true" title="${escapeHtml(t(l, "wheel.lastTarget", { fmt: state.lastSuccessfulTarget ?? "" }))}"` : ""}`,
           icon,
           label,
           showKbd: true,
           includeSpec: true,
           earKind,
+          lastTargetArc: i === lastIdx ? lastTargetArcSvgPath(i, count) : undefined,
         });
       })
       .join("");
@@ -1822,6 +1918,8 @@ export function mountWheelView(root: HTMLElement): () => void {
       }
     }
 
+    const adviceLine = engineAdviceLine();
+
     const thumbVisual = thumbnailDataUrl
       ? `<img class="wheel-hub-thumb" src="${escapeHtml(thumbnailDataUrl)}" alt="" />`
       : `<div class="wheel-hub-thumb-fallback">${UI_ICONS.document}</div>`;
@@ -1829,15 +1927,20 @@ export function mountWheelView(root: HTMLElement): () => void {
     const showMultiBtn =
       state.compatibleFormats.length > 0 || state.batchActions.length > 0;
 
-    const nextHubKey = `idle:convert:${l}:${fileCount}:${state.files[0] ?? ""}:${thumbnailDataUrl ?? ""}:${showMultiBtn ? 1 : 0}:${toolsAvail ? 1 : 0}`;
+    const nextHubKey = `idle:convert:${l}:${fileCount}:${state.files[0] ?? ""}:${thumbnailDataUrl ?? ""}:${showMultiBtn ? 1 : 0}:${toolsAvail ? 1 : 0}:${adviceLine}`;
     const existingTitle = hubEl.querySelector<HTMLElement>(".wheel-hub-title");
     const existingSubtitle = hubEl.querySelector<HTMLElement>(".wheel-hub-subtitle");
+    const existingAdvice = hubEl.querySelector<HTMLElement>(".wheel-hub-advice");
     if (renderedHubKey === nextHubKey && existingTitle && existingSubtitle) {
       existingTitle.textContent = primaryName;
       existingTitle.title = state.files.join("\n");
       existingSubtitle.textContent = subtitle;
       existingSubtitle.title = subtitleTitle || subtitle;
       existingSubtitle.className = subClass ? `wheel-hub-subtitle ${subClass}` : "wheel-hub-subtitle";
+      if (existingAdvice) {
+        existingAdvice.textContent = adviceLine;
+        existingAdvice.title = adviceLine;
+      }
       const formatsOpt = hubEl.querySelector<HTMLElement>('[data-hub-face="formats"]');
       const toolsOpt = hubEl.querySelector<HTMLElement>('[data-hub-face="tools"]');
       formatsOpt?.classList.toggle("is-active", !toolsActive);
@@ -1854,6 +1957,7 @@ export function mountWheelView(root: HTMLElement): () => void {
       </div>
       <div class="wheel-hub-title" title="${escapeHtml(state.files.join("\n"))}">${escapeHtml(primaryName)}</div>
       <div class="wheel-hub-subtitle ${subClass}" title="${escapeHtml(subtitleTitle || subtitle)}">${escapeHtml(subtitle)}</div>
+      ${adviceLine ? `<div class="wheel-hub-advice" title="${escapeHtml(adviceLine)}">${escapeHtml(adviceLine)}</div>` : ""}
       ${
         showMultiBtn || toolsAvail
           ? `<div class="wheel-hub-actions">
@@ -2108,7 +2212,121 @@ export function mountWheelView(root: HTMLElement): () => void {
     );
   }
 
+  function renderPaletteProbeHtml(l: string): string {
+    const palette = spacePreviewPalette;
+    if (palette.length === 0) return "";
+    const pair = suggestedTextBackgroundPair(palette);
+    if (!pair) return "";
+    const textColor = spacePreviewContrastFlipped ? pair.background : pair.text;
+    const bgColor = spacePreviewContrastFlipped ? pair.text : pair.background;
+    const ratio = contrastRatio(textColor, bgColor);
+    const grade = wcagGrade(ratio);
+    const ratioText = t(l, "wheel.contrastProbe.ratio", {
+      ratio: ratio.toFixed(2),
+      grade: grade.label,
+    });
+    const swatches = palette
+      .map((hex) => {
+        const ink = readableTextColor(hex);
+        return `<span class="wheel-palette-swatch" style="background:${escapeHtml(hex)};color:${ink}" title="${escapeHtml(hex)}">${escapeHtml(hex)}</span>`;
+      })
+      .join("");
+    return `
+      <div class="wheel-palette-probe" data-palette-probe>
+        <div class="wheel-palette-strip" role="list" aria-label="${escapeHtml(t(l, "wheel.contrastProbe.title"))}">${swatches}</div>
+        <div class="wheel-contrast-probe" style="background:${escapeHtml(bgColor)};color:${escapeHtml(textColor)}">
+          <span class="wheel-contrast-probe-aa" aria-hidden="true">Aa</span>
+          <span class="wheel-contrast-probe-ratio">${escapeHtml(ratioText)}</span>
+          <span class="wheel-contrast-badge wheel-contrast-badge--${grade.grade.toLowerCase()}">${escapeHtml(grade.label)}</span>
+        </div>
+        <div class="wheel-contrast-probe-actions">
+          <button type="button" class="wheel-contrast-probe-btn" data-contrast-copy title="${escapeHtml(textColor)}">${escapeHtml(t(l, "wheel.contrastProbe.copyHex"))} ${escapeHtml(textColor)}</button>
+          <button type="button" class="wheel-contrast-probe-btn" data-contrast-swap>${escapeHtml(t(l, "wheel.contrastProbe.swap"))}</button>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindSpacePreviewProbeActions(): void {
+    const copyBtn = spacePreviewEl.querySelector<HTMLButtonElement>("[data-contrast-copy]");
+    const swapBtn = spacePreviewEl.querySelector<HTMLButtonElement>("[data-contrast-swap]");
+    copyBtn?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const hex = normalizeHexColor(copyBtn.title);
+      if (!hex) return;
+      copyBtn.title = hex;
+      void copyTextWithFallback(hex).catch(() => {});
+    });
+    swapBtn?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      swapBtn.blur();
+      spacePreviewContrastFlipped = !spacePreviewContrastFlipped;
+      renderSpacePreview();
+    });
+  }
+
+  function loadSpacePreviewPalette(): void {
+    const file = spacePreviewFile;
+    const requestId = ++spacePreviewPaletteRequestId;
+    spacePreviewPalette = [];
+    spacePreviewContrastFlipped = false;
+    if (!spacePreviewDataUrl) return;
+    const img = new Image();
+    img.onload = () => {
+      if (disposed || !spacePreviewOpen || spacePreviewFile !== file) return;
+      if (requestId !== spacePreviewPaletteRequestId) return;
+      try {
+        const width = img.naturalWidth || img.width;
+        const height = img.naturalHeight || img.height;
+        if (!width || !height) return;
+        const canvas = document.createElement("canvas");
+        canvas.width = 48;
+        canvas.height = Math.max(1, Math.round((48 * height) / width));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return;
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        const counts = new Map<string, number>();
+        for (let i = 0; i < data.length; i += 4) {
+          if (data[i + 3] < 24) continue;
+          const hex = normalizeHexColor(
+            `#${[data[i], data[i + 1], data[i + 2]]
+              .map((v) => v.toString(16).padStart(2, "0"))
+              .join("")}`,
+          );
+          if (!hex) continue;
+          // Quantise to 4 bits per channel so near-identical pixels share a swatch.
+          const key = `#${[
+            ((data[i] >> 4) & 15) << 4,
+            ((data[i + 1] >> 4) & 15) << 4,
+            ((data[i + 2] >> 4) & 15) << 4,
+          ]
+            .map((v) => v.toString(16).padStart(2, "0"))
+            .join("")}`;
+          counts.set(key, (counts.get(key) ?? 0) + 1);
+        }
+        const palette = Array.from(counts.entries())
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 8)
+          .map(([hex]) => hex);
+        if (palette.length === 0) return;
+        spacePreviewPalette = palette;
+        spacePreviewContrastFlipped = false;
+        renderSpacePreview();
+      } catch {
+        // Canvas taint / undecodable image: no palette probe.
+      }
+    };
+    img.onerror = () => {};
+    img.src = spacePreviewDataUrl;
+  }
+
   function renderSpacePreview(): void {
+    renderSpacePreviewInner();
+    bindSpacePreviewProbeActions();
+  }
+
+  function renderSpacePreviewInner(): void {
     if (!spacePreviewOpen || state.files.length === 0) {
       spacePreviewEl.style.display = "none";
       spacePreviewEl.innerHTML = "";
@@ -2133,6 +2351,7 @@ export function mountWheelView(root: HTMLElement): () => void {
       isAudio && hasWaveform && spacePreviewAudioDuration !== null
         ? formatAudioDuration(spacePreviewAudioDuration)
         : "";
+    const paletteHtml = renderPaletteProbeHtml(lang());
 
     spacePreviewEl.innerHTML = `
       <div class="wheel-space-preview-media">${thumbHtml}</div>
@@ -2144,6 +2363,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           ${durationText ? `<span class="wheel-space-preview-dims">${escapeHtml(durationText)}</span>` : ""}
         </div>
       </div>
+      ${paletteHtml}
     `;
     spacePreviewEl.style.display = "flex";
     if (hasWaveform) {
@@ -2181,6 +2401,9 @@ export function mountWheelView(root: HTMLElement): () => void {
     spacePreviewFile = "";
     spacePreviewPeaks = null;
     spacePreviewAudioDuration = null;
+    spacePreviewPalette = [];
+    spacePreviewContrastFlipped = false;
+    spacePreviewPaletteRequestId++;
     spacePreviewEl.style.display = "none";
     spacePreviewEl.innerHTML = "";
   }
@@ -2217,6 +2440,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           const mime = res.pngBase64.startsWith("PHN2Zy") ? "image/svg+xml" : "image/png";
           spacePreviewDataUrl = `data:${mime};base64,${res.pngBase64}`;
           renderSpacePreview();
+          loadSpacePreviewPalette();
         }
       })
       .catch(() => {});
@@ -2973,6 +3197,8 @@ export function mountWheelView(root: HTMLElement): () => void {
       toolActions: inspected.toolActions ?? [],
       groups: inspected.groups ?? [],
       availabilityMessage: inspected.availabilityMessage,
+      lastSuccessfulTarget: inspected.lastSuccessfulTarget ?? null,
+      engineAdvice: inspected.engineAdvice ?? [],
       family: inspected.family ?? null,
       imageWidth: inspected.imageWidth ?? null,
       imageHeight: inspected.imageHeight ?? null,
@@ -3482,6 +3708,21 @@ export function mountWheelView(root: HTMLElement): () => void {
     ) {
       ev.preventDefault();
       toggleGroupByType();
+      return;
+    }
+
+    if (
+      state.mode === "convert" &&
+      !ev.repeat &&
+      !ev.metaKey &&
+      !ev.ctrlKey &&
+      !ev.altKey &&
+      (ev.key === "z" || ev.key === "Z") &&
+      !isTextEditingTarget(ev.target) &&
+      zipAvailable()
+    ) {
+      ev.preventDefault();
+      void commitFormatConversion("ZIP");
       return;
     }
 

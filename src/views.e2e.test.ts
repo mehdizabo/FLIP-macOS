@@ -17,7 +17,7 @@ import type {
 import { mountBatchView } from "./views/BatchView";
 import { mountOnboardingView, ONBOARDING_COMPLETED_KEY } from "./views/OnboardingView";
 import { mountSettingsView } from "./views/SettingsView";
-import { computeContainedImageRect, mountWheelView } from "./views/WheelView";
+import { computeContainedImageRect, mountWheelView, WAVEFORM_PNG_TOKEN } from "./views/WheelView";
 
 // =========================================================================
 // Lightweight In-Memory DOM + SVG Shim (cleanly restores all globals)
@@ -4096,6 +4096,138 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       expect(toastAfterDpi).toBe(toastBefore);
       expect(toastAfterDpi.classList.contains("is-visible")).toBe(true);
       expect(toastAfterDpi.textContent).toBe(t("en", "common.saved"));
+    });
+  });
+
+  test("WheelView: amber last-target arc, Z archives, WAVEFORM_PNG slot and engine advice line", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      const labels = () =>
+        Array.from(root.querySelectorAll(".wheel-sector-group")).map(
+          (el) => el.querySelector(".wheel-sector-label")?.textContent ?? "",
+        );
+
+      // Amber arc on the last successful target (PNG at slot 0 of the offered list).
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/photo.heic"],
+        isDrag: false,
+        compatibleFormats: ["PNG", "JPG", "WEBP", "ZIP"],
+        batchActions: [],
+        toolActions: [],
+        availabilityMessage: "",
+        lastSuccessfulTarget: "PNG",
+        engineAdvice: [{ engine: "pandoc", unlocks: ["DOCX", "EPUB", "MD"] }],
+        family: "image",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+      const pngIdx = labels().indexOf("PNG");
+      expect(pngIdx).toBeGreaterThanOrEqual(0);
+      const pngSector = root.querySelector(
+        `.wheel-sector-group[data-slot-index="${pngIdx}"]`,
+      ) as unknown as ShimElement;
+      expect(pngSector.classList.contains("is-last-target")).toBe(true);
+      expect(pngSector.getAttribute("data-last-target")).toBe("true");
+      const arc = pngSector.querySelector(".wheel-last-target-arc") as unknown as
+        | ShimElement
+        | null;
+      expect(arc).not.toBeNull();
+      expect(arc!.getAttribute("stroke")).toBe("#FFB547");
+      expect(arc!.getAttribute("d")).toContain("A ");
+      // No other sector carries the marker.
+      expect(root.querySelectorAll(".wheel-last-target-arc").length).toBe(1);
+      // Discreet engine advice next to the availability subtitle in the hub.
+      expect(root.querySelector(".wheel-hub-advice")?.textContent).toBe(
+        t("en", "wheel.engineMissing", { engine: "pandoc", count: 3 }),
+      );
+
+      // A remembered target that is not offered draws no arc.
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/photo.heic"],
+        isDrag: false,
+        compatibleFormats: ["PNG", "JPG", "WEBP", "ZIP"],
+        batchActions: [],
+        toolActions: [],
+        availabilityMessage: "",
+        lastSuccessfulTarget: "MKV",
+        engineAdvice: [],
+        family: "image",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+      expect(root.querySelectorAll(".wheel-last-target-arc").length).toBe(0);
+      expect(root.querySelector(".wheel-hub-advice")).toBeNull();
+
+      // Z converts to ZIP when ZIP is offered.
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "z" }));
+      await flushMicrotasks();
+      const zipExec = harness.calls.filter((c) => c.cmd === "execute_conversion").pop();
+      expect(zipExec?.args.paths).toEqual(["/tmp/photo.heic"]);
+      expect(zipExec?.args.formats).toEqual(["ZIP"]);
+
+      // Without ZIP offered, Z is inert.
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/photo.heic"],
+        isDrag: false,
+        compatibleFormats: ["PNG", "JPG"],
+        batchActions: [],
+        toolActions: [],
+        availabilityMessage: "",
+        family: "image",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+      const execCountBefore = harness.calls.filter(
+        (c) => c.cmd === "execute_conversion",
+      ).length;
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "Z" }));
+      await flushMicrotasks();
+      expect(
+        harness.calls.filter((c) => c.cmd === "execute_conversion").length,
+      ).toBe(execCountBefore);
+
+      // WAVEFORM_PNG appears as a Tools-face slot and runs through executeConversion.
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/tone.mp3"],
+        isDrag: false,
+        compatibleFormats: ["MP3", "WAV"],
+        batchActions: [],
+        toolActions: [WAVEFORM_PNG_TOKEN],
+        availabilityMessage: "",
+        family: "audio",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "t" }));
+      await flushMicrotasks();
+      expect(labels()).toContain(t("en", "wheel.tool.waveform_short"));
+      const waveIdx = labels().indexOf(t("en", "wheel.tool.waveform_short"));
+      const waveSector = root.querySelector(
+        `.wheel-sector-group[data-slot-index="${waveIdx}"]`,
+      ) as unknown as ShimElement;
+      waveSector.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }),
+      );
+      await flushMicrotasks();
+      const waveExec = harness.calls.filter((c) => c.cmd === "execute_conversion").pop();
+      expect(waveExec?.args.paths).toEqual(["/tmp/tone.mp3"]);
+      expect(waveExec?.args.formats).toEqual([WAVEFORM_PNG_TOKEN]);
     });
   });
 });

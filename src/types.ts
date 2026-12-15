@@ -185,6 +185,11 @@ export interface CreateNewResult {
   fallbackUsed: boolean;
 }
 
+export interface EngineAdvice {
+  engine: string;
+  unlocks: string[];
+}
+
 export interface InspectFilesResult {
   files: string[];
   compatibleFormats: string[];
@@ -194,6 +199,10 @@ export interface InspectFilesResult {
   /** The selection split by file family ("Group by type"), each with its own target intersection. */
   groups?: FileGroup[];
   availabilityMessage: string;
+  /** Target of the last successful conversion for this selection, already filtered to the offered formats. */
+  lastSuccessfulTarget?: string | null;
+  /** Missing optional engines that would unlock formats for this selection. */
+  engineAdvice?: EngineAdvice[];
   family?: FormatFamily | null;
   imageWidth?: number | null;
   imageHeight?: number | null;
@@ -227,6 +236,10 @@ export interface WheelStatePayload {
   originX: number;
   originY: number;
   availabilityMessage?: string;
+  /** Target of the last successful conversion for this selection, already filtered to the offered formats. */
+  lastSuccessfulTarget?: string | null;
+  /** Missing optional engines that would unlock formats for this selection. */
+  engineAdvice?: EngineAdvice[];
   family?: FormatFamily | null;
   imageWidth?: number | null;
   imageHeight?: number | null;

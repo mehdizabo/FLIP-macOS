@@ -487,6 +487,48 @@ export interface SectorAnnouncementItem {
   disabledReason?: string;
 }
 
+/** Amber colour of the "last used" marker arc (FLIP 0.6.0 parity). */
+export const LAST_TARGET_ARC_COLOR = "#FFB547";
+
+/**
+ * Index of the sector whose format is the last successful target, or null when there is
+ * no remembered target or it is not among the offered formats. Comparison is
+ * case-insensitive and trims whitespace, like every other format token in the wheel.
+ */
+export function lastTargetIndexOf(
+  formats: readonly string[],
+  lastSuccessfulTarget?: string | null,
+): number | null {
+  const target = (lastSuccessfulTarget ?? "").trim().toUpperCase();
+  if (!target) return null;
+  const idx = formats.findIndex((f) => f.trim().toUpperCase() === target);
+  return idx >= 0 ? idx : null;
+}
+
+/**
+ * SVG arc path hugging the outer edge of sector `index` (inside the ring, over the
+ * glass). Empty string for an invalid index/count. Shorter than the full sector span so
+ * the rounded corners stay clear of the seam between neighbours.
+ */
+export function lastTargetArcSvgPath(
+  index: number,
+  count: number,
+  radius: number = WHEEL_OUTER_RADIUS - 7,
+  cx: number = WHEEL_CENTER,
+  cy: number = WHEEL_CENTER,
+): string {
+  if (count <= 0 || !Number.isInteger(index) || index < 0 || index >= count) return "";
+  const { startDeg, endDeg } = getSectorAngles(index, count);
+  const insetDeg = Math.max(4, (endDeg - startDeg) * 0.16);
+  const a0 = startDeg + insetDeg;
+  const a1 = endDeg - insetDeg;
+  if (a1 <= a0) return "";
+  const p0 = polarToCartesian(radius, a0, cx, cy);
+  const p1 = polarToCartesian(radius, a1, cx, cy);
+  const largeArc = a1 - a0 > 180 ? 1 : 0;
+  return `M ${fmtNum(p0.x)} ${fmtNum(p0.y)} A ${fmtNum(radius)} ${fmtNum(radius)} 0 ${largeArc} 1 ${fmtNum(p1.x)} ${fmtNum(p1.y)}`;
+}
+
 export function moveFormatToIndex(
   formats: readonly string[],
   fromIndex: number,
