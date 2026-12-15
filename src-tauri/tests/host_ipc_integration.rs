@@ -124,6 +124,8 @@ fn ipc_payloads_serialize_with_exact_typescript_camel_case_keys() {
         origin_x: 220.0,
         origin_y: 220.0,
         availability_message: String::new(),
+        last_successful_target: None,
+        engine_advice: Vec::new(),
         family: Some(FormatFamily::IWork),
         image_width: None,
         image_height: None,

@@ -1020,7 +1020,7 @@ mod tests {
 
         let mut prefs = AppPreferences::default();
         prefs.record_last_target("jpg", "PNG");
-        let remembered = inspect_paths_with_prefs(&[path.clone()], &prefs);
+        let remembered = inspect_paths_with_prefs(std::slice::from_ref(&path), &prefs);
         assert_eq!(remembered.last_successful_target.as_deref(), Some("PNG"));
 
         // A target that this selection cannot produce is never pointed at.
@@ -1029,6 +1029,7 @@ mod tests {
         assert_eq!(stale.last_successful_target, None);
     }
 
+    #[test]
     fn inspect_paths_offers_the_waveform_tool_for_audio_only() {
         let dir = tempfile::tempdir().unwrap();
         let prefs = AppPreferences::default();
@@ -1058,6 +1059,7 @@ mod tests {
         assert!(!mixed.tool_actions.contains(&"WAVEFORM_PNG".to_string()));
     }
 
+    #[test]
     fn inspect_paths_populates_image_dimensions_and_clears_for_non_images() {
         let dir = tempdir().unwrap();
         let prefs = AppPreferences::default();
