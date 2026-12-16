@@ -1245,6 +1245,47 @@ export async function getPreferences(): Promise<AppPreferences> {
 /** Engines the app can install with one click (Homebrew). */
 export type InstallableEngine = "pandoc" | "ffmpeg" | "ghostscript";
 
+/** Exports the preferences to a JSON file chosen with the native save panel. */
+export async function exportSettingsFile(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return "/Users/mock/Downloads/FLIP-settings-20261216.json";
+  }
+  return invoke<string | null>("export_settings_file");
+}
+
+/** Imports preferences from a JSON file chosen with the native open panel. */
+export async function importSettingsFile(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    return "/Users/mock/Downloads/FLIP-settings-20261216.json";
+  }
+  return invoke<string | null>("import_settings_file");
+}
+
+/** Downloads the latest macOS package into ~/Downloads and verifies its SHA-256. */
+export async function downloadUpdate(repoUrl?: string): Promise<{ path: string; name: string; sha256: string }> {
+  if (!isTauriRuntime()) {
+    return { path: `/Users/mock/Downloads/${repoUrl ? "FLIP" : "FLIP"}-1.0.0-macOS.dmg`, name: "FLIP-1.0.0-macOS.dmg", sha256: "0".repeat(64) };
+  }
+  return invoke<{ path: string; name: string; sha256: string }>("download_update", { repoUrl: repoUrl ?? null });
+}
+
+/** The first characters of a text file, for the Space preview. */
+export async function getTextPreview(path: string): Promise<{ text: string; truncated: boolean; bytes: number }> {
+  if (!isTauriRuntime()) {
+    return { text: `Preview of ${path}`, truncated: false, bytes: 24 };
+  }
+  return invoke<{ text: string; truncated: boolean; bytes: number }>("get_text_preview", { path });
+}
+
+/** Hides the engine suggestion for this engine from now on. */
+export async function dismissEngineAdvice(engine: string): Promise<AppPreferences> {
+  if (!isTauriRuntime()) {
+    const prefs = await getPreferences();
+    return prefs;
+  }
+  return invoke<AppPreferences>("dismiss_engine_advice", { engine });
+}
+
 /**
  * Installs an optional engine through Homebrew and resolves with its log. The wheel suggests
  * these when a missing engine would unlock formats; the Settings screen runs them.

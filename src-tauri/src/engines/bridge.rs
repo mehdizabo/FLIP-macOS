@@ -418,6 +418,36 @@ pub fn finder_reveal(paths: &[&Path], rename: bool) -> Result<RevealResult, Brid
     serde_json::from_value(val).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
 }
 
+/// A native open/save panel run by the bridge; `cancelled` is true when the user closed it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PickFileResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+/// Shows an AppKit open or save panel (`mode` = "open" | "save") and returns the chosen path.
+pub fn pick_file(
+    mode: &str,
+    title: Option<&str>,
+    default_name: Option<&str>,
+) -> Result<PickFileResult, BridgeError> {
+    let mut args = vec!["pick-file".to_string(), mode.to_string()];
+    if let Some(title) = title {
+        args.push("--title".to_string());
+        args.push(title.to_string());
+    }
+    if let Some(name) = default_name {
+        args.push("--default-name".to_string());
+        args.push(name.to_string());
+    }
+    let value = run_bridge_json(&args, 600, None)?;
+    serde_json::from_value(value).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
+}
+
 pub fn clipboard_inspect() -> Result<ClipboardInspect, BridgeError> {
     let val = run_bridge_json(&["clipboard-inspect".to_string()], 10, None)?;
     serde_json::from_value(val).map_err(|e| BridgeError::InvalidOutput(e.to_string()))

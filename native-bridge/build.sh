@@ -37,6 +37,7 @@ SDK_PATH="$(xcrun --show-sdk-path)"
   "$ROOT_DIR/Sources/Aura.swift" \
   "$ROOT_DIR/Sources/HoldRing.swift" \
   "$ROOT_DIR/Sources/FinderBridge.swift" \
+  "$ROOT_DIR/Sources/FilePanels.swift" \
   "$ROOT_DIR/Sources/MediaAndDocs.swift" \
   "$ROOT_DIR/Sources/Monitor.swift" \
   "$ROOT_DIR/Sources/main.swift" \

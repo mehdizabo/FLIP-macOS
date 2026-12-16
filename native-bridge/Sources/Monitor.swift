@@ -1163,6 +1163,7 @@ final class MonitorController {
     private var groupKeyConsumed = false
     private var spaceToggleKeyConsumed = false
     private var settingsShortcutConsumed = false
+    private var clipboardHotkeyConsumed = false
     private var mouseTriggerHeld = false
     private var lastEmittedX: Double = -9999
     private var lastEmittedY: Double = -9999
@@ -1175,6 +1176,10 @@ final class MonitorController {
 
     private static let carbonHotKeySignature: OSType = 0x464C4950 // 'FLIP'
     private static let carbonHotKeyID: UInt32 = 1
+    
+    // Clipboard convert hotkey: Cmd+Shift+F (keyCode 3)
+    private static let clipboardHotkeyKeyCode: UInt16 = 3
+    private static let clipboardHotkeyModifiers: CGEventFlags = [.maskCommand, .maskShift]
 
     private var eventTap: CFMachPort?
     private var runLoopSource: CFRunLoopSource?
@@ -1997,6 +2002,25 @@ final class MonitorController {
                 }
             } else if type == .keyUp && spaceToggleKeyConsumed {
                 spaceToggleKeyConsumed = false
+                return nil
+            }
+        }
+
+        // Cmd+Shift+F (keyCode 3) triggers clipboard convert service globally.
+        if keyCode == Self.clipboardHotkeyKeyCode {
+            let requiredMods = Self.clipboardHotkeyModifiers
+            let ignoredMods: CGEventFlags = [.maskAlternate, .maskControl]
+            let hasRequiredMods = flags.contains(requiredMods)
+            let hasIgnoredMods = !flags.intersection(ignoredMods).isEmpty
+            if type == .keyDown {
+                if !isRepeat && hasRequiredMods && !hasIgnoredMods {
+                    clipboardHotkeyConsumed = true
+                    writeJSON(["event": "clipboard_convert"])
+                    return nil
+                }
+                clipboardHotkeyConsumed = false
+            } else if type == .keyUp && clipboardHotkeyConsumed {
+                clipboardHotkeyConsumed = false
                 return nil
             }
         }

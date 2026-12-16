@@ -30,6 +30,9 @@ func printUsage() {
       create-iwork <pages|numbers|key> <output>
       feedback <tick|sound|alignment|level|generic|success|success_sound|success_haptic|error> [wav-path] [--intensity <light|medium|firm|strong>]
       notify <title> <body> [reveal-path]
+      pick-file check
+      pick-file open [--title T]
+      pick-file save [--title T] [--default-name NAME]
     """
     print(usage)
 }
@@ -360,6 +363,47 @@ func runCLI() {
             failExit("restore-from-trash: invalid JSON (expected array of {trashed, original})")
         }
         writeJSON(FinderBridge.restoreFromTrash(items))
+
+    case "pick-file":
+        guard args.count >= 2 else { failExit("pick-file <check|open|save>") }
+        let subcommand = args[1]
+        switch subcommand {
+        case "check":
+            writeJSON(FilePanels.checkSupport())
+
+        case "open":
+            var title: String? = nil
+            var i = 2
+            while i < args.count {
+                if args[i] == "--title", i + 1 < args.count {
+                    title = args[i + 1]
+                    i += 1
+                }
+                i += 1
+            }
+            // A closed panel is not a failure: exit 0 with {"ok":false,"cancelled":true}
+            // so the Rust side can tell "cancelled" from "the bridge broke".
+            writeJSON(FilePanels.pickFileOpen(title: title))
+
+        case "save":
+            var title: String? = nil
+            var defaultName: String? = nil
+            var i = 2
+            while i < args.count {
+                if args[i] == "--title", i + 1 < args.count {
+                    title = args[i + 1]
+                    i += 1
+                } else if args[i] == "--default-name", i + 1 < args.count {
+                    defaultName = args[i + 1]
+                    i += 1
+                }
+                i += 1
+            }
+            writeJSON(FilePanels.pickFileSave(title: title, defaultName: defaultName))
+
+        default:
+            failExit("Unknown pick-file subcommand: \(subcommand)")
+        }
 
     default:
         printUsage()

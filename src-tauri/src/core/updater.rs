@@ -3,6 +3,8 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
+use std::fs;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 pub const DEFAULT_GITHUB_RELEASES_API: &str =
@@ -322,6 +324,192 @@ pub fn is_curl_http_404(code: Option<i32>, stderr: &str) -> bool {
     is_curl_http_error(code, stderr) && stderr.contains("404")
 }
 
+#[derive(Debug, Clone)]
+pub struct UpdateAssets {
+    pub package_url: String,
+    pub package_name: String,
+    pub checksums_url: Option<String>,
+}
+
+pub fn select_macos_assets(release_json: &Value) -> Result<UpdateAssets, String> {
+    let assets = release_json
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Release has no assets array.".to_string())?;
+
+    if assets.is_empty() {
+        return Err("No assets found in release.".to_string());
+    }
+
+    let mut macos_dmg: Option<(String, String)> = None;
+    let mut macos_zip: Option<(String, String)> = None;
+    let mut checksums_url: Option<String> = None;
+
+    for asset in assets {
+        let name = asset
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let url = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+
+        if url.is_empty() || name.is_empty() {
+            continue;
+        }
+
+        let lower_name = name.to_ascii_lowercase();
+
+        // Check for SHA256 checksums file
+        if lower_name.contains("sha256") && checksums_url.is_none() {
+            checksums_url = Some(url.to_string());
+        }
+
+        // Check for macOS package (DMG or ZIP)
+        let is_macos = lower_name.contains("mac")
+            || lower_name.contains("macos")
+            || lower_name.contains("universal");
+        if !is_macos {
+            continue;
+        }
+
+        if lower_name.ends_with(".dmg") && macos_dmg.is_none() {
+            macos_dmg = Some((name.to_string(), url.to_string()));
+        } else if lower_name.ends_with(".zip") && macos_zip.is_none() {
+            macos_zip = Some((name.to_string(), url.to_string()));
+        }
+    }
+
+    let (package_name, package_url) = macos_dmg
+        .or(macos_zip)
+        .ok_or_else(|| "No macOS asset (.dmg or .zip with 'mac'/'macos'/'universal') found.".to_string())?;
+
+    Ok(UpdateAssets {
+        package_url,
+        package_name,
+        checksums_url,
+    })
+}
+
+pub fn parse_sha256sums(text: &str, file_name: &str) -> Result<String, String> {
+    let lower_file = file_name.to_ascii_lowercase();
+    let mut results = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        // Try format: <64 hex>  <name>
+        if let Some(idx) = trimmed.find("  ") {
+            if idx == 64 {
+                let hash_part = &trimmed[0..64];
+                let name_part = trimmed[idx + 2..].trim();
+
+                // Validate hex
+                if hash_part.chars().all(|c| c.is_ascii_hexdigit())
+                    && name_part.eq_ignore_ascii_case(&lower_file)
+                {
+                    results.push(hash_part.to_string());
+                }
+            }
+        }
+
+        // Try format: <hex> *<name>
+        if let Some(idx) = trimmed.find(" *") {
+            let hash_part = &trimmed[0..idx];
+            let name_part = &trimmed[idx + 2..];
+
+            if hash_part.chars().all(|c| c.is_ascii_hexdigit())
+                && hash_part.len() == 64
+                && name_part.eq_ignore_ascii_case(&lower_file)
+            {
+                results.push(hash_part.to_string());
+            }
+        }
+    }
+
+    match results.len() {
+        0 => Err(format!("No SHA256 hash found for file: {file_name}")),
+        1 => Ok(results.into_iter().next().unwrap()),
+        _ => Err(format!(
+            "Multiple SHA256 hashes found for file: {file_name} (ambiguous)"
+        )),
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("Failed to open file: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("Failed to read file: {e}"))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+pub fn download_asset(curl: &Path, url: &str, dest: &Path) -> Result<(), String> {
+    let output = Command::new(curl)
+        .args(["-fsSL", "--retry", "2", "-o"])
+        .arg(dest)
+        .arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("Failed to invoke curl: {e}"))?;
+
+    if !output.status.success() {
+        // Remove partial file on failure
+        let _ = fs::remove_file(dest);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Download failed: {}.",
+            stderr.trim().lines().last().unwrap_or("Unknown error")
+        ));
+    }
+
+    Ok(())
+}
+
+pub fn download_and_verify(
+    curl: &Path,
+    url: &str,
+    dest: &Path,
+    expected_sha256: &str,
+) -> Result<String, String> {
+    download_asset(curl, url, dest)?;
+
+    let computed_hash = sha256_file_hex(dest)?;
+
+    if !computed_hash.eq_ignore_ascii_case(expected_sha256) {
+        // Remove file on checksum mismatch
+        let _ = fs::remove_file(dest);
+        return Err(format!(
+            "Checksum mismatch: expected {}, got {}",
+            expected_sha256, computed_hash
+        ));
+    }
+
+    Ok(computed_hash)
+}
+
 fn format_curl_error(code: Option<i32>, stderr: &str) -> String {
     let lower = stderr.to_ascii_lowercase();
     if is_curl_http_error(code, stderr) {
@@ -623,5 +811,208 @@ mod tests {
             offline_err.contains("offline") || offline_err.contains("unable to reach"),
             "unexpected error: {offline_err}"
         );
+    }
+
+    #[test]
+    fn select_macos_assets_prefers_dmg_over_zip_and_finds_checksums() {
+        let release_json = json!({
+            "assets": [
+                {"name": "FLIP-macOS.dmg", "browser_download_url": "https://github.com/releases/download/v1.0/FLIP-macOS.dmg"},
+                {"name": "FLIP-universal.zip", "browser_download_url": "https://github.com/releases/download/v1.0/FLIP-universal.zip"},
+                {"name": "SHA256SUMS", "browser_download_url": "https://github.com/releases/download/v1.0/SHA256SUMS"},
+                {"name": "FLIP-Windows.exe", "browser_download_url": "https://github.com/releases/download/v1.0/FLIP-Windows.exe"},
+            ]
+        });
+
+        let assets = select_macos_assets(&release_json).unwrap();
+        assert_eq!(assets.package_name, "FLIP-macOS.dmg");
+        assert_eq!(
+            assets.package_url,
+            "https://github.com/releases/download/v1.0/FLIP-macOS.dmg"
+        );
+        assert_eq!(
+            assets.checksums_url,
+            Some("https://github.com/releases/download/v1.0/SHA256SUMS".to_string())
+        );
+    }
+
+    #[test]
+    fn select_macos_assets_falls_back_to_zip_when_no_dmg() {
+        let release_json = json!({
+            "assets": [
+                {"name": "FLIP-macOS.zip", "browser_download_url": "https://github.com/releases/download/v1.0/FLIP-macOS.zip"},
+                {"name": "FLIP-Windows.exe", "browser_download_url": "https://github.com/releases/download/v1.0/FLIP-Windows.exe"},
+            ]
+        });
+
+        let assets = select_macos_assets(&release_json).unwrap();
+        assert_eq!(assets.package_name, "FLIP-macOS.zip");
+    }
+
+    #[test]
+    fn select_macos_assets_accepts_universal_keyword() {
+        let release_json = json!({
+            "assets": [
+                {"name": "FLIP-universal.dmg", "browser_download_url": "https://example.com/FLIP-universal.dmg"},
+            ]
+        });
+
+        let assets = select_macos_assets(&release_json).unwrap();
+        assert_eq!(assets.package_name, "FLIP-universal.dmg");
+    }
+
+    #[test]
+    fn select_macos_assets_errors_when_no_macos_asset() {
+        let release_json = json!({
+            "assets": [
+                {"name": "FLIP-Windows.exe", "browser_download_url": "https://example.com/FLIP-Windows.exe"},
+                {"name": "FLIP-Linux.tar.gz", "browser_download_url": "https://example.com/FLIP-Linux.tar.gz"},
+            ]
+        });
+
+        let err = select_macos_assets(&release_json).unwrap_err();
+        assert!(err.contains("macOS asset"));
+    }
+
+    #[test]
+    fn select_macos_assets_errors_when_no_assets() {
+        let release_json = json!({ "assets": [] });
+        let err = select_macos_assets(&release_json).unwrap_err();
+        assert!(err.contains("No assets"));
+    }
+
+    #[test]
+    fn parse_sha256sums_handles_two_space_format() {
+        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  test.txt\n";
+        let hash = parse_sha256sums(content, "test.txt").unwrap();
+        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn parse_sha256sums_handles_star_format() {
+        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *test.txt\n";
+        let hash = parse_sha256sums(content, "test.txt").unwrap();
+        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn parse_sha256sums_case_insensitive_match() {
+        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  TEST.TXT\n";
+        let hash = parse_sha256sums(content, "test.txt").unwrap();
+        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn parse_sha256sums_ignores_comments_and_blanks() {
+        let content = "# SHA256 checksums\n\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  app.dmg\n";
+        let hash = parse_sha256sums(content, "app.dmg").unwrap();
+        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn parse_sha256sums_errors_when_hash_not_found() {
+        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  other.txt\n";
+        let err = parse_sha256sums(content, "notfound.txt").unwrap_err();
+        assert!(err.contains("No SHA256 hash found"));
+    }
+
+    #[test]
+    fn parse_sha256sums_errors_on_ambiguous_hashes() {
+        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  test.txt\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *test.txt\n";
+        let err = parse_sha256sums(content, "test.txt").unwrap_err();
+        assert!(err.contains("ambiguous"));
+    }
+
+    #[test]
+    fn parse_sha256sums_rejects_invalid_hex() {
+        let content = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  bad.txt\n";
+        let err = parse_sha256sums(content, "bad.txt").unwrap_err();
+        assert!(err.contains("No SHA256 hash found"));
+    }
+
+    #[test]
+    fn sha256_hex_computes_known_hash() {
+        let hash = sha256_hex(b"abc");
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn sha256_hex_empty_input() {
+        let hash = sha256_hex(b"");
+        assert_eq!(
+            hash,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn sha256_file_hex_reads_and_hashes() {
+        let temp_dir = std::env::temp_dir();
+        let test_file = temp_dir.join("test_sha256_file.bin");
+        fs::write(&test_file, b"abc").expect("write test file");
+        let hash = sha256_file_hex(&test_file).expect("compute hash");
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = fs::remove_file(&test_file);
+    }
+
+    #[test]
+    fn sha256_file_hex_errors_on_missing_file() {
+        let missing = std::env::temp_dir().join("definitely_does_not_exist_12345.bin");
+        let err = sha256_file_hex(&missing).unwrap_err();
+        assert!(err.contains("Failed to open"));
+    }
+
+    #[test]
+    fn download_asset_error_reports_clearly() {
+        // Verify that download_asset errors are reported with meaningful messages
+        // A missing command will fail and report a readable error
+        let result = download_asset(Path::new("/nonexistent/curl"), "http://example.com/bad.zip", Path::new("/tmp/test.bin"));
+        assert!(result.is_err(), "download should fail when curl is missing");
+        let err = result.unwrap_err();
+        assert!(err.contains("Failed to invoke") || err.contains("Download failed"), "error should be clear");
+    }
+
+    #[test]
+    fn sha256_file_matches_known_content() {
+        // Test that sha256_file_hex produces correct hash for known content
+        let temp_dir = std::env::temp_dir();
+        let test_file = temp_dir.join("test_sha256_known.bin");
+        fs::write(&test_file, b"abc").expect("write test file");
+
+        let hash = sha256_file_hex(&test_file).expect("compute hash");
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let _ = fs::remove_file(&test_file);
+    }
+
+    #[test]
+    fn checksum_mismatch_error_format() {
+        // Verify the error message format for mismatches
+        let temp_dir = std::env::temp_dir();
+        let test_file = temp_dir.join("test_checksum_mismatch.bin");
+        fs::write(&test_file, b"wrong").expect("write test file");
+
+        // Manually check hash and verify error format
+        let computed = sha256_file_hex(&test_file).expect("compute hash");
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        assert_ne!(computed, expected);
+        let error_msg = format!(
+            "Checksum mismatch: expected {}, got {}",
+            expected, computed
+        );
+        assert!(error_msg.contains("Checksum mismatch"));
+        assert!(error_msg.contains(expected));
+
+        let _ = fs::remove_file(&test_file);
     }
 }

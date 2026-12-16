@@ -570,7 +570,7 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
                 .and_then(|ext| prefs.last_target_for(ext))
                 .filter(|target| ordered.iter().any(|offered| offered == target))
                 .map(str::to_string);
-            let engine_advice = engine_advice::advice_for(
+            let engine_advice: Vec<EngineAdvice> = engine_advice::advice_for(
                 &valid.iter().map(|p| ext_lower(p)).collect::<Vec<_>>(),
                 &engine_advice::EngineAvailability {
                     pandoc: caps.pandoc,
@@ -578,7 +578,10 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
                     ghostscript: caps.ghostscript,
                     whisper: caps.whisper,
                 },
-            );
+            )
+            .into_iter()
+            .filter(|a| !prefs.is_engine_advice_dismissed(&a.engine))
+            .collect();
             InspectFilesResult {
                 files: valid
                     .into_iter()

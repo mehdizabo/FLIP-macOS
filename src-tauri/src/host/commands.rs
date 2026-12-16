@@ -6,6 +6,7 @@ use crate::core::logging::{
 use crate::core::naming::conversion_stem;
 use crate::core::preferences::{AppPreferences, RecentConversion};
 use crate::core::quick_actions::{self, QuickActionsStatus};
+use crate::core::settings_io;
 use crate::core::startup;
 use crate::core::updater::{self, UpdateCheckResult};
 use crate::engines::bridge::{
@@ -915,6 +916,231 @@ fn run_brew_install(brew: &Path, formula: &str) -> Result<String, String> {
             }
         ))
     }
+}
+
+/// A release package that was downloaded and passed its SHA-256 check.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateDownload {
+    pub path: String,
+    pub name: String,
+    pub sha256: String,
+}
+
+fn curl_text(url: &str) -> Result<String, String> {
+    let output = Command::new("/usr/bin/curl")
+        .args(["-fsSL", "--max-time", "60", "--proto", "=https", url])
+        .output()
+        .map_err(|e| format!("Could not run curl: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(format!(
+            "Download failed: {}",
+            if stderr.is_empty() {
+                "curl error".to_string()
+            } else {
+                stderr
+            }
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn releases_api_url(repo_url: Option<&str>) -> Result<String, String> {
+    let from_arg = repo_url.map(str::trim).filter(|s| !s.is_empty());
+    let from_env = std::env::var("FLIP_UPDATE_REPO_URL").ok();
+    let effective = from_arg.or(from_env.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+    match effective {
+        Some(raw) => updater::normalize_github_releases_api_url(raw),
+        None => Ok(updater::DEFAULT_GITHUB_RELEASES_API.to_string()),
+    }
+}
+
+fn unique_download_path(dir: &Path, name: &str) -> PathBuf {
+    let candidate = dir.join(name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = path.extension().and_then(|s| s.to_str());
+    for index in 2..1000 {
+        let file = match ext {
+            Some(ext) => format!("{stem} {index}.{ext}"),
+            None => format!("{stem} {index}"),
+        };
+        let candidate = dir.join(file);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}", Utc::now().timestamp()))
+}
+
+/// Downloads the macOS package of the latest release into ~/Downloads and verifies its SHA-256
+/// against the release's SHA256SUMS before returning its path (FLIP 0.6.3 update-from-the-app,
+/// macOS edition: the user drags the verified package to Applications).
+pub fn download_update_blocking(repo_url: Option<&str>) -> Result<UpdateDownload, String> {
+    let api_url = releases_api_url(repo_url)?;
+    let release_text = curl_text(&api_url)?;
+    let release: serde_json::Value = serde_json::from_str(&release_text)
+        .map_err(|e| format!("GitHub sent an unreadable release: {e}"))?;
+    let assets = updater::select_macos_assets(&release)?;
+    let checksums_url = assets.checksums_url.ok_or_else(|| {
+        "This release has no SHA256SUMS file, so the download cannot be verified.".to_string()
+    })?;
+    let sums = curl_text(&checksums_url)?;
+    let expected = updater::parse_sha256sums(&sums, &assets.package_name)?;
+    let dir = dirs::download_dir().ok_or_else(|| "No Downloads folder in this account".to_string())?;
+    let dest = unique_download_path(&dir, &assets.package_name);
+    let sha256 =
+        updater::download_and_verify(Path::new("/usr/bin/curl"), &assets.package_url, &dest, &expected)?;
+    log_event("updater.downloaded", Some(json!({ "name": assets.package_name })));
+    Ok(UpdateDownload {
+        path: dest.to_string_lossy().into_owned(),
+        name: assets.package_name,
+        sha256,
+    })
+}
+
+
+/// The first characters of a text file, for the Space preview.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TextPreview {
+    pub text: String,
+    pub truncated: bool,
+    pub bytes: u64,
+}
+
+pub const TEXT_PREVIEW_MAX_BYTES: usize = 16 * 1024;
+pub const TEXT_PREVIEW_MAX_CHARS: usize = 4000;
+
+#[tauri::command]
+pub async fn get_text_preview(path: String) -> Result<TextPreview, String> {
+    tokio::task::spawn_blocking(move || -> Result<TextPreview, String> {
+        use std::io::Read;
+        let path_ref = Path::new(&path);
+        let meta = std::fs::metadata(path_ref).map_err(|e| format!("Could not read {path}: {e}"))?;
+        if !meta.is_file() {
+            return Err("Not a file".to_string());
+        }
+        let file = std::fs::File::open(path_ref).map_err(|e| format!("Could not open {path}: {e}"))?;
+        let mut buf = Vec::new();
+        file.take(TEXT_PREVIEW_MAX_BYTES as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        let truncated = meta.len() > TEXT_PREVIEW_MAX_BYTES as u64;
+        let text: String = String::from_utf8_lossy(&buf)
+            .chars()
+            .take(TEXT_PREVIEW_MAX_CHARS)
+            .collect();
+        Ok(TextPreview {
+            text,
+            truncated,
+            bytes: meta.len(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn download_update(repo_url: Option<String>) -> Result<UpdateDownload, String> {
+    tokio::task::spawn_blocking(move || download_update_blocking(repo_url.as_deref()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn export_settings_file(
+    state: State<'_, Arc<HostState>>,
+) -> Result<Option<String>, String> {
+    let prefs = state.prefs.lock().map(|g| g.clone()).unwrap_or_default();
+    tokio::task::spawn_blocking(move || -> Result<Option<String>, String> {
+        let default_name = format!("FLIP-settings-{}.json", Utc::now().format("%Y%m%d"));
+        let picked = bridge::pick_file("save", Some("Export FLIP settings"), Some(&default_name))
+            .map_err(|e| e.to_string())?;
+        if picked.cancelled || !picked.ok {
+            return Ok(None);
+        }
+        let Some(path) = picked.path else {
+            return Ok(None);
+        };
+        let json = settings_io::export_settings(&prefs).map_err(|e| e.to_string())?;
+        std::fs::write(&path, json).map_err(|e| format!("Could not write {path}: {e}"))?;
+        log_event("settings.exported", None);
+        Ok(Some(path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn import_settings_file(
+    app: AppHandle,
+    state: State<'_, Arc<HostState>>,
+) -> Result<Option<String>, String> {
+    let current = state.prefs.lock().map(|g| g.clone()).unwrap_or_default();
+    let chosen = tokio::task::spawn_blocking(move || -> Result<Option<(String, AppPreferences)>, String> {
+        let picked = bridge::pick_file("open", Some("Import FLIP settings"), None)
+            .map_err(|e| e.to_string())?;
+        if picked.cancelled || !picked.ok {
+            return Ok(None);
+        }
+        let Some(path) = picked.path else {
+            return Ok(None);
+        };
+        let raw = std::fs::read_to_string(&path).map_err(|e| format!("Could not read {path}: {e}"))?;
+        let imported = settings_io::import_settings(&raw, &current).map_err(|e| e.to_string())?;
+        Ok(Some((path, imported)))
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let Some((path, imported)) = chosen else {
+        return Ok(None);
+    };
+
+    let saved = {
+        let mut guard = state
+            .prefs
+            .lock()
+            .map_err(|_| "Preferences lock poisoned".to_string())?;
+        let merged = merge_and_validate_preferences(imported, &guard)?;
+        let desired_login = merged.launch_at_login;
+        let actual_login = startup::is_launch_at_login_enabled();
+        if desired_login != guard.launch_at_login || desired_login != actual_login {
+            startup::set_launch_at_login(desired_login)?;
+        }
+        merged.save().map_err(|e| e.to_string())?;
+        *guard = merged.clone();
+        merged
+    };
+
+    state.sync_monitor_config();
+    let _ = app.emit("prefs:changed", &saved);
+    log_event("settings.imported", None);
+    Ok(Some(path))
+}
+
+#[tauri::command]
+pub fn dismiss_engine_advice(
+    engine: String,
+    app: AppHandle,
+    state: State<'_, Arc<HostState>>,
+) -> Result<AppPreferences, String> {
+    let saved = {
+        let mut guard = state
+            .prefs
+            .lock()
+            .map_err(|_| "Preferences lock poisoned".to_string())?;
+        guard.dismiss_engine_advice(&engine);
+        guard.save().map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    let _ = app.emit("prefs:changed", &saved);
+    Ok(saved)
 }
 
 /// One-click engine install (FLIP 0.6.0 "Installer dei motori in 1 clic"): runs Homebrew for a

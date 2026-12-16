@@ -114,6 +114,8 @@ pub struct AppPreferences {
     pub hold_to_open_ms: u32,
     #[serde(default)]
     pub last_successful_targets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub dismissed_engine_advice: Vec<String>,
 }
 
 impl Default for AppPreferences {
@@ -150,6 +152,7 @@ impl Default for AppPreferences {
             hold_to_open_enabled: false,
             hold_to_open_ms: default_hold_to_open_ms(),
             last_successful_targets: BTreeMap::new(),
+            dismissed_engine_advice: Vec::new(),
         }
     }
 }
@@ -405,6 +408,22 @@ impl AppPreferences {
             return None;
         }
         self.last_successful_targets.get(&key).map(String::as_str)
+    }
+
+    pub fn dismiss_engine_advice(&mut self, engine: &str) {
+        let normalized = engine.trim().to_lowercase();
+        if normalized.is_empty() {
+            return;
+        }
+        if !self.dismissed_engine_advice.iter().any(|e| e == &normalized) {
+            self.dismissed_engine_advice.push(normalized);
+            self.dismissed_engine_advice.sort();
+        }
+    }
+
+    pub fn is_engine_advice_dismissed(&self, engine: &str) -> bool {
+        let normalized = engine.trim().to_lowercase();
+        self.dismissed_engine_advice.iter().any(|e| e == &normalized)
     }
 
     pub fn recipe_for_format(&self, format: &str) -> Option<&Recipe> {
