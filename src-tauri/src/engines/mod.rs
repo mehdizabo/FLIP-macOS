@@ -8,16 +8,18 @@ pub mod geo;
 pub mod image;
 pub mod image_tools;
 pub mod media;
+pub mod mesh3d;
 pub mod pdf;
 pub mod pdfa;
 pub mod redact;
 pub mod transcribe;
+pub mod vector;
 
 use crate::core::logging::log_event;
 use crate::core::naming::format_extension;
 use crate::core::policy::{
     batch_actions, ext_lower, is_media_ext, outputs, validate_container, validate_input_files,
-    EngineCapabilities, ARCHIVE_EXTS, AUDIO_ALL_EXTS, GEO_EXTS, IMAGE_EXTS,
+    EngineCapabilities, ARCHIVE_EXTS, AUDIO_ALL_EXTS, GEO_EXTS, IMAGE_EXTS, MESH_EXTS,
 };
 use crate::core::preferences::{expand_tilde_path, AppPreferences};
 use crate::core::staging::JobStaging;
@@ -843,6 +845,124 @@ pub fn validate_output_with_mode(
                 ));
             }
         }
+        "SVG" => {
+            let raw = fs::read_to_string(path)?;
+            if !raw.to_ascii_lowercase().contains("<svg") {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "SVG output has no <svg> element".to_string(),
+                ));
+            }
+        }
+        "DXF" => {
+            let raw = fs::read_to_string(path)?;
+            if !raw.contains("SECTION") || !raw.contains("ENTITIES") {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "DXF output has no ENTITIES section".to_string(),
+                ));
+            }
+        }
+        "STL" => {
+            let bytes = fs::read(path)?;
+            let binary_ok = bytes.len() >= 84 && {
+                let count =
+                    u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+                count > 0 && bytes.len() == 84 + count * 50
+            };
+            let ascii_ok = bytes.starts_with(b"solid")
+                && String::from_utf8_lossy(&bytes).contains("facet");
+            if !binary_ok && !ascii_ok {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid STL (neither binary count nor ASCII facets)".to_string(),
+                ));
+            }
+        }
+        "OBJ" => {
+            let raw = fs::read_to_string(path)?;
+            let has_vertex = raw.lines().any(|l| l.starts_with("v "));
+            let has_face = raw.lines().any(|l| l.starts_with("f "));
+            if !has_vertex || !has_face {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "OBJ output lacks vertices or faces".to_string(),
+                ));
+            }
+        }
+        "PLY" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 3];
+            if f.read(&mut hdr)? < 3 || &hdr != b"ply" {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid PLY header".to_string(),
+                ));
+            }
+        }
+        "GLB" => {
+            let mut f = File::open(path)?;
+            let mut hdr = [0u8; 12];
+            if f.read(&mut hdr)? < 12 || &hdr[0..4] != b"glTF" {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid GLB header".to_string(),
+                ));
+            }
+            let version = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+            let declared = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as u64;
+            if version != 2 || declared != meta.len() {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    format!("GLB header mismatch (version {version}, length {declared})"),
+                ));
+            }
+        }
+        "GLTF" => {
+            let raw = fs::read_to_string(path)?;
+            let doc: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+                EngineError::ValidationFailed(path.display().to_string(), e.to_string())
+            })?;
+            if doc.get("asset").is_none() || doc.get("meshes").is_none() {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "glTF JSON lacks asset or meshes".to_string(),
+                ));
+            }
+        }
+        "3MF" => {
+            let file = File::open(path)?;
+            let mut zip = ZipArchive::new(file).map_err(|e| {
+                EngineError::ValidationFailed(path.display().to_string(), e.to_string())
+            })?;
+            if zip.by_name("3D/3dmodel.model").is_err() {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "3MF package lacks 3D/3dmodel.model".to_string(),
+                ));
+            }
+        }
+        "DAE" => {
+            let raw = fs::read_to_string(path)?;
+            if !raw.contains("COLLADA") || !raw.contains("<geometry") {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "DAE output is not a COLLADA document with geometry".to_string(),
+                ));
+            }
+        }
+        "FBX" => {
+            let bytes = fs::read(path)?;
+            let binary_ok = bytes.starts_with(b"Kaydara FBX Binary");
+            let ascii_ok = bytes.len() >= 64
+                && String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).contains("; FBX");
+            if !binary_ok && !ascii_ok {
+                return Err(EngineError::ValidationFailed(
+                    path.display().to_string(),
+                    "Invalid FBX header".to_string(),
+                ));
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1556,6 +1676,18 @@ fn convert_standard_unit_with_target(
     unit_progress: &dyn Fn(u8),
     explicit_video_target_mb: Option<f64>,
 ) -> Result<Vec<PathBuf>, EngineError> {
+    if ext == "svg" && format == "DXF" {
+        // SVG stays in the image family, but DXF is a vector target of its own.
+        unit_progress(40);
+        let out = staging.staged_path(&format!("output.{}", format_extension(format)));
+        vector::svg_to_dxf(source, &out)?;
+        return Ok(vec![out]);
+    }
+    if ext == "dxf" {
+        unit_progress(35);
+        let out = vector::dxf_convert(source, format, staging.dir(), prefs, cancel, unit_progress)?;
+        return Ok(vec![out]);
+    }
     if IMAGE_EXTS.contains(&ext) {
         unit_progress(35);
         // GIF is also an FFmpeg video container: media targets go through the media engine.
@@ -1678,6 +1810,9 @@ fn convert_standard_unit_with_target(
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
         geo::convert(source, format, &out)?;
         Ok(vec![out])
+    } else if MESH_EXTS.contains(&ext) {
+        unit_progress(35);
+        mesh3d::convert(source, ext, format, staging.dir(), prefs, cancel, unit_progress)
     } else if ext == "epub" && matches!(format, "TAR" | "TGZ" | "GZ" | "7Z") {
         unit_progress(35);
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));

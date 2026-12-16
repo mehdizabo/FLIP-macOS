@@ -52,6 +52,8 @@ pub enum FormatFamily {
     Document,
     IWork,
     Archive,
+    Mesh,
+    Vector,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -122,6 +124,10 @@ pub const DOC_PANDOC_ONLY_EXTS: &[&str] = &["tex", "typ", "adoc", "org", "ipynb"
 pub const IWORK_EXTS: &[&str] = &["pages", "numbers", "key"];
 pub const ARCHIVE_EXTS: &[&str] = &["zip", "tar", "gz", "tgz", "7z", "rar", "cbz"];
 pub const GEO_EXTS: &[&str] = &["gpx", "kml", "geojson"];
+/// 3D mesh formats (FLIP 1.0.4 parity: 8 formats cross-convert + render).
+pub const MESH_EXTS: &[&str] = &["stl", "obj", "ply", "glb", "gltf", "3mf", "dae", "fbx"];
+/// Vector formats outside the image family (svg stays in `IMAGE_EXTS`).
+pub const VECTOR_EXTS: &[&str] = &["dxf"];
 
 pub fn ext_lower(path: &Path) -> String {
     path.extension()
@@ -147,7 +153,11 @@ pub fn canonical_format_for_ext(ext: &str) -> String {
 pub fn family_for_ext(ext: &str) -> Option<FormatFamily> {
     let e = ext.to_ascii_lowercase();
     let es = e.as_str();
-    if IMAGE_EXTS.contains(&es) {
+    if MESH_EXTS.contains(&es) {
+        Some(FormatFamily::Mesh)
+    } else if VECTOR_EXTS.contains(&es) {
+        Some(FormatFamily::Vector)
+    } else if IMAGE_EXTS.contains(&es) {
         Some(FormatFamily::Image)
     } else if DATA_EXTS.contains(&es) || GEO_EXTS.contains(&es) {
         Some(FormatFamily::Data)
@@ -227,6 +237,10 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             if caps.ghostscript {
                 out.push("PDFA");
             }
+            // SVG carries a vector source: DXF is a first-class target of its own.
+            if e == "svg" {
+                out.push("DXF");
+            }
             // GIF is a video container too: FFmpeg converts it to the whole media matrix.
             if e == "gif" && caps.ffmpeg {
                 for t in ffmpeg_video_targets(caps) {
@@ -238,6 +252,11 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             out
         }
         e if GEO_EXTS.contains(&e) => vec!["GPX", "KML", "GEOJSON"],
+        e if MESH_EXTS.contains(&e) => vec![
+            "STL", "OBJ", "PLY", "GLB", "GLTF", "3MF", "DAE", "FBX", "PNG", "JPG", "WEBP", "BMP",
+            "PDF", "GIF", "SVG", "DXF",
+        ],
+        e if VECTOR_EXTS.contains(&e) => vec!["SVG", "DXF", "PNG", "JPG", "WEBP", "BMP", "PDF"],
         e if DATA_EXTS.contains(&e) => {
             let mut out = vec![
                 "JSON", "JSONL", "YAML", "TOML", "XML", "CSV", "TSV", "INI", "XLSX", "TXT", "HTML",
@@ -471,6 +490,8 @@ fn family_group_label(family: Option<FormatFamily>) -> &'static str {
         Some(FormatFamily::Video) => "Video",
         Some(FormatFamily::IWork) => "iWork",
         Some(FormatFamily::Archive) => "Archives",
+        Some(FormatFamily::Mesh) => "3D",
+        Some(FormatFamily::Vector) => "Vector",
         None => "Other",
     }
 }
@@ -563,6 +584,8 @@ pub fn order_formats(
                 FormatFamily::Data => "data",
                 FormatFamily::Audio => "audio",
                 FormatFamily::Video => "video",
+                FormatFamily::Mesh => "mesh",
+                FormatFamily::Vector => "vector",
                 FormatFamily::Archive => unreachable!(),
             };
             pref_map

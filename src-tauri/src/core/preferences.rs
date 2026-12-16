@@ -235,6 +235,23 @@ pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
         .map(String::from)
         .collect(),
     );
+    map.insert(
+        "mesh".to_string(),
+        vec![
+            "STL", "OBJ", "PLY", "GLB", "GLTF", "3MF", "FBX", "DAE", "PNG", "JPG", "WEBP", "BMP",
+            "PDF", "GIF", "SVG", "DXF",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
+    );
+    map.insert(
+        "vector".to_string(),
+        vec!["SVG", "DXF", "PNG", "JPG", "WEBP", "BMP", "PDF"]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+    );
     map
 }
 

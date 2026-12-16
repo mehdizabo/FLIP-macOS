@@ -30,6 +30,8 @@ func printUsage() {
       create-iwork <pages|numbers|key> <output>
       feedback <tick|sound|alignment|level|generic|success|success_sound|success_haptic|error> [wav-path] [--intensity <light|medium|firm|strong>]
       notify <title> <body> [reveal-path]
+      mesh-blueprint <mesh-buffer> <out.png|out.pdf> [label]
+      mesh-turntable <mesh-buffer> <out.gif>
       pick-file check
       pick-file open [--title T]
       pick-file save [--title T] [--default-name NAME]
@@ -363,6 +365,23 @@ func runCLI() {
             failExit("restore-from-trash: invalid JSON (expected array of {trashed, original})")
         }
         writeJSON(FinderBridge.restoreFromTrash(items))
+
+    case "mesh-blueprint":
+        guard args.count >= 3 else { failJSON("mesh-blueprint <mesh-buffer> <out.png|out.pdf> [label]") }
+        do {
+            let label = args.count >= 4 ? args[3] : nil
+            writeJSON(try MeshRender.blueprint(bufferPath: args[1], outputPath: args[2], label: label))
+        } catch {
+            failJSON(error.localizedDescription)
+        }
+
+    case "mesh-turntable":
+        guard args.count >= 3 else { failJSON("mesh-turntable <mesh-buffer> <out.gif>") }
+        do {
+            writeJSON(try MeshRender.turntable(bufferPath: args[1], outputPath: args[2]))
+        } catch {
+            failJSON(error.localizedDescription)
+        }
 
     case "pick-file":
         guard args.count >= 2 else { failExit("pick-file <check|open|save>") }
