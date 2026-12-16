@@ -242,7 +242,7 @@ export function mountOnboardingView(root: HTMLElement): () => void {
         <div class="tutorial-tabs" role="tablist" aria-labelledby="onboarding-title">
           ${tabsHtml}
         </div>
-        <div class="tutorial-panel" role="tabpanel" id="ob-tabpanel" aria-labelledby="ob-tab-${card.id}" tabindex="0">
+        <div class="tutorial-panel" role="tabpanel" id="ob-tabpanel" aria-labelledby="ob-tab-${card.id}" tabindex="0" data-tauri-drag-region="deep">
           <div class="tutorial-wheel tutorial-wheel--tab${card.id}" data-tutorial-wheel="${card.id}">
             ${buildTutorialWheelSvg(activeTab)}
             ${spaceChip}
@@ -346,9 +346,9 @@ export function mountOnboardingView(root: HTMLElement): () => void {
     }
 
     root.innerHTML = `
-      <div class="onboarding-shell">
+      <div class="onboarding-shell" data-tauri-drag-region="deep">
         <div class="onboarding-card">
-          <div class="onboarding-header" data-tauri-drag-region>
+          <div class="onboarding-header">
             <div class="onboarding-brand">
               <span class="brand-mark-svg">${UI_ICONS.flipMark}</span>
               <div>

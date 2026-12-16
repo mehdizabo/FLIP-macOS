@@ -149,9 +149,9 @@ export function mountSettingsView(root: HTMLElement): () => void {
 
   root.innerHTML = `
     <div class="settings-shell">
-      <aside class="settings-sidebar" id="settings-sidebar" aria-label="${escapeHtml(t(lang(), "nav.ariaLabel"))}">
-        <div class="sidebar-drag-strip" data-tauri-drag-region></div>
-        <div class="brand-header" data-tauri-drag-region>
+      <aside class="settings-sidebar" id="settings-sidebar" data-tauri-drag-region="deep" aria-label="${escapeHtml(t(lang(), "nav.ariaLabel"))}">
+        <div class="sidebar-drag-strip"></div>
+        <div class="brand-header">
           <span class="brand-mark-svg">${UI_ICONS.flipMark}</span>
           <div>
             <div class="brand-title">FLIP</div>
@@ -173,7 +173,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
         </div>
       </aside>
       <main class="settings-main" id="settings-main">
-        <header class="pane-header" id="settings-pane-header" data-tauri-drag-region>
+        <header class="pane-header" id="settings-pane-header" data-tauri-drag-region="deep">
           <h1 class="page-title" id="settings-page-title"></h1>
           <span class="save-toast" id="save-toast" role="status" aria-live="polite"></span>
         </header>

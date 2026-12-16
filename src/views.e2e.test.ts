@@ -3004,6 +3004,11 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     cleanups.push(dispose);
     await flushMicrotasks();
 
+    // Drag regions must cover their whole subtree ("deep"): a bare attribute only drags when the
+    // click lands on the container itself, so titles/labels would block the window drag.
+    expect(root.querySelector(".settings-sidebar")?.getAttribute("data-tauri-drag-region")).toBe("deep");
+    expect(root.querySelector("#settings-pane-header")?.getAttribute("data-tauri-drag-region")).toBe("deep");
+
     // Verify all 6 tabs switch cleanly
     const allTabs = ["general", "shortcuts", "formats", "newfile", "engines", "about"] as const;
     for (const tab of allTabs) {
@@ -3545,6 +3550,8 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     cleanups.push(dispose);
     await flushMicrotasks();
 
+    expect(root.querySelector(".batch-header")?.getAttribute("data-tauri-drag-region")).toBe("deep");
+
     // Load two image files via #batch-path-input + #batch-add-path
     const pathInput = root.querySelector<HTMLInputElement>("#batch-path-input")!;
     const addBtn = root.querySelector<HTMLButtonElement>("#batch-add-path")!;
@@ -3647,6 +3654,8 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     await flushMicrotasks();
 
     // Tutorial is the first screen: 4 clickable tabs, first card selected, back hidden
+    expect(root.querySelector(".onboarding-shell")?.getAttribute("data-tauri-drag-region")).toBe("deep");
+    expect(root.querySelector(".tutorial-panel")?.getAttribute("data-tauri-drag-region")).toBe("deep");
     const tabs = Array.from(root.querySelectorAll(".tutorial-tab"));
     expect(tabs.length).toBe(4);
     expect(tabs[0].getAttribute("aria-selected")).toBe("true");

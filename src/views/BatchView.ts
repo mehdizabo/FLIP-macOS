@@ -93,7 +93,7 @@ export function mountBatchView(root: HTMLElement): () => void {
 
   root.innerHTML = `
     <div class="batch-shell">
-      <div class="batch-header" data-tauri-drag-region>
+      <div class="batch-header" data-tauri-drag-region="deep">
         <div>
           <h1 class="page-title" id="batch-title"></h1>
           <p class="card-subtitle" id="batch-subtitle"></p>

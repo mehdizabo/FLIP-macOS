@@ -1368,6 +1368,8 @@ html[data-tauri="1"] .onboarding-shell {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .batch-header-actions {
@@ -1660,6 +1662,8 @@ html[data-tauri="1"] .onboarding-shell {
   display: flex;
   flex-direction: column;
   padding: 36px 24px 20px;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .onboarding-card {
