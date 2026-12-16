@@ -4,6 +4,7 @@
   "description": "Default capabilities for FLIP windows",
   "windows": ["wheel", "settings", "batch", "onboarding"],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-start-dragging"
   ]
 }
