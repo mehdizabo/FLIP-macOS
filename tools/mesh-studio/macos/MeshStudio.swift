@@ -1,9 +1,9 @@
 //
 //  MeshStudio.swift
-//  Mesh Studio – interfaccia macOS per il comando mesh_studio.
+//  Mesh Studio – macOS interface for the mesh_studio command.
 //
-//  Compilazione: swiftc macos/MeshStudio.swift -o .local/ui/MeshStudio
-//  Avvio:        ./"Mesh Studio.command"
+//  Build:  swiftc macos/MeshStudio.swift -o .local/ui/MeshStudio
+//  Launch: ./"Mesh Studio.command"
 //
 
 import SwiftUI
@@ -11,11 +11,11 @@ import AppKit
 import Combine
 import UniformTypeIdentifiers
 
-// MARK: - Informazioni
+// MARK: - Info
 
 enum AppInfo {
     static let name = "Mesh Studio"
-    static let tagline = "Da immagine a modello 3D, tutto in locale"
+    static let tagline = "From an image to a 3D model, entirely on your Mac"
     static let defaultOutputName = "mesh-studio-output"
 }
 
@@ -25,7 +25,7 @@ enum Formats {
 }
 
 enum AppPaths {
-    /// Radice del tool (tools/mesh-studio). Il lanciatore imposta la cwd e MESH_STUDIO_ROOT.
+    /// Tool root (tools/mesh-studio). The launcher sets the cwd and MESH_STUDIO_ROOT.
     static var root: String {
         if let env = ProcessInfo.processInfo.environment["MESH_STUDIO_ROOT"], !env.isEmpty {
             return env
@@ -50,7 +50,7 @@ enum AppPaths {
     }
 }
 
-// MARK: - Opzioni della CLI
+// MARK: - CLI options
 
 enum StudioMode: String, CaseIterable, Identifiable, Hashable {
     case images
@@ -60,8 +60,8 @@ enum StudioMode: String, CaseIterable, Identifiable, Hashable {
 
     var label: String {
         switch self {
-        case .images: return "Da immagini"
-        case .clean: return "Pulizia mesh"
+        case .images: return "From images"
+        case .clean: return "Mesh cleanup"
         }
     }
 }
@@ -91,7 +91,7 @@ enum Topology: String, CaseIterable, Identifiable, Hashable {
     var label: String {
         switch self {
         case .quad: return "Quad"
-        case .tri: return "Triangoli"
+        case .tri: return "Triangles"
         }
     }
 }
@@ -108,20 +108,20 @@ enum Limits {
     static func rangeError(_ value: Int, highDetail: Bool) -> String? {
         let maximum = maxTarget(highDetail: highDetail)
         if value < minTarget || value > maximum {
-            return "Il numero di poligoni deve essere tra \(format(minTarget)) e \(format(maximum))."
+            return "The polygon count must be between \(format(minTarget)) and \(format(maximum))."
         }
         return nil
     }
 
     static func format(_ value: Int) -> String {
         let formatter = NumberFormatter()
-        formatter.locale = Locale(identifier: "it_IT")
+        formatter.locale = Locale(identifier: "en_US")
         formatter.numberStyle = .decimal
         return formatter.string(from: NSNumber(value: value)) ?? String(value)
     }
 }
 
-// MARK: - Richiesta da eseguire
+// MARK: - Request to run
 
 struct ConversionRequest {
     var mode: StudioMode = .images
@@ -136,7 +136,7 @@ struct ConversionRequest {
     var highDetail: Bool = false
     var split: Bool = false
 
-    /// Argomenti dopo `-m mesh_studio`.
+    /// Arguments after `-m mesh_studio`.
     var meshStudioArguments: [String] {
         var arguments = [mode.rawValue] + inputs.map(\.path)
         arguments += ["--output", output.path]
@@ -167,7 +167,7 @@ struct ConversionRequest {
         return arguments
     }
 
-    /// `--target`, `--high-detail` oppure `--topology` (omesso con alto dettaglio).
+    /// `--target`, `--high-detail` or `--topology` (omitted with high detail).
     private var retopoArguments: [String] {
         var arguments: [String] = []
         if let target {
@@ -181,14 +181,14 @@ struct ConversionRequest {
         return arguments
     }
 
-    /// Comando completo del processo.
+    /// Full process command.
     var processArguments: [String] {
         ["run", "--no-project", "--python", "3.11", "python", "-m", "mesh_studio"]
             + meshStudioArguments
     }
 }
 
-// MARK: - Stato dell'interfaccia
+// MARK: - Interface state
 
 enum Phase: Equatable {
     case idle
@@ -198,10 +198,10 @@ enum Phase: Equatable {
 
     var label: String {
         switch self {
-        case .idle: return "Pronto"
-        case .running: return "Conversione in corso…"
-        case .success: return "Completato"
-        case .failure: return "Errore"
+        case .idle: return "Ready"
+        case .running: return "Converting…"
+        case .success: return "Completed"
+        case .failure: return "Error"
         }
     }
 
@@ -209,7 +209,7 @@ enum Phase: Equatable {
 }
 
 final class StudioModel: ObservableObject {
-    // Ingresso
+    // Input
     @Published var mode: StudioMode = .images {
         didSet { if mode != oldValue { resetRun() } }
     }
@@ -220,7 +220,7 @@ final class StudioModel: ObservableObject {
     @Published var outputParent: URL?
     @Published var outputName: String = AppInfo.defaultOutputName
 
-    // Opzioni
+    // Options
     @Published var quality: MeshQuality = .standard
     @Published var textureEnabled = false {
         didSet { if !textureEnabled { upscale = false } }
@@ -237,7 +237,7 @@ final class StudioModel: ObservableObject {
     }
     @Published var split = false
 
-    // Esecuzione
+    // Execution
     @Published var phase: Phase = .idle
     @Published var log = ""
     @Published var errorMessage: String?
@@ -246,9 +246,9 @@ final class StudioModel: ObservableObject {
     private var outputPipe: Pipe?
     private var cancelled = false
 
-    // MARK: Stato derivato
+    // MARK: Derived state
 
-    /// In `clean` la retopologia è sempre attiva; in `images` serve --reduce.
+    /// In `clean` retopology is always active; in `images` it needs --reduce.
     var retopoOptionsVisible: Bool { mode == .clean || reduce }
 
     var outputURL: URL? {
@@ -276,8 +276,8 @@ final class StudioModel: ObservableObject {
     var targetError: String? {
         guard retopoOptionsVisible else { return nil }
         let trimmed = targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty { return "Indica il numero di poligoni." }
-        guard let value = Int(trimmed) else { return "Il numero di poligoni non è valido." }
+        if trimmed.isEmpty { return "Enter the polygon count." }
+        guard let value = Int(trimmed) else { return "The polygon count is not valid." }
         return Limits.rangeError(value, highDetail: highDetail)
     }
 
@@ -287,7 +287,7 @@ final class StudioModel: ObservableObject {
         case .images: inputs = imageURLs
         case .clean: inputs = meshURL.map { [$0] } ?? []
         }
-        let output = outputURL ?? URL(fileURLWithPath: "/percorso/di/uscita")
+        let output = outputURL ?? URL(fileURLWithPath: "/path/to/output")
         let usesRetopo = retopoOptionsVisible
         return ConversionRequest(
             mode: mode,
@@ -315,24 +315,24 @@ final class StudioModel: ObservableObject {
         switch mode {
         case .images:
             if imageURLs.isEmpty {
-                errors.append("Aggiungi almeno una foto.")
+                errors.append("Add at least one photo.")
             }
             for url in imageURLs where !Formats.images.contains(url.pathExtension.lowercased()) {
-                errors.append("Formato immagine non supportato: \(url.lastPathComponent).")
+                errors.append("Unsupported image format: \(url.lastPathComponent).")
             }
         case .clean:
             if let mesh = meshURL {
                 if !Formats.meshes.contains(mesh.pathExtension.lowercased()) {
-                    errors.append("Formato mesh non supportato: \(mesh.lastPathComponent).")
+                    errors.append("Unsupported mesh format: \(mesh.lastPathComponent).")
                 }
             } else {
-                errors.append("Scegli una mesh di partenza.")
+                errors.append("Choose a source mesh.")
             }
         }
         if outputURL == nil {
-            errors.append("Scegli la cartella di uscita e un nome valido.")
+            errors.append("Choose the output folder and a valid name.")
         } else if outputExists {
-            errors.append("La cartella di uscita esiste già: scegli un nome nuovo.")
+            errors.append("The output folder already exists: choose a new name.")
         }
         if let targetError {
             errors.append(targetError)
@@ -342,13 +342,13 @@ final class StudioModel: ObservableObject {
 
     var canRun: Bool { !phase.isRunning && validationErrors.isEmpty }
 
-    // MARK: Azioni
+    // MARK: Actions
 
     func addImages() {
         let panel = NSOpenPanel()
-        panel.title = "Scegli le foto"
-        panel.message = "Una o più foto dello stesso oggetto (PNG, JPG, WEBP)."
-        panel.prompt = "Aggiungi"
+        panel.title = "Choose the photos"
+        panel.message = "One or more photos of the same object (PNG, JPG, WEBP)."
+        panel.prompt = "Add"
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = true
@@ -367,9 +367,9 @@ final class StudioModel: ObservableObject {
 
     func chooseMesh() {
         let panel = NSOpenPanel()
-        panel.title = "Scegli la mesh"
-        panel.message = "Formati supportati: OBJ, GLB, GLTF, PLY."
-        panel.prompt = "Scegli"
+        panel.title = "Choose the mesh"
+        panel.message = "Supported formats: OBJ, GLB, GLTF, PLY."
+        panel.prompt = "Choose"
         panel.canChooseDirectories = false
         panel.canChooseFiles = true
         panel.allowsMultipleSelection = false
@@ -379,9 +379,9 @@ final class StudioModel: ObservableObject {
 
     func chooseOutputParent() {
         let panel = NSOpenPanel()
-        panel.title = "Cartella di uscita"
-        panel.message = "Scegli dove creare la nuova cartella di uscita."
-        panel.prompt = "Scegli"
+        panel.title = "Output folder"
+        panel.message = "Choose where to create the new output folder."
+        panel.prompt = "Choose"
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
@@ -401,7 +401,7 @@ final class StudioModel: ObservableObject {
         guard canRun else { return }
         guard let uv = Self.findUV() else {
             phase = .failure
-            errorMessage = "uv non trovato. Installa uv oppure aggiungilo al PATH."
+            errorMessage = "uv not found. Install uv or add it to your PATH."
             return
         }
         guard let output = outputURL else { return }
@@ -445,14 +445,14 @@ final class StudioModel: ObservableObject {
                 self?.outputPipe = nil
                 if self?.cancelled == true {
                     self?.phase = .idle
-                    self?.appendLog("\n■ Annullato.\n")
+                    self?.appendLog("\n■ Cancelled.\n")
                 } else if finished.terminationStatus == 0 {
                     self?.phase = .success
-                    self?.appendLog("\n✔ Conversione completata: \(output.path)\n")
+                    self?.appendLog("\n✔ Conversion completed: \(output.path)\n")
                 } else {
                     self?.phase = .failure
-                    self?.errorMessage = "mesh_studio è terminato con codice \(finished.terminationStatus)."
-                    self?.appendLog("\n✖ Errore: codice \(finished.terminationStatus).\n")
+                    self?.errorMessage = "mesh_studio exited with code \(finished.terminationStatus)."
+                    self?.appendLog("\n✖ Error: code \(finished.terminationStatus).\n")
                 }
             }
         }
@@ -463,7 +463,7 @@ final class StudioModel: ObservableObject {
             self.outputPipe = pipe
         } catch {
             phase = .failure
-            errorMessage = "Avvio non riuscito: \(error.localizedDescription)"
+            errorMessage = "Failed to start: \(error.localizedDescription)"
         }
     }
 
@@ -479,7 +479,7 @@ final class StudioModel: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([output])
     }
 
-    // MARK: Supporto
+    // MARK: Support
 
     private func appendLog(_ text: String) {
         log += text
@@ -509,7 +509,7 @@ final class StudioModel: ObservableObject {
     }
 }
 
-// MARK: - Interfaccia
+// MARK: - Interface
 
 struct ContentView: View {
     @StateObject private var model = StudioModel()
@@ -537,7 +537,7 @@ struct ContentView: View {
         .frame(minWidth: 780, minHeight: 780)
     }
 
-    // MARK: Intestazione
+    // MARK: Header
 
     private var header: some View {
         HStack(spacing: 12) {
@@ -575,11 +575,11 @@ struct ContentView: View {
         }
     }
 
-    // MARK: Sezioni
+    // MARK: Sections
 
     private var modeSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("Modalità", selection: $model.mode) {
+            Picker("Mode", selection: $model.mode) {
                 ForEach(StudioMode.allCases) { mode in
                     Text(mode.label).tag(mode)
                 }
@@ -589,8 +589,8 @@ struct ContentView: View {
             .disabled(model.phase.isRunning)
             Text(
                 model.mode == .images
-                    ? "Una foto (TripoSR) o più foto dello stesso oggetto (fotogrammetria)."
-                    : "Pulisci una mesh esistente. La scelta della posa non è supportata."
+                    ? "One photo (TripoSR) or several photos of the same object (photogrammetry)."
+                    : "Clean an existing mesh. Pose selection is not supported."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -598,9 +598,9 @@ struct ContentView: View {
     }
 
     private var imagesSection: some View {
-        section("Immagini", icon: "photo.on.rectangle.angled") {
+        section("Images", icon: "photo.on.rectangle.angled") {
             if model.imageURLs.isEmpty {
-                Text("Nessuna foto selezionata.").foregroundStyle(.secondary).font(.callout)
+                Text("No photos selected.").foregroundStyle(.secondary).font(.callout)
             } else {
                 ForEach(model.imageURLs, id: \.self) { url in
                     HStack(spacing: 6) {
@@ -615,20 +615,20 @@ struct ContentView: View {
                             Image(systemName: "xmark.circle.fill")
                         }
                         .buttonStyle(.plain)
-                        .help("Rimuovi")
+                        .help("Remove")
                     }
                     .font(.callout)
                 }
             }
             HStack {
-                Button("Aggiungi foto…") { model.addImages() }
-                Button("Svuota") { model.imageURLs = [] }
+                Button("Add photos…") { model.addImages() }
+                Button("Clear") { model.imageURLs = [] }
                     .disabled(model.imageURLs.isEmpty)
             }
             Divider()
             HStack {
-                Text("Qualità mesh").frame(width: 140, alignment: .leading)
-                Picker("Qualità mesh", selection: $model.quality) {
+                Text("Mesh quality").frame(width: 140, alignment: .leading)
+                Picker("Mesh quality", selection: $model.quality) {
                     ForEach(MeshQuality.allCases) { quality in
                         Text(quality.label).tag(quality)
                     }
@@ -639,8 +639,8 @@ struct ContentView: View {
             Toggle("Texture", isOn: $model.textureEnabled)
             if model.textureEnabled {
                 HStack {
-                    Text("Dimensione texture").frame(width: 140, alignment: .leading)
-                    Picker("Dimensione texture", selection: $model.textureSize) {
+                    Text("Texture size").frame(width: 140, alignment: .leading)
+                    Picker("Texture size", selection: $model.textureSize) {
                         Text("2048").tag(2048)
                         Text("4096").tag(4096)
                     }
@@ -654,7 +654,7 @@ struct ContentView: View {
     }
 
     private var cleanSection: some View {
-        section("Mesh di partenza", icon: "cube") {
+        section("Source mesh", icon: "cube") {
             HStack(spacing: 6) {
                 if let url = model.meshURL {
                     Image(systemName: "doc")
@@ -668,22 +668,22 @@ struct ContentView: View {
                         Image(systemName: "xmark.circle.fill")
                     }
                     .buttonStyle(.plain)
-                    .help("Rimuovi")
+                    .help("Remove")
                 } else {
-                    Text("Nessuna mesh selezionata.").foregroundStyle(.secondary)
+                    Text("No mesh selected.").foregroundStyle(.secondary)
                 }
-                Button("Scegli mesh…") { model.chooseMesh() }
+                Button("Choose mesh…") { model.chooseMesh() }
             }
-            Text("Formati: OBJ, GLB, GLTF, PLY.")
+            Text("Formats: OBJ, GLB, GLTF, PLY.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Divider()
-            Toggle("Dividi in parti", isOn: $model.split)
+            Toggle("Split into parts", isOn: $model.split)
                 .disabled(!model.canSplit)
             Text(
                 model.canSplit
-                    ? "Separa le componenti geometriche della mesh."
-                    : "La divisione in parti è disponibile solo per file OBJ."
+                    ? "Separates the geometric components of the mesh."
+                    : "Splitting into parts is available only for OBJ files."
             )
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -691,23 +691,23 @@ struct ContentView: View {
     }
 
     private var retopoSection: some View {
-        section("Riduzione e topologia", icon: "arrow.down.right.and.arrow.up.left") {
+        section("Reduction and topology", icon: "arrow.down.right.and.arrow.up.left") {
             if model.mode == .images {
-                Toggle("Riduci la mesh", isOn: $model.reduce)
+                Toggle("Reduce the mesh", isOn: $model.reduce)
             }
             if model.retopoOptionsVisible {
                 HStack {
-                    Text("Poligoni").frame(width: 140, alignment: .leading)
-                    TextField("es. 5000", text: $model.targetText)
+                    Text("Polygons").frame(width: 140, alignment: .leading)
+                    TextField("e.g. 5000", text: $model.targetText)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 120)
-                    Text("tra 24 e \(model.maxTargetLabel)")
+                    Text("between 24 and \(model.maxTargetLabel)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 HStack {
-                    Text("Topologia").frame(width: 140, alignment: .leading)
-                    Picker("Topologia", selection: $model.topology) {
+                    Text("Topology").frame(width: 140, alignment: .leading)
+                    Picker("Topology", selection: $model.topology) {
                         ForEach(Topology.allCases) { topology in
                             Text(topology.label).tag(topology)
                         }
@@ -717,15 +717,15 @@ struct ContentView: View {
                     .frame(maxWidth: 240)
                     .disabled(model.highDetail)
                 }
-                Toggle("Alto dettaglio", isOn: $model.highDetail)
-                Text("Con alto dettaglio il tetto sale a 250 000 poligoni e la topologia viene scelta automaticamente.")
+                Toggle("High detail", isOn: $model.highDetail)
+                Text("With high detail the cap rises to 250,000 polygons and topology is chosen automatically.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let message = model.targetError {
                     Text(message).font(.caption).foregroundStyle(.red)
                 }
             } else {
-                Text("Attiva la riduzione per impostare poligoni, topologia e alto dettaglio.")
+                Text("Enable reduction to set polygons, topology and high detail.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -733,19 +733,19 @@ struct ContentView: View {
     }
 
     private var outputSection: some View {
-        section("Uscita", icon: "folder") {
+        section("Output", icon: "folder") {
             HStack(spacing: 6) {
-                Text("Cartella").frame(width: 140, alignment: .leading)
-                Text(model.outputParent?.path ?? "Nessuna cartella scelta")
+                Text("Folder").frame(width: 140, alignment: .leading)
+                Text(model.outputParent?.path ?? "No folder chosen")
                     .lineLimit(1)
                     .truncationMode(.middle)
                     .foregroundStyle(model.outputParent == nil ? .secondary : .primary)
                 Spacer()
-                Button("Scegli…") { model.chooseOutputParent() }
+                Button("Choose…") { model.chooseOutputParent() }
             }
             HStack(spacing: 6) {
-                Text("Nome").frame(width: 140, alignment: .leading)
-                TextField("nome-cartella", text: $model.outputName)
+                Text("Name").frame(width: 140, alignment: .leading)
+                TextField("folder-name", text: $model.outputName)
                     .textFieldStyle(.roundedBorder)
             }
             if let output = model.outputURL {
@@ -757,14 +757,14 @@ struct ContentView: View {
                 }
                 .foregroundStyle(model.outputExists ? .red : .secondary)
                 if model.outputExists {
-                    Text("Questa cartella esiste già: scegli un nome nuovo.")
+                    Text("This folder already exists: choose a new name.")
                         .font(.caption)
                         .foregroundStyle(.red)
                 }
             }
             Divider()
             VStack(alignment: .leading, spacing: 4) {
-                Text("Comando").font(.caption.weight(.semibold))
+                Text("Command").font(.caption.weight(.semibold))
                 ScrollView(.horizontal, showsIndicators: false) {
                     Text(model.commandPreview)
                         .font(.system(.caption, design: .monospaced))
@@ -773,7 +773,7 @@ struct ContentView: View {
                 }
                 .background(Color(nsColor: .textBackgroundColor))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
-                Text("Cartella di lavoro: \(AppPaths.root)")
+                Text("Working directory: \(AppPaths.root)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -782,7 +782,7 @@ struct ContentView: View {
         }
     }
 
-    // MARK: Piè di pagina
+    // MARK: Footer
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -798,12 +798,12 @@ struct ContentView: View {
             HStack(spacing: 12) {
                 statusBadge
                 Spacer()
-                Button("Rivela output") { model.revealOutput() }
+                Button("Reveal output") { model.revealOutput() }
                     .disabled(!model.outputExists)
                 if model.phase.isRunning {
-                    Button("Annulla") { model.cancel() }
+                    Button("Cancel") { model.cancel() }
                 }
-                Button(model.phase.isRunning ? "In corso…" : "Avvia conversione") { model.run() }
+                Button(model.phase.isRunning ? "Running…" : "Start conversion") { model.run() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: [.command])
                     .disabled(!model.canRun)
@@ -815,7 +815,7 @@ struct ContentView: View {
     private var logView: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                Text(model.log.isEmpty ? "Il registro dell'esecuzione apparirà qui." : model.log)
+                Text(model.log.isEmpty ? "The run log will appear here." : model.log)
                     .font(.system(.caption, design: .monospaced))
                     .foregroundStyle(model.log.isEmpty ? .secondary : .primary)
                     .textSelection(.enabled)
@@ -853,7 +853,7 @@ struct ContentView: View {
     }
 }
 
-// MARK: - Applicazione
+// MARK: - Application
 
 enum LaunchOptions {
     static var uiCheck = false
@@ -887,7 +887,7 @@ struct MeshStudioApp: App {
     }
 }
 
-// Avvio: codice di primo livello, così il file si compila con un semplice `swiftc`.
+// Launch: top-level code so the file compiles with a plain `swiftc`.
 let launchArguments = CommandLine.arguments
 if launchArguments.contains("--self-test") {
     SelfTest.run()
@@ -895,7 +895,7 @@ if launchArguments.contains("--self-test") {
 LaunchOptions.uiCheck = launchArguments.contains("--ui-check")
 MeshStudioApp.main()
 
-// MARK: - Self-test (usato da tests/ui_smoke.sh)
+// MARK: - Self-test (used by tests/ui_smoke.sh)
 
 enum SelfTest {
     static func run() -> Never {
@@ -912,17 +912,17 @@ enum SelfTest {
 
         func checkArgs(_ name: String, _ request: ConversionRequest, _ expected: [String]) {
             let actual = request.meshStudioArguments
-            check(name, actual == expected, "atteso \(expected), ottenuto \(actual)")
+            check(name, actual == expected, "expected \(expected), got \(actual)")
         }
 
-        let output = URL(fileURLWithPath: "/tmp/uscita test")
-        let imageOne = URL(fileURLWithPath: "/tmp/foto 1.png")
-        let imageTwo = URL(fileURLWithPath: "/tmp/foto2.jpg")
-        let obj = URL(fileURLWithPath: "/tmp/modello.obj")
-        let ply = URL(fileURLWithPath: "/tmp/modello.ply")
+        let output = URL(fileURLWithPath: "/tmp/output test")
+        let imageOne = URL(fileURLWithPath: "/tmp/photo 1.png")
+        let imageTwo = URL(fileURLWithPath: "/tmp/photo2.jpg")
+        let obj = URL(fileURLWithPath: "/tmp/model.obj")
+        let ply = URL(fileURLWithPath: "/tmp/model.ply")
 
         checkArgs(
-            "images complete",
+            "images with all options",
             ConversionRequest(
                 mode: .images, inputs: [imageOne, imageTwo], output: output,
                 quality: .twoK, texture: 4096, upscale: true, reduce: true,
@@ -934,7 +934,7 @@ enum SelfTest {
         )
 
         checkArgs(
-            "images senza texture",
+            "images without texture",
             ConversionRequest(
                 mode: .images, inputs: [imageOne], output: output,
                 quality: .standard, texture: nil, upscale: true, reduce: false,
@@ -944,7 +944,7 @@ enum SelfTest {
         )
 
         checkArgs(
-            "clean alto dettaglio",
+            "clean high detail",
             ConversionRequest(
                 mode: .clean, inputs: [obj], output: output,
                 quality: .standard, texture: nil, upscale: false, reduce: false,
@@ -955,7 +955,7 @@ enum SelfTest {
         )
 
         checkArgs(
-            "clean con topologia",
+            "clean with topology",
             ConversionRequest(
                 mode: .clean, inputs: [obj], output: output,
                 quality: .standard, texture: nil, upscale: false, reduce: false,
@@ -966,25 +966,25 @@ enum SelfTest {
         )
 
         checkArgs(
-            "clean senza opzioni",
+            "clean without options",
             ConversionRequest(mode: .clean, inputs: [ply], output: output),
             ["clean", ply.path, "--output", output.path]
         )
 
-        check("limite minimo", Limits.rangeError(24, highDetail: false) == nil)
-        check("limite standard", Limits.rangeError(15000, highDetail: false) == nil)
-        check("oltre limite standard", Limits.rangeError(15001, highDetail: false) != nil)
-        check("oltre limite standard con alto dettaglio", Limits.rangeError(15001, highDetail: true) == nil)
-        check("limite alto dettaglio", Limits.rangeError(250000, highDetail: true) == nil)
-        check("oltre limite alto dettaglio", Limits.rangeError(250001, highDetail: true) != nil)
-        check("sotto il minimo", Limits.rangeError(23, highDetail: false) != nil)
+        check("minimum limit", Limits.rangeError(24, highDetail: false) == nil)
+        check("standard limit", Limits.rangeError(15000, highDetail: false) == nil)
+        check("above standard limit", Limits.rangeError(15001, highDetail: false) != nil)
+        check("above standard limit with high detail", Limits.rangeError(15001, highDetail: true) == nil)
+        check("high detail limit", Limits.rangeError(250000, highDetail: true) == nil)
+        check("above high detail limit", Limits.rangeError(250001, highDetail: true) != nil)
+        check("below the minimum", Limits.rangeError(23, highDetail: false) != nil)
 
         if failures.isEmpty {
-            print("SELF-TEST OK (\(total) controlli)")
+            print("SELF-TEST OK (\(total) checks)")
             exit(0)
         } else {
             for failure in failures {
-                print("SELF-TEST FALLITO: \(failure)")
+                print("SELF-TEST FAILED: \(failure)")
             }
             exit(1)
         }

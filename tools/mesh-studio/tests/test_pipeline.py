@@ -1,4 +1,4 @@
-"""Test isolati della pipeline: niente backend reali, nessun file fuori dalla tmp."""
+"""Isolated pipeline tests: no real backends, no files outside the temp dir."""
 
 from __future__ import annotations
 
@@ -31,11 +31,11 @@ PNG_UPSCALED = b"\x89PNG\r\n\x1a\n" + b"upscaled-texture"
 
 
 # ---------------------------------------------------------------------------
-# Doppi di test
+# Test doubles
 
 
 class FakeRunner:
-    """Simula i processi backend creando gli output attesi."""
+    """Simulate backend processes by creating the expected outputs."""
 
     def __init__(
         self,
@@ -68,7 +68,7 @@ class FakeRunner:
         self.calls.append((command, Path(cwd)))
         joined = " ".join(command)
         if self.fail_on and self.fail_on in joined:
-            raise RuntimeError("errore simulato")
+            raise RuntimeError("simulated error")
         if "backends/tripo.py" in joined or "backends/multiview.py" in joined:
             self._write(Path(self._arg(command, "--output")), self.obj_text)
         elif "backends/bake.py" in joined:
@@ -96,7 +96,7 @@ class FakeCurio:
             }
         )
         if self.fail:
-            raise RuntimeError("curio rotto")
+            raise RuntimeError("curio broken")
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(OBJ_TEXT, encoding="utf-8")
@@ -121,7 +121,7 @@ class FakeParts:
     def split(self, source, directory):
         self.split_calls.append((Path(source), Path(directory)))
         if self.fail:
-            raise RuntimeError("split rotto")
+            raise RuntimeError("split broken")
         if self.return_empty:
             return []
         directory = Path(directory)
@@ -136,7 +136,7 @@ class FakeParts:
         parts = [Path(part) for part in parts]
         self.budget_calls.append((parts, target, minimum))
         if self.fail:
-            raise RuntimeError("budgets rotto")
+            raise RuntimeError("budgets broken")
         if self.budgets_override is not None:
             return list(self.budgets_override)
         return [max(minimum, target // len(parts)) for _ in parts]
@@ -190,7 +190,7 @@ class PipelineTestCase(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Modalità images
+# images mode
 
 
 class ImagesTests(PipelineTestCase):
@@ -291,7 +291,7 @@ class ImagesTests(PipelineTestCase):
 
     def test_invalid_obj_output_is_rejected(self) -> None:
         image = self.image()
-        runner = FakeRunner(obj_text="# nessuna geometria\n")
+        runner = FakeRunner(obj_text="# no geometry\n")
         with self.assertRaises(StageError):
             self.pipeline(runner=runner).run("images", [image], self.out)
         self.assertFalse(self.out.exists())
@@ -309,7 +309,7 @@ class ImagesTests(PipelineTestCase):
 
 
 # ---------------------------------------------------------------------------
-# Modalità clean
+# clean mode
 
 
 class CleanTests(PipelineTestCase):
@@ -407,7 +407,7 @@ class CleanTests(PipelineTestCase):
 
 
 # ---------------------------------------------------------------------------
-# Validazione
+# Validation
 
 
 class ValidationTests(PipelineTestCase):
@@ -522,17 +522,17 @@ class ValidationTests(PipelineTestCase):
 
 
 # ---------------------------------------------------------------------------
-# Pubblicazione atomica, manifest, processi
+# Atomic publication, manifest, processes
 
 
 class PublicationTests(PipelineTestCase):
     def test_existing_output_is_never_overwritten(self) -> None:
         self.out.mkdir()
         sentinel = self.out / "keep.txt"
-        sentinel.write_text("intatto", encoding="utf-8")
+        sentinel.write_text("intact", encoding="utf-8")
         with self.assertRaises(UsageError):
             self.pipeline().run("images", [self.image()], self.out)
-        self.assertEqual(sentinel.read_text(encoding="utf-8"), "intatto")
+        self.assertEqual(sentinel.read_text(encoding="utf-8"), "intact")
         self.assertFalse((self.out / MANIFEST_NAME).exists())
         self.assert_no_temp_dirs()
 
@@ -600,9 +600,9 @@ class SubprocessRunnerTests(unittest.TestCase):
     def test_missing_executable_is_wrapped(self) -> None:
         with self.assertRaises(StageError) as caught:
             pipeline.subprocess_runner(
-                [str(self.tmp / "non-esiste")], self.tmp
+                [str(self.tmp / "does-not-exist")], self.tmp
             )
-        self.assertIn("impossibile avviare", str(caught.exception))
+        self.assertIn("cannot start", str(caught.exception))
 
 
 # ---------------------------------------------------------------------------
@@ -660,7 +660,7 @@ class CliTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 parser.parse_args(["images", "photo.png"])
             with self.assertRaises(SystemExit):
-                parser.parse_args(["sbagliato", "photo.png", "--output", "out"])
+                parser.parse_args(["wrong", "photo.png", "--output", "out"])
             with self.assertRaises(SystemExit):
                 parser.parse_args(
                     ["images", "photo.png", "--output", "out", "--texture", "1024"]

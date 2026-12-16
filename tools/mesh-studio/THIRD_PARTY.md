@@ -1,15 +1,15 @@
-# Mesh Studio — licenze e provenienza
+# Mesh Studio — licenses and provenance
 
-Il codice originale in questa directory è distribuito sotto [GPL-3.0-only](LICENSE). La licenza MIT di FLIP resta invariata. Mesh Studio invoca programmi esterni e installa ambienti locali in `.local/`. Il repository non contiene i loro eseguibili o pesi. Per ridistribuire tali componenti occorre rispettare i rispettivi termini, inclusa la disponibilità dei sorgenti ove richiesta.
+The original code in this directory is distributed under [GPL-3.0-only](LICENSE). FLIP's MIT license remains unchanged. Mesh Studio invokes external programs and installs local environments in `.local/`. The repository does not contain their executables or weights. Redistributing those components requires complying with their respective terms, including source availability where required.
 
-| Componente | Uso e condizioni |
+| Component | Use and terms |
 | --- | --- |
-| [CurioMesh standalone](https://github.com/CurioCrafter/CurioMesh/tree/4a459fba2f97560908c2a7b75ff6e987b1103ab9/standalone) | CLI Rust di retopologia, GPL-3.0-or-later secondo Cargo.toml. Dipendenze e attribuzioni nel THIRD_PARTY_NOTICES.md upstream. |
-| [Blender](https://www.blender.org/about/license/) | Bake in processo esterno, GNU GPL, installazione separata. |
-| [TripoSR](https://github.com/VAST-AI-Research/TripoSR) | Codice MIT; [checkpoint stabilityai/TripoSR](https://huggingface.co/stabilityai/TripoSR) MIT. Lo script verifica il checkpoint con SHA-256. |
-| [DINO ViT-B/16](https://huggingface.co/facebook/dino-vitb16) | Solo configurazione Apache-2.0, senza scaricare pesi DINO separati. |
-| [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) | Codice BSD-3-Clause. Il setup opzionale scarica il [checkpoint x2plus](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.1) e ne controlla SHA-256. Non è stata verificata una licenza distinta per il file dei pesi: non presumere diritti di ridistribuzione dal solo codice. |
+| [CurioMesh standalone](https://github.com/CurioCrafter/CurioMesh/tree/4a459fba2f97560908c2a7b75ff6e987b1103ab9/standalone) | Rust retopology CLI, GPL-3.0-or-later according to Cargo.toml. Dependencies and attributions in the upstream THIRD_PARTY_NOTICES.md. |
+| [Blender](https://www.blender.org/about/license/) | Bake in an external process, GNU GPL, separate installation. |
+| [TripoSR](https://github.com/VAST-AI-Research/TripoSR) | MIT code; [stabilityai/TripoSR checkpoint](https://huggingface.co/stabilityai/TripoSR) MIT. The script verifies the checkpoint with SHA-256. |
+| [DINO ViT-B/16](https://huggingface.co/facebook/dino-vitb16) | Apache-2.0 configuration only, without downloading separate DINO weights. |
+| [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) | BSD-3-Clause code. The optional setup downloads the [x2plus checkpoint](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.1) and verifies its SHA-256. No distinct license has been verified for the weights file: do not assume redistribution rights from the code alone. |
 
-Dipendenze Python dirette di TripoSR e upscaling (versioni negli script di setup): PyTorch, NumPy, OmegaConf e scikit-image (BSD-3-Clause), Pillow (HPND), einops e trimesh (MIT), huggingface_hub e transformers (Apache-2.0), imageio (BSD-2-Clause). Python è distribuito sotto licenza PSF; uv è MIT o Apache-2.0. SwiftUI, AppKit e Metal fanno parte degli SDK Apple richiesti su macOS.
+Direct Python dependencies of TripoSR and upscaling (versions in the setup scripts): PyTorch, NumPy, OmegaConf and scikit-image (BSD-3-Clause), Pillow (HPND), einops and trimesh (MIT), huggingface_hub and transformers (Apache-2.0), imageio (BSD-2-Clause). Python is distributed under the PSF license; uv is MIT or Apache-2.0. SwiftUI, AppKit and Metal are part of the Apple SDKs required on macOS.
 
-Non inclusi: [Hunyuan3D](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1/blob/main/LICENSE) e [Hunyuan3D-Part](https://github.com/Tencent-Hunyuan/Hunyuan3D-Part) escludono l’UE dal territorio della licenza consultata. [PartPacker](https://huggingface.co/nvidia/PartPacker) è soggetto a termini non commerciali.
+Not included: [Hunyuan3D](https://github.com/Tencent-Hunyuan/Hunyuan3D-2.1/blob/main/LICENSE) and [Hunyuan3D-Part](https://github.com/Tencent-Hunyuan/Hunyuan3D-Part) exclude the EU from the territory of the license consulted. [PartPacker](https://huggingface.co/nvidia/PartPacker) is subject to non-commercial terms.

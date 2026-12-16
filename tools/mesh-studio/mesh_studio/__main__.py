@@ -1,4 +1,4 @@
-"""CLI: ``python -m mesh_studio MODE INPUT... --output NUOVA_CARTELLA [opzioni]``."""
+"""CLI: ``python -m mesh_studio MODE INPUT... --output NEW_DIR [options]``."""
 
 from __future__ import annotations
 
@@ -23,64 +23,64 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mesh_studio",
         description=(
-            "Pipeline locale: da immagini a mesh (images) oppure da mesh a mesh "
-            "pulita (clean). L'uscita è sempre una nuova cartella."
+            "Local pipeline: from images to mesh (images) or from mesh to clean "
+            "mesh (clean). The output is always a new directory."
         ),
     )
-    parser.add_argument("mode", choices=MODES, help="images oppure clean")
+    parser.add_argument("mode", choices=MODES, help="images or clean")
     parser.add_argument(
         "inputs",
         nargs="+",
         metavar="INPUT",
-        help="immagini (images) oppure una mesh (clean)",
+        help="images (images) or one mesh (clean)",
     )
     parser.add_argument(
         "--output",
         required=True,
-        metavar="NUOVA_CARTELLA",
-        help="cartella di uscita, che non deve esistere",
+        metavar="NEW_DIR",
+        help="output directory, which must not exist",
     )
     parser.add_argument(
         "--quality",
         choices=tuple(QUALITY_GRIDS),
-        help="risoluzione della griglia (images): standard, 2k, 4k",
+        help="grid resolution (images): standard, 2k, 4k",
     )
     parser.add_argument(
         "--texture",
         type=int,
         choices=sorted(TEXTURE_SIZES),
-        help="dimensione texture (images): 2048 o 4096; omesso = niente texture",
+        help="texture size (images): 2048 or 4096; omitted = no texture",
     )
     parser.add_argument(
         "--upscale",
         action="store_true",
-        help="upscala la texture (richiede --texture)",
+        help="upscale the texture (requires --texture)",
     )
     parser.add_argument(
         "--reduce",
         action="store_true",
-        help="riduci la mesh densa con retopologia (images)",
+        help="reduce the dense mesh with retopology (images)",
     )
     parser.add_argument(
         "--split",
         action="store_true",
-        help="dividi in parti prima della retopologia (clean, solo OBJ)",
+        help="split into parts before retopology (clean, OBJ only)",
     )
     parser.add_argument(
         "--target",
         type=int,
         metavar="N",
-        help="poligoni obiettivo: 24..15000, oppure fino a 250000 con --high-detail",
+        help="target polygons: 24..15000, or up to 250000 with --high-detail",
     )
     parser.add_argument(
         "--topology",
         choices=tuple(sorted(TOPOLOGIES)),
-        help="quad oppure tri (default quad; va omesso con --high-detail)",
+        help="quad or tri (default quad; must be omitted with --high-detail)",
     )
     parser.add_argument(
         "--high-detail",
         action="store_true",
-        help="alza il tetto dei poligoni e toglie la scelta della topologia",
+        help="raise the polygon cap and drop the topology choice",
     )
     return parser
 
@@ -112,7 +112,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"mesh-studio: {exc}", file=sys.stderr)
         return 1
     files = manifest.get("files", [])
-    print(f"ok: {args.output} ({len(files)} file)")
+    print(f"ok: {args.output} ({len(files)} files)")
     return 0
 
 

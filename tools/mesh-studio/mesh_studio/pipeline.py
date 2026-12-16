@@ -1,9 +1,9 @@
-"""Orchestrazione della pipeline di mesh-studio.
+"""Orchestration of the mesh-studio pipeline.
 
-Ogni stadio produce un file verificabile. L'intera esecuzione avviene in una
-cartella temporanea creata accanto all'uscita richiesta: solo al termine, con
-il manifest già scritto, la cartella viene rinominata atomicamente. In caso di
-errore la cartella temporanea viene rimossa e l'uscita non viene mai toccata.
+Every stage produces a verifiable file. The whole run happens in a temporary
+directory created next to the requested output: only at the end, with the
+manifest already written, is the directory renamed atomically. On error the
+temporary directory is removed and the output is never touched.
 """
 
 from __future__ import annotations
@@ -53,23 +53,23 @@ Runner = Callable[[Sequence[str], Path], None]
 
 
 class PipelineError(RuntimeError):
-    """Errore della pipeline."""
+    """Pipeline error."""
 
 
 class UsageError(PipelineError):
-    """Ingressi o opzioni non validi."""
+    """Invalid inputs or options."""
 
 
 class StageError(PipelineError):
-    """Uno stadio o la verifica del suo output è fallita."""
+    """A stage or the verification of its output failed."""
 
 
 @dataclass
 class Options:
-    """Opzioni della pipeline, già normalizzate dalla CLI.
+    """Pipeline options, already normalized by the CLI.
 
-    ``quality`` e ``topology`` restano ``None`` quando l'utente non li ha
-    indicati: la validazione distingue "omesso" da "default".
+    ``quality`` and ``topology`` stay ``None`` when the user did not pass
+    them: validation tells "omitted" apart from "default".
     """
 
     quality: str | None = None
@@ -83,19 +83,19 @@ class Options:
 
 
 # ---------------------------------------------------------------------------
-# Validazione
+# Validation
 
 
 def _validate_target(target: int | None, high_detail: bool) -> None:
     if target is None:
-        raise UsageError("--target è obbligatorio")
+        raise UsageError("--target is required")
     if isinstance(target, bool) or not isinstance(target, int):
-        raise UsageError("--target deve essere un numero intero")
+        raise UsageError("--target must be an integer")
     maximum = TARGET_MAX_HIGH_DETAIL if high_detail else TARGET_MAX
     if not TARGET_MIN <= target <= maximum:
-        extra = "" if high_detail else " (con --high-detail il tetto sale a 250000)"
+        extra = "" if high_detail else " (with --high-detail the cap rises to 250000)"
         raise UsageError(
-            f"--target fuori intervallo: {target}; ammesso {TARGET_MIN}..{maximum}{extra}"
+            f"--target out of range: {target}; allowed {TARGET_MIN}..{maximum}{extra}"
         )
 
 
@@ -105,82 +105,82 @@ def validate_request(
     output: Path,
     options: Options,
 ) -> None:
-    """Valida modo, ingressi, uscita e opzioni prima di toccare il disco."""
+    """Validate mode, inputs, output and options before touching the disk."""
 
     if mode not in MODES:
-        raise UsageError(f"modo sconosciuto: {mode!r}; usare images oppure clean")
+        raise UsageError(f"unknown mode: {mode!r}; use images or clean")
     paths = [Path(item) for item in inputs]
     if not paths:
-        raise UsageError("specificare almeno un file di ingresso")
+        raise UsageError("specify at least one input file")
     output = Path(output)
     if output.exists() or output.is_symlink():
-        raise UsageError(f"la cartella di uscita esiste già: {output}")
+        raise UsageError(f"output directory already exists: {output}")
 
     for path in paths:
         if not path.exists():
-            raise UsageError(f"file di ingresso non trovato: {path}")
+            raise UsageError(f"input file not found: {path}")
         if not path.is_file():
-            raise UsageError(f"l'ingresso non è un file: {path}")
+            raise UsageError(f"input is not a file: {path}")
 
     if options.texture is not None and options.texture not in TEXTURE_SIZES:
-        raise UsageError("--texture ammette solo 2048 oppure 4096")
+        raise UsageError("--texture accepts only 2048 or 4096")
     if options.topology is not None and options.topology not in TOPOLOGIES:
-        raise UsageError("--topology ammette solo quad oppure tri")
+        raise UsageError("--topology accepts only quad or tri")
 
     if mode == "images":
         for path in paths:
             if path.suffix.lower() not in IMAGE_SUFFIXES:
                 raise UsageError(
-                    f"immagine non supportata: {path} (ammessi PNG, JPG, WEBP)"
+                    f"unsupported image: {path} (PNG, JPG, WEBP allowed)"
                 )
         if options.quality is not None and options.quality not in QUALITY_GRIDS:
-            raise UsageError("--quality ammette solo standard, 2k oppure 4k")
+            raise UsageError("--quality accepts only standard, 2k or 4k")
         if options.split:
-            raise UsageError("--split è disponibile solo con clean")
+            raise UsageError("--split is only available with clean")
         if options.upscale and options.texture is None:
-            raise UsageError("--upscale richiede --texture")
+            raise UsageError("--upscale requires --texture")
         if options.reduce:
             _validate_target(options.target, options.high_detail)
             if options.high_detail and options.topology is not None:
-                raise UsageError("--topology va omesso con --high-detail")
+                raise UsageError("--topology must be omitted with --high-detail")
         else:
             if options.target is not None:
-                raise UsageError("--target richiede --reduce")
+                raise UsageError("--target requires --reduce")
             if options.topology is not None:
-                raise UsageError("--topology richiede --reduce")
+                raise UsageError("--topology requires --reduce")
             if options.high_detail:
-                raise UsageError("--high-detail richiede --reduce")
+                raise UsageError("--high-detail requires --reduce")
         return
 
     # clean
     if len(paths) != 1:
-        raise UsageError("clean accetta un solo file di ingresso")
+        raise UsageError("clean accepts a single input file")
     source = paths[0]
     if source.suffix.lower() not in MESH_SUFFIXES:
         raise UsageError(
-            f"mesh non supportata: {source} (ammessi OBJ, GLB, GLTF, PLY)"
+            f"unsupported mesh: {source} (OBJ, GLB, GLTF, PLY allowed)"
         )
     if options.split and source.suffix.lower() != ".obj":
-        raise UsageError("--split è disponibile solo per file OBJ")
+        raise UsageError("--split is only available for OBJ files")
     if options.texture is not None:
-        raise UsageError("--texture è disponibile solo con images")
+        raise UsageError("--texture is only available with images")
     if options.upscale:
-        raise UsageError("--upscale è disponibile solo con images")
+        raise UsageError("--upscale is only available with images")
     if options.quality is not None:
-        raise UsageError("--quality è disponibile solo con images")
+        raise UsageError("--quality is only available with images")
     if options.reduce:
-        raise UsageError("--reduce è disponibile solo con images")
+        raise UsageError("--reduce is only available with images")
     _validate_target(options.target, options.high_detail)
     if options.high_detail and options.topology is not None:
-        raise UsageError("--topology va omesso con --high-detail")
+        raise UsageError("--topology must be omitted with --high-detail")
 
 
 # ---------------------------------------------------------------------------
-# Esecuzione di processi
+# Running processes
 
 
 def subprocess_runner(command: Sequence[str], cwd: Path) -> None:
-    """Esegue un processo e converte ogni fallimento in :class:`StageError`."""
+    """Run a process and turn any failure into a :class:`StageError`."""
 
     argv = [str(part) for part in command]
     try:
@@ -193,19 +193,19 @@ def subprocess_runner(command: Sequence[str], cwd: Path) -> None:
             check=False,
         )
     except OSError as exc:
-        raise StageError(f"impossibile avviare il processo {argv[0]}: {exc}") from exc
+        raise StageError(f"cannot start process {argv[0]}: {exc}") from exc
     if process.returncode != 0:
         details = (process.stderr or "").strip() or (process.stdout or "").strip()
         if len(details) > 4000:
             details = details[-4000:]
-        message = f"comando fallito (exit {process.returncode}): {' '.join(argv)}"
+        message = f"command failed (exit {process.returncode}): {' '.join(argv)}"
         if details:
             message = f"{message}\n{details}"
         raise StageError(message)
 
 
 # ---------------------------------------------------------------------------
-# Verifiche
+# Verifications
 
 
 def _verify_obj(path: Path) -> None:
@@ -220,14 +220,14 @@ def _verify_obj(path: Path) -> None:
                 has_face = True
             if has_vertex and has_face:
                 return
-    raise StageError(f"OBJ non valido (mancano vertici o facce): {path}")
+    raise StageError(f"invalid OBJ (missing vertices or faces): {path}")
 
 
 def _verify_png(path: Path) -> None:
     with path.open("rb") as handle:
         header = handle.read(len(PNG_SIGNATURE))
     if header != PNG_SIGNATURE:
-        raise StageError(f"PNG non valido: {path}")
+        raise StageError(f"invalid PNG: {path}")
 
 
 def _verify_mesh(path: Path) -> None:
@@ -238,24 +238,24 @@ def _verify_mesh(path: Path) -> None:
         with path.open("rb") as handle:
             header = handle.read(4)
         if header != b"glTF":
-            raise StageError(f"GLB non valido: {path}")
+            raise StageError(f"invalid GLB: {path}")
     elif suffix == ".gltf":
         text = path.read_text(encoding="utf-8", errors="replace").lstrip()
         if not text.startswith("{"):
-            raise StageError(f"GLTF non valido: {path}")
+            raise StageError(f"invalid GLTF: {path}")
     elif suffix == ".ply":
         with path.open("rb") as handle:
             header = handle.read(3)
         if header != b"ply":
-            raise StageError(f"PLY non valido: {path}")
+            raise StageError(f"invalid PLY: {path}")
 
 
 def _verify_file(path: Path, kind: str = "any") -> None:
     path = Path(path)
     if not path.is_file():
-        raise StageError(f"output mancante: {path}")
+        raise StageError(f"missing output: {path}")
     if path.stat().st_size <= 0:
-        raise StageError(f"output vuoto: {path}")
+        raise StageError(f"empty output: {path}")
     if kind == "obj":
         _verify_obj(path)
     elif kind == "png":
@@ -265,7 +265,7 @@ def _verify_file(path: Path, kind: str = "any") -> None:
 
 
 # ---------------------------------------------------------------------------
-# Utilità su file
+# File utilities
 
 
 def _sha256(path: Path) -> str:
@@ -325,13 +325,13 @@ def _jsonable(value):
 
 
 def merge_obj(sources: Sequence[Path], destination: Path) -> None:
-    """Unisce più OBJ in uno solo, rimappando gli indici di vertici e facce."""
+    """Merge several OBJ files into one, remapping vertex and face indices."""
 
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     totals = {"v": 0, "vt": 0, "vn": 0}
     with destination.open("w", encoding="utf-8") as out:
-        out.write("# mesh-studio: mesh unita dalle parti\n")
+        out.write("# mesh-studio: mesh merged from parts\n")
         for index, source in enumerate(sources):
             local = {"v": 0, "vt": 0, "vn": 0}
             out.write(f"o part_{index:03d}\n")
@@ -357,7 +357,7 @@ def merge_obj(sources: Sequence[Path], destination: Path) -> None:
                                 components[position] = str(value + totals[key])
                         refs.append("/".join(components))
                     out.write("f " + " ".join(refs) + "\n")
-                # o/g/s/usemtl/mtllib: la geometria unita non li conserva.
+                # o/g/s/usemtl/mtllib: the merged geometry does not keep them.
             for key in totals:
                 totals[key] += local[key]
 
@@ -367,11 +367,11 @@ def merge_obj(sources: Sequence[Path], destination: Path) -> None:
 
 
 class Pipeline:
-    """Compone gli stadi e pubblica l'uscita in modo atomico.
+    """Compose the stages and publish the output atomically.
 
-    ``root`` è la radice del progetto (quella che contiene ``backends/`` e
-    ``.local/``). ``runner`` esegue un processo; ``curio`` e ``parts`` sono i
-    moduli colleghi, caricati pigramente se non iniettati (utile nei test).
+    ``root`` is the project root (the one containing ``backends/`` and
+    ``.local/``). ``runner`` runs a process; ``curio`` and ``parts`` are the
+    sibling modules, loaded lazily if not injected (handy in tests).
     """
 
     def __init__(
@@ -388,7 +388,7 @@ class Pipeline:
         self._stages: list[dict] = []
         self._work: Path | None = None
 
-    # -- moduli colleghi ---------------------------------------------------
+    # -- sibling modules ---------------------------------------------------
 
     def _curio(self):
         if self._curio_module is None:
@@ -400,7 +400,7 @@ class Pipeline:
             self._parts_module = importlib.import_module(".parts", package=__package__)
         return self._parts_module
 
-    # -- percorso pubblico -------------------------------------------------
+    # -- public path -------------------------------------------------------
 
     def run(
         self,
@@ -430,12 +430,12 @@ class Pipeline:
             _write_manifest(staging, manifest)
             _verify_file(staging / FINAL_MESH_NAME, "obj")
             if output_path.exists() or output_path.is_symlink():
-                raise UsageError(f"la cartella di uscita esiste già: {output_path}")
+                raise UsageError(f"output directory already exists: {output_path}")
             try:
                 os.rename(staging, output_path)
             except OSError as exc:
                 raise UsageError(
-                    f"impossibile pubblicare la cartella di uscita {output_path}: {exc}"
+                    f"cannot publish output directory {output_path}: {exc}"
                 ) from exc
             staging = None  # type: ignore[assignment]
             return manifest
@@ -443,7 +443,7 @@ class Pipeline:
             if staging is not None:
                 shutil.rmtree(staging, ignore_errors=True)
 
-    # -- manifest e stadi --------------------------------------------------
+    # -- manifest and stages -----------------------------------------------
 
     def _execute(
         self, mode: str, inputs: Sequence[Path], work: Path, options: Options
@@ -527,8 +527,8 @@ class Pipeline:
             self.runner(argv, self.root)
         except PipelineError:
             raise
-        except Exception as exc:  # noqa: BLE001 - qualunque errore diventa StageError
-            raise StageError(f"stadio {name} fallito: {exc}") from exc
+        except Exception as exc:  # noqa: BLE001 - any error becomes a StageError
+            raise StageError(f"stage {name} failed: {exc}") from exc
         for path, kind in expected:
             _verify_file(path, kind)
         self._record(
@@ -539,7 +539,7 @@ class Pipeline:
             extra=extra,
         )
 
-    # -- stadi condivisi ---------------------------------------------------
+    # -- shared stages -----------------------------------------------------
 
     def _retopo(
         self,
@@ -564,7 +564,7 @@ class Pipeline:
                 high_detail=bool(options.high_detail),
             )
         except Exception as exc:  # noqa: BLE001
-            raise StageError(f"retopologia fallita ({label}): {exc}") from exc
+            raise StageError(f"retopology failed ({label}): {exc}") from exc
         _verify_file(output, "obj")
         extra = {
             "target": effective_target,
@@ -576,7 +576,7 @@ class Pipeline:
         self._record(label, started, outputs=[output], extra=extra)
         return result
 
-    # -- modo images -------------------------------------------------------
+    # -- images mode -------------------------------------------------------
 
     def _run_images(
         self, inputs: Sequence[Path], work: Path, options: Options
@@ -654,7 +654,7 @@ class Pipeline:
         for leftover in (DENSE_NAME, BAKED_NAME, UPSCALED_NAME):
             _remove_if_exists(work / leftover)
 
-    # -- modo clean --------------------------------------------------------
+    # -- clean mode --------------------------------------------------------
 
     def _run_clean(self, source: Path, work: Path, options: Options) -> None:
         if not options.split:
@@ -669,10 +669,10 @@ class Pipeline:
         try:
             raw_parts = parts_module.split(source=source, directory=raw_dir)
         except Exception as exc:  # noqa: BLE001
-            raise StageError(f"divisione in parti fallita: {exc}") from exc
+            raise StageError(f"part split failed: {exc}") from exc
         raw_parts = [Path(item) for item in raw_parts]
         if not raw_parts:
-            raise StageError("la divisione in parti non ha prodotto alcun file")
+            raise StageError("the part split produced no files")
         normalized: list[Path] = []
         for item in raw_parts:
             if not item.is_absolute():
@@ -688,16 +688,16 @@ class Pipeline:
                 parts=normalized, target=options.target, minimum=MIN_PART_TARGET
             )
         except Exception as exc:  # noqa: BLE001
-            raise StageError(f"calcolo dei budget fallito: {exc}") from exc
+            raise StageError(f"budget computation failed: {exc}") from exc
         budgets = list(budgets)
         if len(budgets) != len(normalized):
             raise StageError(
-                "budget in numero diverso dalle parti: "
-                f"{len(budgets)} budget per {len(normalized)} parti"
+                "budget count differs from part count: "
+                f"{len(budgets)} budgets for {len(normalized)} parts"
             )
         for budget in budgets:
             if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
-                raise StageError(f"budget non valido: {budget!r}")
+                raise StageError(f"invalid budget: {budget!r}")
         self._record(
             "budgets",
             started,

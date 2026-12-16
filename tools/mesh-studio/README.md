@@ -1,52 +1,52 @@
-# Mesh Studio per macOS
+# Mesh Studio for macOS
 
-Apri **Mesh Studio.command** con un doppio clic. Scegli **Immagini** per generare una mesh da una foto oppure la modalità di pulizia per ridurre una mesh esistente. Indica una cartella di destinazione **nuova** per ogni conversione. La prima apertura compila la finestra SwiftUI.
+Double-click **Mesh Studio.command**. Choose **From images** to generate a mesh from a photo or **Mesh cleanup** to reduce an existing mesh. Select a **new output folder** for each conversion. The first launch compiles the SwiftUI interface.
 
-Mesh Studio funziona indipendentemente da FLIP. I comandi seguenti si eseguono da `tools/mesh-studio`.
+Mesh Studio works independently of FLIP. The following commands run from `tools/mesh-studio`.
 
-## Preparazione
+## Setup
 
-Su Apple Silicon servono gli strumenti da riga di comando di Xcode, Git, [uv](https://docs.astral.sh/uv/) e Python 3.11 (gestibile con uv). Installa solo i componenti necessari. La prima installazione richiede rete; i processi di conversione usano poi i file locali in `.local/`.
+On Apple Silicon you need the Xcode command line tools, Git, [uv](https://docs.astral.sh/uv/) and Python 3.11 (manageable with uv). Install only the components you need. The first installation requires network access; conversion processes then use the local files in `.local/`.
 
-| Funzione | Preparazione |
+| Feature | Setup |
 | --- | --- |
-| Foto singola → mesh densa | `bash scripts/setup_tripo.sh` per TripoSR. Il checkpoint occupa circa 1,7 GB. |
-| Pulizia o riduzione | `bash scripts/setup_curio.sh` con Cargo e Rust, oppure imposta `CURIOMESH_BIN` sul percorso assoluto della CLI standalone. |
-| Texture | Installa Blender in `/Applications/Blender.app`. Versione provata: 5.2.3. |
-| Ingrandimento della texture | `bash scripts/setup_upscale.sh` per Real-ESRGAN x2plus. |
+| Single photo → dense mesh | `bash scripts/setup_tripo.sh` for TripoSR. The checkpoint takes about 1.7 GB. |
+| Cleanup or reduction | `bash scripts/setup_curio.sh` with Cargo and Rust, or set `CURIOMESH_BIN` to the absolute path of the standalone CLI. |
+| Texture | Install Blender in `/Applications/Blender.app`. Tested version: 5.2.3. |
+| Texture upscaling | `bash scripts/setup_upscale.sh` for Real-ESRGAN x2plus. |
 
-## Prova con la sedia di esempio
+## Try it with the sample chair
 
-Dopo il setup di TripoSR e CurioMesh, genera la mesh densa e poi usa il suo OBJ come ingresso per la riduzione. Per ripetere la prova scegli nomi di cartella diversi e aggiorna anche il percorso del secondo input.
+After setting up TripoSR and CurioMesh, generate the dense mesh and then use its OBJ as input for reduction. To repeat the run, choose different folder names and update the second input path as well.
 
 ```sh
-uv run --no-project --python 3.11 python -m mesh_studio images .local/tripo/TripoSR/examples/chair.png --output .local/demo-densa
-uv run --no-project --python 3.11 python -m mesh_studio clean .local/demo-densa/model.obj --target 3000 --topology quad --output .local/demo-quad
+uv run --no-project --python 3.11 python -m mesh_studio images .local/tripo/TripoSR/examples/chair.png --output .local/demo-dense
+uv run --no-project --python 3.11 python -m mesh_studio clean .local/demo-dense/model.obj --target 3000 --topology quad --output .local/demo-quad
 ```
 
-Per ottenere direttamente il modello ridotto con texture 4K ingrandita a 8K, dopo aver preparato anche Blender e Real-ESRGAN:
+To get the reduced model directly with a 4K texture upscaled to 8K, after also preparing Blender and Real-ESRGAN:
 
 ```sh
 uv run --no-project --python 3.11 python -m mesh_studio images .local/tripo/TripoSR/examples/chair.png --reduce --target 3000 --texture 4096 --upscale --output .local/demo-texture
 ```
 
-Apri `model.obj`. Per spostarlo, copia l’intera cartella: il modello con texture usa anche `textured.mtl` e `texture.png`. In `manifest.json` trovi le impostazioni, i tempi e le impronte dei file. Nella prova sulla sedia con obiettivo 3.000 sono usciti 3.242 quad: il numero di facce richiesto è una stima.
+Open `model.obj`. To move it, copy the whole folder: the textured model also uses `textured.mtl` and `texture.png`. `manifest.json` holds the settings, timings and file fingerprints. In the chair test with a target of 3,000 the result was 3,242 quads: the requested face count is an estimate.
 
-## Controlli e limiti
+## Controls and limits
 
-- **Foto singola:** PNG, JPEG o WebP. Preferisci un soggetto isolato con sfondo trasparente. TripoSR stima le superfici nascoste; controlla il retro prima di usare il modello.
-- **Qualità:** `--quality standard`, `2k` o `4k` seleziona una griglia di estrazione di 256, 384 o 512. Questi nomi indicano profili di dettaglio geometrico, indipendenti dai pixel della texture.
-- **Texture:** ometti `--texture` per esportare solo la geometria. Con `--texture 2048` o `--texture 4096`, Blender trasferisce i colori della mesh densa su un atlante UV. `--upscale` raddoppia le dimensioni di questo atlante. L’ingrandimento non recupera dettagli assenti dalla foto.
-- **Riduzione:** aggiungi `--reduce` in modalità immagini. In `clean` è già attiva. Usa `--target` da 24 a 15.000 e `--topology quad` o `--topology tri`. Con `--high-detail` il limite sale a 250.000 e la topologia viene impostata su quad. CurioMesh può discostarsi dal target; per parti OBJ sotto 12 triangoli usa la modalità per dettaglio.
-- **Pulizia:** accetta OBJ, GLB, glTF e PLY. `clean --split` opera solo su OBJ e conserva anche i singoli file delle parti. Separa le componenti che non condividono spigoli; non riconosce abiti o arti fusi nella stessa superficie. La posa non viene modificata. Conserva l’originale per materiali e texture.
+- **Single photo:** PNG, JPEG or WebP. Prefer an isolated subject on a transparent background. TripoSR estimates hidden surfaces; check the back before using the model.
+- **Quality:** `--quality standard`, `2k` or `4k` selects an extraction grid of 256, 384 or 512. These names denote geometric detail profiles, independent of texture pixels.
+- **Texture:** omit `--texture` to export geometry only. With `--texture 2048` or `--texture 4096`, Blender transfers the dense mesh colours onto a UV atlas. `--upscale` doubles the size of this atlas. Upscaling does not recover detail that is absent from the photo.
+- **Reduction:** add `--reduce` in images mode. In `clean` it is already active. Use `--target` from 24 to 15,000 and `--topology quad` or `--topology tri`. With `--high-detail` the limit rises to 250,000 and topology is forced to quad. CurioMesh may deviate from the target; for OBJ parts under 12 triangles, Mesh Studio automatically uses CurioMesh’s detail mode.
+- **Cleanup:** accepts OBJ, GLB, glTF and PLY. `clean --split` works only on OBJ and also keeps the individual files of each part. It separates components that do not share edges; it does not recognise clothing or limbs merged into the same surface. The pose is not modified. Keep the original for materials and textures.
 
-## Verifica locale
+## Local verification
 
 ```sh
 bash tests/ui_smoke.sh
 .local/tripo/bin/python -m unittest discover -s tests
 ```
 
-Il primo comando compila e apre brevemente la finestra. Per esercitare tutti gli stadi servono anche i relativi programmi e pesi locali.
+The first command compiles and briefly opens the window. Exercising every stage also requires the corresponding programs and local weights.
 
-Licenza del progetto: [GPL-3.0-only](LICENSE). Vedi [componenti e pesi](THIRD_PARTY.md) per le condizioni dei singoli strumenti.
+Project license: [GPL-3.0-only](LICENSE). See [components and weights](THIRD_PARTY.md) for the terms of each tool.
