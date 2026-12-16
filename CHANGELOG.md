@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Wave 7 — the last three things Windows 1.0.4 had and we did not.**
+  - **Settings file.** Export the preferences to a JSON file and import them on another Mac through native save/open panels. Importing keeps *this* Mac's engine paths, conversion history and last targets, turns imported watch folders off, and normalises the dismissed-engine list.
+  - **Update from the app, verified.** "Scarica e verifica" (Settings ▸ About) asks GitHub for the latest release, picks the macOS asset (`.dmg` first, `.zip` otherwise), reads its hash from the release's `SHA256SUMS`, downloads it into ~/Downloads with curl and **only keeps it if the SHA-256 matches**; a mismatch deletes the file. You then drag the verified package to Applications yourself — the app never overwrites its own bundle.
+  - **Clipboard shortcut.** `Cmd+Shift+F` anywhere saves whatever is on the pasteboard (image, PDF, RTF, link, text) to a temporary file and opens the wheel on it.
+  - **The wheel follows the mouse wheel** to move between slices, shows its warnings in a dark box under the cursor, previews text files with Space, and the missing-engine hint is a link that opens Settings ▸ Engines (with a × to stop suggesting that engine).
+  - **Interactive tutorial.** The first screen is now four clickable tabs with a mini wheel showing drag-and-release, hold, the keys inside the wheel and Space/clipboard, before the permission steps.
+  - **PRIVACY.md** for the macOS build.
 - **Wave 6 — the Windows refinements that were still missing.** Everything the original does around a conversion, not another format:
   - **The wheel remembers what worked.** Each successful conversion records the target per source extension; the next time the same kind of file is selected the wheel draws an **amber arc** (#FFB547) on that slice, and only when that target is still offered here.
   - **Missing engines are suggested.** When a selection contains files a missing engine would unlock, the wheel says so in one line ("Manca pandoc: sbloccherebbe 2 formati"). The maths lives in a pure `engine_advice` module (pandoc, ffmpeg, ghostscript, whisper — `tesseract` is absent because OCR runs through Vision).

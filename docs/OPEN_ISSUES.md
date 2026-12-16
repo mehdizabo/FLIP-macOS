@@ -4,6 +4,14 @@
 
 ## Open
 
+### ISSUE-012 · limitation · Wave 7 (file impostazioni, aggiornamento verificato, hotkey appunti, tutorial) provata con test, non nell'app
+- Date: 2026-12-16
+- Status: open
+- Context: Gate verdi al merge (Rust 340 lib + suite, clippy -D warnings, tsc 0, bun 131+, build, bridge con `pick-file check`). NON provati nell'app: il pannello AppKit `pick-file open/save` (nessun test headless: apre una UI modale), l'export/import vero attraverso i due pannelli, `Cmd+Shift+F` con un event tap reale, il download di un aggiornamento (non esiste ancora una release macOS pubblicata con `SHA256SUMS`), lo scroll della ruota, l'avviso scuro, l'anteprima testo con Spazio, il tutorial a 4 schede, la sezione Motori cliccabile.
+- Location: src-tauri/src/core/{settings_io.rs,updater.rs,preferences.rs}, src-tauri/src/host/{commands.rs,monitor.rs}, native-bridge/Sources/{FilePanels.swift,Monitor.swift,main.swift}, src/views/{WheelView.ts,SettingsView.ts,OnboardingView.ts}, src/ipc.ts
+- Impact: Da provare a mano: Impostazioni ▸ Generale ▸ File delle impostazioni (Esporta…/Importa…), Impostazioni ▸ About ▸ Aggiornamenti (Controlla ora → se c'è una versione più nuova → Scarica e verifica), `Cmd+Shift+F` con un'immagine negli appunti, rotella sulla ruota aperta, Spazio su un .txt, prima schermata del tutorial.
+- Nota: per provare il download serve una release con un asset macOS e un `SHA256SUMS`; senza `SHA256SUMS` il download si rifiuta per design.
+
 ### ISSUE-011 · limitation · Wave 6 (arco ultimo target, motori, Z, waveform, provino WCAG) provata con test, non nell'app
 - Date: 2026-12-16
 - Status: open
