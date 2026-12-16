@@ -294,6 +294,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
                 "WEBP",
                 "HEIC",
                 "TIFF",
+                "BMP",
                 "TXT",
                 "DOCX",
                 "MD",
@@ -303,6 +304,7 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
                 "EPUB",
                 "FB2",
                 "RST",
+                "JSON",
                 "OPTIMIZE_PDF",
                 "STRIP_METADATA",
             ];
@@ -319,6 +321,14 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             ];
             if caps.pandoc {
                 out.extend(["ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX"]);
+            }
+            // FLIP 1.0.4: plain text and Markdown become one record per non-empty line.
+            if matches!(e, "txt" | "md" | "markdown") {
+                out.extend(["JSON", "CSV"]);
+            }
+            // The .epub file itself is packed, like the ZIP every file gets.
+            if e == "epub" {
+                out.extend(["TAR", "TGZ", "GZ", "7Z"]);
             }
             // PDF/A through an intermediate PDF, same capability as a PDF source.
             if caps.ghostscript {
@@ -357,7 +367,14 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
             }
             out
         }
-        e if ARCHIVE_EXTS.contains(&e) => vec!["UNZIP", "ZIP", "TAR", "TGZ", "GZ", "7Z"],
+        e if ARCHIVE_EXTS.contains(&e) => {
+            let mut out = vec!["UNZIP", "ZIP", "TAR", "TGZ", "GZ", "7Z"];
+            // A comic book archive is a folder of page images: it can become a book.
+            if e == "cbz" {
+                out.extend(["PDF", "EPUB", "TXT"]);
+            }
+            out
+        }
         e if SUBTITLE_EXTS.contains(&e) => {
             if caps.ffmpeg {
                 subtitle_targets()
@@ -1081,12 +1098,12 @@ mod tests {
         assert!(txt_pd.contains(&"RST".to_string()));
         assert!(txt_pd.contains(&"ZIP".to_string()));
         // 14 direct targets (PDF, DOCX, MD, HTML, TXT, RTF, ODT, PNG, JPG, WEBP, HEIC, EPUB,
-        // FB2, RST) + 6 Pandoc-only targets, minus TXT itself (the source format), plus ZIP.
-        // = 13 + 6 + 1 = 20.
-        for needed in ["ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX"] {
+        // FB2, RST) + 6 Pandoc-only targets, minus TXT itself (the source format), plus JSON
+        // and CSV (one record per line, FLIP 1.0.4), plus ZIP. = 13 + 6 + 2 + 1 = 22.
+        for needed in ["ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX", "JSON", "CSV"] {
             assert!(txt_pd.contains(&needed.to_string()), "TXT with Pandoc missing {needed}: {txt_pd:?}");
         }
-        assert_eq!(txt_pd.len(), 20);
+        assert_eq!(txt_pd.len(), 22);
 
         // A Pandoc-only source offers the full document matrix minus its own format.
         let tex_pd = outputs(&["paper.tex"], &with_pd);
@@ -1104,6 +1121,25 @@ mod tests {
         let s1: HashSet<_> = ordered.iter().collect();
         let s2: HashSet<_> = txt_pd.iter().collect();
         assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn flip_1_0_4_alignment_targets_are_offered_only_where_upstream_has_them() {
+        let native = EngineCapabilities::native_only();
+        let has = |p: &str, t: &str| outputs(&[p], &native).contains(&t.to_string());
+        for src in ["note.txt", "readme.md", "readme.markdown"] {
+            assert!(has(src, "JSON") && has(src, "CSV"), "{src} must offer JSON and CSV");
+        }
+        assert!(!has("letter.rtf", "JSON") && !has("letter.docx", "CSV"));
+        assert!(has("scan.pdf", "BMP") && has("scan.pdf", "JSON"));
+        for t in ["TAR", "TGZ", "GZ", "7Z", "ZIP"] {
+            assert!(has("book.epub", t), "EPUB must offer {t}");
+        }
+        assert!(!has("book.epub", "UNZIP"));
+        for t in ["PDF", "EPUB", "TXT", "UNZIP"] {
+            assert!(has("issue.cbz", t), "CBZ must offer {t}");
+        }
+        assert!(!has("bundle.zip", "PDF") && !has("bundle.7z", "EPUB"));
     }
 
     #[test]

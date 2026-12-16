@@ -1,5 +1,6 @@
 pub mod archive;
 pub mod bridge;
+pub mod comic;
 pub mod create_new;
 pub mod data;
 pub mod document;
@@ -1659,6 +1660,8 @@ fn convert_standard_unit_with_target(
             return convert_pdfa_unit(source, staging, tools, cancel, unit_progress);
         }
         pdf::convert(source, format, staging.dir(), prefs, tools, cancel, unit_progress)
+    } else if ext == "cbz" && matches!(format, "PDF" | "EPUB" | "TXT") {
+        comic::convert(source, format, staging.dir(), cancel, unit_progress)
     } else if ARCHIVE_EXTS.contains(&ext) {
         unit_progress(35);
         if format == "UNZIP" {
@@ -1674,6 +1677,11 @@ fn convert_standard_unit_with_target(
         unit_progress(40);
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
         geo::convert(source, format, &out)?;
+        Ok(vec![out])
+    } else if ext == "epub" && matches!(format, "TAR" | "TGZ" | "GZ" | "7Z") {
+        unit_progress(35);
+        let out = staging.staged_path(&format!("output.{}", format_extension(format)));
+        archive::pack_single_file(source, format, &out, cancel)?;
         Ok(vec![out])
     } else {
         // Text documents reach PDF/A through an intermediate PDF; the sub-folder keeps the

@@ -1444,6 +1444,30 @@ fn repack_entry_name(extract_dir: &Path, file: &Path) -> Result<String, EngineEr
     Ok(name)
 }
 
+/// Packs one file as it is (no extraction) into TAR, TGZ, GZ or 7Z.
+pub fn pack_single_file(
+    source: &Path,
+    target_format: &str,
+    out_path: &Path,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(), EngineError> {
+    let files = vec![source.to_path_buf()];
+    match target_format.trim().to_ascii_uppercase().as_str() {
+        "TAR" => tar_files(&files, out_path, cancel),
+        "TGZ" => tgz_files(&files, out_path, cancel),
+        "GZ" => gz_file(&files, out_path, cancel),
+        "7Z" => {
+            let name = source
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(|| EngineError::Unsupported("Source has no file name.".to_string()))?
+                .to_string();
+            write_sevenz_archive(&files, &[name], out_path, cancel)
+        }
+        other => Err(EngineError::Unsupported(format!("Unsupported single-file pack target `{other}`."))),
+    }
+}
+
 /// Stamps a staged repack tree the same way `zip_files` treats its sources: compressed
 /// writers (`OpenOptions::create_new`) refuse an existing path, so a stale output from a
 /// retry fails loudly instead of being overwritten.
@@ -2092,5 +2116,36 @@ mod tests {
             "expected entry-budget refusal, got: {res:?}"
         );
         assert!(!huge_out.exists(), "refused oversized folder must not create output");
+    }
+}
+
+#[cfg(test)]
+mod pack_single_file_tests {
+    use super::*;
+
+    #[test]
+    fn packs_the_file_itself_into_each_single_file_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("book.epub");
+        fs::write(&src, b"PK fake epub bytes").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        for (fmt, magic) in [
+            ("TAR", &b"ustar"[..]),
+            ("TGZ", &[0x1F, 0x8B][..]),
+            ("GZ", &[0x1F, 0x8B][..]),
+            ("7Z", &[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C][..]),
+        ] {
+            let out = dir.path().join(format!("out.{}", fmt.to_ascii_lowercase()));
+            pack_single_file(&src, fmt, &out, &cancel).unwrap();
+            let bytes = fs::read(&out).unwrap();
+            if fmt == "TAR" {
+                assert_eq!(&bytes[257..262], magic);
+                assert!(bytes.windows(9).any(|w| w == b"book.epub"), "TAR keeps the file name");
+            } else {
+                assert!(bytes.starts_with(magic), "{fmt} has the wrong signature");
+            }
+            assert!(pack_single_file(&src, fmt, &out, &cancel).is_err(), "{fmt} must refuse to overwrite");
+        }
+        assert!(pack_single_file(&src, "ZIP", &dir.path().join("x.zip"), &cancel).is_err());
     }
 }
