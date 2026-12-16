@@ -622,6 +622,52 @@ pub fn convert_via_pandoc(
     Ok(())
 }
 
+fn escape_csv_field(field: &str) -> String {
+    if field.contains(',') || field.contains('"') || field.contains('\r') || field.contains('\n') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn convert_text_to_data(source: &Path, fmt: &str, output: &Path) -> Result<(), EngineError> {
+    let meta = fs::metadata(source)?;
+    if meta.len() > MAX_TEXT_READ_BYTES {
+        return Err(EngineError::ConversionFailed(
+            "Text file exceeds 2 MiB limit".to_string(),
+        ));
+    }
+    let bytes = fs::read(source)?;
+    let raw = decode_text_bytes(&bytes);
+    if raw.trim().is_empty() {
+        return Err(EngineError::ConversionFailed("Text file is empty.".to_string()));
+    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized
+        .split('\n')
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+
+    if fmt == "JSON" {
+        let payload: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .map(|(i, text)| serde_json::json!({"line": i + 1, "text": text}))
+            .collect();
+        let json_str = serde_json::to_string_pretty(&payload)
+            .map_err(|_| EngineError::ConversionFailed("JSON serialization failed".to_string()))?;
+        fs::write(output, json_str)?;
+    } else if fmt == "CSV" {
+        let mut csv = "line,text\n".to_string();
+        for (i, text) in lines.iter().enumerate() {
+            csv.push_str(&format!("{},{}\n", i + 1, escape_csv_field(text)));
+        }
+        fs::write(output, csv)?;
+    }
+    Ok(())
+}
+
 fn decode_text_bytes(bytes: &[u8]) -> String {
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         if let Ok(s) = std::str::from_utf8(rest) {
@@ -5448,6 +5494,12 @@ pub fn convert(
 
     unit_progress(25);
 
+    // 0.5) Text to JSON/CSV
+    if matches!(ext.as_str(), "txt" | "md" | "markdown") && matches!(fmt.as_str(), "JSON" | "CSV") {
+        convert_text_to_data(source, &fmt, &output)?;
+        return Ok(vec![output]);
+    }
+
     // 1) Apple iWork (.pages, .numbers, .key)
     if matches!(ext.as_str(), "pages" | "numbers" | "key") {
         bridge::convert_doc(source, &fmt, &output, &prefs.pdf_page_size, Some(cancel))?;
@@ -5853,6 +5905,97 @@ pub fn convert(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_to_json_with_crlf_blank_lines_and_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("test.txt");
+        let stage = tempfile::tempdir().unwrap();
+        let prefs = AppPreferences::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tools = DetectedTools {
+            ffmpeg: None,
+            ffprobe: None,
+            pandoc: None,
+            bridge: None,
+            pages: false,
+            numbers: false,
+            keynote: false,
+            whisper: None,
+            whisper_model: None,
+            ghostscript: None,
+        };
+
+        fs::write(&txt, "line 1\r\nline 2\r\n\r\n  line 3  \r\n").unwrap();
+        let outs = convert(&txt, "JSON", stage.path(), &prefs, &tools, &cancel, &|_| {})
+            .expect("TXT -> JSON should succeed");
+        assert_eq!(outs.len(), 1);
+        let json_text = fs::read_to_string(&outs[0]).unwrap();
+        let data: Vec<serde_json::Value> = serde_json::from_str(&json_text).unwrap();
+        assert_eq!(data.len(), 3);
+        assert_eq!(data[0]["line"], 1);
+        assert_eq!(data[0]["text"], "line 1");
+        assert_eq!(data[1]["line"], 2);
+        assert_eq!(data[1]["text"], "line 2");
+        assert_eq!(data[2]["line"], 3);
+        assert_eq!(data[2]["text"], "line 3");
+    }
+
+    #[test]
+    fn markdown_to_csv_with_comma_and_quote() {
+        let dir = tempfile::tempdir().unwrap();
+        let md = dir.path().join("test.md");
+        let stage = tempfile::tempdir().unwrap();
+        let prefs = AppPreferences::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tools = DetectedTools {
+            ffmpeg: None,
+            ffprobe: None,
+            pandoc: None,
+            bridge: None,
+            pages: false,
+            numbers: false,
+            keynote: false,
+            whisper: None,
+            whisper_model: None,
+            ghostscript: None,
+        };
+
+        fs::write(&md, "simple line\nline with, comma\nline with \"quote\"\n").unwrap();
+        let outs = convert(&md, "CSV", stage.path(), &prefs, &tools, &cancel, &|_| {})
+            .expect("MD -> CSV should succeed");
+        let csv_text = fs::read_to_string(&outs[0]).unwrap();
+        assert!(csv_text.contains("line,text"));
+        assert!(csv_text.contains("1,simple line"));
+        assert!(csv_text.contains("2,\"line with, comma\""));
+        assert!(csv_text.contains("3,\"line with \"\"quote\"\"\""));
+    }
+
+    #[test]
+    fn whitespace_only_file_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let txt = dir.path().join("empty.txt");
+        let stage = tempfile::tempdir().unwrap();
+        let prefs = AppPreferences::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let tools = DetectedTools {
+            ffmpeg: None,
+            ffprobe: None,
+            pandoc: None,
+            bridge: None,
+            pages: false,
+            numbers: false,
+            keynote: false,
+            whisper: None,
+            whisper_model: None,
+            ghostscript: None,
+        };
+
+        fs::write(&txt, "   \n\n  \n").unwrap();
+        let err = convert(&txt, "JSON", stage.path(), &prefs, &tools, &cancel, &|_| {})
+            .expect_err("Whitespace-only file should error");
+        assert!(matches!(err, EngineError::ConversionFailed(ref msg) if msg.contains("empty")));
+    }
 
     #[test]
     fn html_to_markdown_handles_attributes_cocoa_bullets_links_and_header() {

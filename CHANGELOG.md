@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **More native conversions.** TXT and Markdown to CSV and JSON; PDF to BMP (one image per page) and JSON (page count and text); EPUB packaged into 7Z, GZ, TAR and TGZ; CBZ to PDF, EPUB and OCR text.
 - **Wave 7 — the last three things Windows 1.0.4 had and we did not.**
   - **Settings file.** Export the preferences to a JSON file and import them on another Mac through native save/open panels. Importing keeps *this* Mac's engine paths, conversion history and last targets, turns imported watch folders off, and normalises the dismissed-engine list.
   - **Update from the app, verified.** "Scarica e verifica" (Settings ▸ About) asks GitHub for the latest release, picks the macOS asset (`.dmg` first, `.zip` otherwise), reads its hash from the release's `SHA256SUMS`, downloads it into ~/Downloads with curl and **only keeps it if the SHA-256 matches**; a mismatch deletes the file. You then drag the verified package to Applications yourself — the app never overwrites its own bundle.

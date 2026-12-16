@@ -549,7 +549,7 @@ fn stress_20_plus_10_staging_cleanup_policy_latency_and_cli_startup_perf() {
     assert!(cold_out.status.success(), "cold flip --version failed: {cold_out:?}");
     let cold_stdout = String::from_utf8_lossy(&cold_out.stdout);
     assert!(
-        cold_stdout.starts_with("flip 0.7.0"),
+        cold_stdout.trim_end() == concat!("flip ", env!("CARGO_PKG_VERSION")),
         "unexpected --version output: {cold_stdout:?}"
     );
 
@@ -563,7 +563,7 @@ fn stress_20_plus_10_staging_cleanup_policy_latency_and_cli_startup_perf() {
         let elapsed = start.elapsed();
         assert!(out.status.success(), "flip --version failed: {out:?}");
         let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.starts_with("flip 0.7.0"), "unexpected --version output: {stdout:?}");
+        assert_eq!(stdout.trim_end(), concat!("flip ", env!("CARGO_PKG_VERSION")));
         warm_samples.push(elapsed);
     }
     let min_cli = *warm_samples.iter().min().unwrap();
