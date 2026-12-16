@@ -352,8 +352,9 @@ html[data-route="wheel"] body.wheel-browser-preview {
   height: 20px;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 0 9px;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
   border-radius: 999px;
   cursor: pointer;
   transition: background-color 160ms ease, color 160ms ease, opacity 160ms ease;
@@ -376,13 +377,9 @@ html[data-route="wheel"] body.wheel-browser-preview {
   cursor: not-allowed;
 }
 
-.wheel-mode-tab-hint {
-  font-size: 9px;
-  font-weight: 600;
-  color: rgba(255, 255, 255, 0.52);
-  padding: 1px 6px 1px 3px;
-  letter-spacing: 0.03em;
-  pointer-events: none;
+.wheel-mode-btn:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
 }
 
 /* Legacy Ring Backing Nodes (kept hidden in DOM for structural compatibility) */

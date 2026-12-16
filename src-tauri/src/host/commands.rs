@@ -146,7 +146,6 @@ pub async fn open_wheel_mode(
 #[tauri::command]
 pub async fn switch_wheel_mode(
     mode: String,
-    app: AppHandle,
     state: State<'_, Arc<HostState>>,
 ) -> Result<WheelStatePayload, String> {
     let target_mode = match mode.as_str() {
@@ -173,14 +172,14 @@ pub async fn switch_wheel_mode(
                 .wheel
                 .lock()
                 .map_err(|_| "Wheel state lock poisoned".to_string())?;
+            if guard.payload.is_drag && target_mode == "new" {
+                return Err("New File is unavailable during a file drag.".to_string());
+            }
             guard.payload.mode = target_mode;
             guard.payload.target_folder = target_folder;
             guard.payload.clone()
         };
 
-        if let Some(win) = tauri::Manager::get_webview_window(&app, "wheel") {
-            let _ = win.emit("wheel:state", &payload);
-        }
         Ok(payload)
     })
     .await
@@ -1347,11 +1346,10 @@ pub async fn open_window(
         tokio::task::spawn_blocking(move || {
             let prefs = state_arc.prefs.lock().map(|g| g.clone()).unwrap_or_default();
             let (selected, folder) = query_finder_context_or_fallback(&prefs);
-            let mode = if selected.is_empty() { "new" } else { "convert" };
             present_wheel_at(
                 &app,
                 &state_arc,
-                mode,
+                "new",
                 selected,
                 false,
                 Some(folder),

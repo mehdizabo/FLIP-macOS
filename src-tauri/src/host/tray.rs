@@ -484,11 +484,10 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                     std::thread::spawn(move || {
                         let prefs = state.prefs.lock().map(|g| g.clone()).unwrap_or_default();
                         let (selected, folder) = query_finder_context_or_fallback(&prefs);
-                        let mode = if selected.is_empty() { "new" } else { "convert" };
                         let _ = present_wheel_at(
                             &app_h,
                             &state,
-                            mode,
+                            "new",
                             selected,
                             false,
                             Some(folder),

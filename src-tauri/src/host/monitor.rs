@@ -271,11 +271,10 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
             std::thread::spawn(move || {
                 let prefs = state_arc.prefs.lock().map(|g| g.clone()).unwrap_or_default();
                 let (selected, folder) = query_finder_context_or_fallback(&prefs);
-                let mode = if selected.is_empty() { "new" } else { "convert" };
                 let _ = present_wheel_at(
                     &app_h,
                     &state_arc,
-                    mode,
+                    "new",
                     selected,
                     false,
                     Some(folder),
@@ -312,11 +311,10 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
                 } else {
                     let prefs = state_arc.prefs.lock().map(|g| g.clone()).unwrap_or_default();
                     let (selected, folder) = query_finder_context_or_fallback(&prefs);
-                    let mode = if selected.is_empty() { "new" } else { "convert" };
                     let _ = present_wheel_at(
                         &app_h,
                         &state_arc,
-                        mode,
+                        "new",
                         selected,
                         false,
                         Some(folder),

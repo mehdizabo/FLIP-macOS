@@ -427,12 +427,11 @@ export function mountWheelView(root: HTMLElement): () => void {
         <div class="wheel-top-bar">
           <div class="wheel-mode-pill" role="tablist" aria-label="${escapeHtml(t(lang(), "wheel.modeListLabel"))}">
             <button type="button" class="wheel-mode-btn" data-mode="convert" role="tab">
-              ${UI_ICONS.convert}<span data-mode-label="convert">${escapeHtml(t(lang(), "wheel.modeConvert"))}</span>
+              ${UI_ICONS.convert}
             </button>
             <button type="button" class="wheel-mode-btn" data-mode="new" role="tab">
-              ${UI_ICONS.newFile}<span data-mode-label="new">${escapeHtml(t(lang(), "wheel.modeNew"))}</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
             </button>
-            <span class="wheel-mode-tab-hint">Tab</span>
           </div>
           <button type="button" class="wheel-raw-toggle" id="wheel-raw-toggle" aria-pressed="false">
             <span class="wheel-raw-dot" aria-hidden="true"></span>
@@ -884,10 +883,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     shellEl.classList.toggle("is-drag-mode", Boolean(state.isDrag));
     stageEl.setAttribute("aria-label", t(l, "wheel.ariaLabel"));
     root.querySelector(".wheel-mode-pill")?.setAttribute("aria-label", t(l, "wheel.modeListLabel"));
-    const convertLabelEl = root.querySelector<HTMLElement>('[data-mode-label="convert"]');
-    if (convertLabelEl) convertLabelEl.textContent = t(l, "wheel.modeConvert");
-    const newLabelEl = root.querySelector<HTMLElement>('[data-mode-label="new"]');
-    if (newLabelEl) newLabelEl.textContent = t(l, "wheel.modeNew");
+
 
     const previewDockEl = root.querySelector<HTMLElement>("#wheel-preview-dock");
     if (previewDockEl) {
@@ -910,6 +906,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     for (const btn of modeButtons) {
       const btnMode = btn.dataset.mode as WheelMode;
       const active = state.mode === btnMode;
+      btn.setAttribute("aria-label", t(l, btnMode === "convert" ? "wheel.modeConvert" : "wheel.modeNew"));
       btn.classList.toggle("is-active", active);
       btn.setAttribute("aria-selected", active ? "true" : "false");
       if (btnMode === "convert") {
@@ -3354,8 +3351,8 @@ export function mountWheelView(root: HTMLElement): () => void {
       return false;
     }
     const epochBefore = stateEpoch;
-    const inspected = await inspectFiles(paths);
-    if (disposed || stateEpoch !== epochBefore) return false;
+    const inspected = await inspectFiles(paths).catch(() => null);
+    if (!inspected || disposed || closing || phase !== "idle" || stateEpoch !== epochBefore) return false;
     await applyState({
       ...state,
       mode: "convert",
@@ -3378,7 +3375,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     if (phase !== "idle") return;
     const target: WheelMode =
       requested ?? (state.mode === "convert" ? "new" : "convert");
-    if (target === state.mode) return;
+    if (target === state.mode || state.isDrag || isDragHovering) return;
     if (target === "convert" && state.files.length === 0) {
       // Gracefully remain in New File mode if no files are selected
       void playWheelFeedback("error");
@@ -3387,13 +3384,11 @@ export function mountWheelView(root: HTMLElement): () => void {
     const epochBefore = stateEpoch;
     try {
       const updated = await switchWheelMode(target);
-      if (!disposed && stateEpoch === epochBefore) {
-        await applyState(updated);
+      if (!disposed && !closing && !isDragHovering && stateEpoch === epochBefore) {
+        await applyState({ ...state, mode: updated.mode, targetFolder: updated.targetFolder });
       }
     } catch {
-      if (!disposed && stateEpoch === epochBefore) {
-        await applyState({ ...state, mode: target });
-      }
+      void playWheelFeedback("error");
     }
   }
 
@@ -3851,7 +3846,7 @@ export function mountWheelView(root: HTMLElement): () => void {
       return;
     }
 
-    if (ev.key === "Tab") {
+    if (ev.key === "Tab" && !state.isDrag && !isDragHovering && state.files.length > 0) {
       ev.preventDefault();
       void toggleMode();
       return;
@@ -4029,7 +4024,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     const incoming = extractHtml5Paths(ev.dataTransfer);
     const runDrop = async () => {
       const changed = incoming.length > 0 ? await handleIncomingFiles(incoming) : false;
-      if (disposed || phase !== "idle") return;
+      if (disposed || closing || phase !== "idle" || state.mode !== "convert" || incoming.length === 0) return;
       const pt = clientToCanvasPoint(ev.clientX, ev.clientY);
       const dist = Math.hypot(pt.x - WHEEL_CENTER, pt.y - WHEEL_CENTER);
       if (isToolsFaceActive() && toolGroup === null && openOuterGroupId !== null) {
@@ -4257,7 +4252,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           lastDragCoords = { x: lx, y: ly };
           const monitorActive =
             state.isDrag || performance.now() - lastMonitorPointerMoveAt < 800;
-          const needInspect = paths.length > 0 && !sameFileList(paths, state.files);
+          const needInspect = paths.length > 0 && (state.mode !== "convert" || !sameFileList(paths, state.files));
           if (!needInspect && monitorActive) return;
           void (async () => {
             if (needInspect) {
@@ -4295,9 +4290,9 @@ export function mountWheelView(root: HTMLElement): () => void {
           isDragHovering = false;
           lastDragCoords = null;
           void (async () => {
-            const needInspect = paths.length > 0 && !sameFileList(paths, state.files);
+            const needInspect = paths.length > 0 && (state.mode !== "convert" || !sameFileList(paths, state.files));
             const changed = needInspect ? await handleIncomingFiles(paths) : false;
-            if (disposed || closing || phase !== "idle" || conversionInFlight) return;
+            if (disposed || closing || phase !== "idle" || conversionInFlight || state.mode !== "convert" || paths.length === 0) return;
             const useMonitorPos =
               state.isDrag &&
               performance.now() - lastMonitorPointerMoveAt < 800 &&
