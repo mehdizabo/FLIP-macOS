@@ -1528,6 +1528,14 @@ export async function openReleaseUrl(url: string): Promise<void> {
   await invoke<void>("open_release_url", { url: trimmed });
 }
 
+/** Opens Settings on a specific tab ("engines", "about", …). */
+export async function openSettingsTab(tab: string): Promise<void> {
+  if (!isTauriRuntime()) {
+    return;
+  }
+  await invoke("open_settings_tab", { tab });
+}
+
 export async function consumeSettingsNavigation(): Promise<SettingsNavigatePayload | null> {
   if (!isTauriRuntime()) {
     return null;

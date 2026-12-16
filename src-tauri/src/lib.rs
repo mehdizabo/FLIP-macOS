@@ -709,6 +709,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             host::commands::install_engine,
             host::commands::download_update,
             host::commands::get_text_preview,
+            host::commands::open_settings_tab,
             host::commands::export_settings_file,
             host::commands::import_settings_file,
             host::commands::dismiss_engine_advice,

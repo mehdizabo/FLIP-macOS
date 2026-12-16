@@ -1460,6 +1460,33 @@ pub fn open_release_url(url: String) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens the Settings window on a specific tab (the wheel's "open Engines" advice link).
+#[tauri::command]
+pub fn open_settings_tab(tab: String, app: AppHandle, state: State<'_, Arc<HostState>>) -> Result<(), String> {
+    let payload = SettingsNavigatePayload {
+        tab: tab.trim().to_string(),
+        check_updates: false,
+    };
+    let should_emit = if let Ok(mut pending) = state.pending_settings_nav.lock() {
+        if state.settings_mounted.load(Ordering::SeqCst) {
+            *pending = None;
+            true
+        } else {
+            *pending = Some(payload.clone());
+            false
+        }
+    } else {
+        true
+    };
+    show_standard_window(&app, &state, "settings")?;
+    if should_emit {
+        if let Some(win) = app.get_webview_window("settings") {
+            let _ = win.emit("settings:navigate", &payload);
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub fn consume_settings_navigation(
     state: State<'_, Arc<HostState>>,
