@@ -57,6 +57,14 @@ export const UI_ICONS = {
     `<g ${STROKE_ATTRS}><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-5 5-2-2-6 6"/></g>`,
     20,
   ),
+  mesh: svg(
+    `<g ${STROKE_ATTRS}><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></g>`,
+    20,
+  ),
+  vector: svg(
+    `<g ${STROKE_ATTRS}><path d="M6 17c3.5-9 8.5-9 12 0"/><rect x="3" y="15" width="4" height="4" rx="1"/><rect x="17" y="15" width="4" height="4" rx="1"/></g>`,
+    20,
+  ),
   pdf: svg(
     `<g ${STROKE_ATTRS}><path d="M14 2H7a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h5"/><path d="M8.5 13h7"/><path d="M8.5 16.5h5"/></g>`,
     20,
@@ -529,6 +537,28 @@ export function getFormatMeta(format: string, lang = "en"): FormatMeta {
         title: t(lang, "wheel.convertToSubtitle", { fmt: key }),
         accent: "#5AC8FA",
         iconSvg: UI_ICONS.transcribe,
+      };
+    case "STL":
+    case "OBJ":
+    case "PLY":
+    case "GLB":
+    case "GLTF":
+    case "3MF":
+    case "DAE":
+    case "FBX":
+      return {
+        shortLabel: key,
+        title: t(lang, "wheel.convertToSubtitle", { fmt: key }),
+        accent: "#5AC8FA",
+        iconSvg: UI_ICONS.mesh,
+      };
+    case "SVG":
+    case "DXF":
+      return {
+        shortLabel: key,
+        title: t(lang, "wheel.convertToSubtitle", { fmt: key }),
+        accent: "#0A84FF",
+        iconSvg: UI_ICONS.vector,
       };
     default:
       return {

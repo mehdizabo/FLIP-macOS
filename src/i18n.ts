@@ -142,6 +142,8 @@ export const EN_STRINGS = {
   "wheel.groupLabel.video": "Video",
   "wheel.groupLabel.iwork": "iWork",
   "wheel.groupLabel.archive": "Archives",
+  "wheel.groupLabel.mesh": "3D",
+  "wheel.groupLabel.vector": "Vector",
   "wheel.groupLabel.other": "Other",
 
   // VoiceOver Live Announcements
@@ -305,6 +307,8 @@ export const EN_STRINGS = {
   "settings.formats.familyData": "Structured Data",
   "settings.formats.familyAudio": "Audio",
   "settings.formats.familyVideo": "Video",
+  "settings.formats.familyMesh": "3D Models",
+  "settings.formats.familyVector": "Vector",
   "settings.formats.moveEarlierAria": "Move {fmt} earlier (left or up), position {pos} of {total}",
   "settings.formats.moveLaterAria": "Move {fmt} later (right or down), position {pos} of {total}",
   "settings.formats.moveEarlierTitle": "Move earlier (Left / Up)",
@@ -711,6 +715,8 @@ export const IT_STRINGS: Record<TranslationKey, string> = {
   "wheel.groupLabel.video": "Video",
   "wheel.groupLabel.iwork": "iWork",
   "wheel.groupLabel.archive": "Archivi",
+  "wheel.groupLabel.mesh": "3D",
+  "wheel.groupLabel.vector": "Vettoriali",
   "wheel.groupLabel.other": "Altro",
 
   // VoiceOver Live Announcements
@@ -874,6 +880,8 @@ export const IT_STRINGS: Record<TranslationKey, string> = {
   "settings.formats.familyData": "Dati Strutturati",
   "settings.formats.familyAudio": "Audio",
   "settings.formats.familyVideo": "Video",
+  "settings.formats.familyMesh": "Modelli 3D",
+  "settings.formats.familyVector": "Vettoriali",
   "settings.formats.moveEarlierAria": "Sposta {fmt} prima (sinistra o su), posizione {pos} di {total}",
   "settings.formats.moveLaterAria": "Sposta {fmt} dopo (destra o giù), posizione {pos} di {total}",
   "settings.formats.moveEarlierTitle": "Sposta prima (Sinistra / Su)",

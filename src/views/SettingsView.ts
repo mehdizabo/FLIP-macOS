@@ -92,6 +92,8 @@ const FAMILY_LABELS: Array<{ key: string; labelKey: TranslationKey }> = [
   { key: "data", labelKey: "settings.formats.familyData" },
   { key: "audio", labelKey: "settings.formats.familyAudio" },
   { key: "video", labelKey: "settings.formats.familyVideo" },
+  { key: "mesh", labelKey: "settings.formats.familyMesh" },
+  { key: "vector", labelKey: "settings.formats.familyVector" },
 ];
 
 function renderStatusInline(ok: boolean, label: string): string {

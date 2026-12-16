@@ -274,6 +274,8 @@ function saveMockPrefs(prefs: AppPreferences): void {
 }
 
 const IMAGE_EXTS = new Set(["png", "jpg", "jpeg", "webp", "bmp", "tif", "tiff", "gif", "heic", "heif", "avif", "icns", "ico", "svg"]);
+const MESH_EXTS = new Set(["stl", "obj", "ply", "glb", "gltf", "3mf", "dae", "fbx"]);
+const VECTOR_EXTS = new Set(["dxf"]);
 
 let mockWheelState: WheelStatePayload = {
   mode: "convert",
@@ -363,6 +365,8 @@ export const KNOWN_FILE_EXTS = new Set([
   ...AUDIO_EXTS,
   ...VIDEO_EXTS,
   ...ARCHIVE_EXTS,
+  ...MESH_EXTS,
+  ...VECTOR_EXTS,
   ...DOC_NATIVE_EXTS,
   ...DOC_PANDOC_ONLY_EXTS,
   "pdf",
@@ -408,9 +412,16 @@ function mockTargetsForExt(
   const hasPandoc = caps.pandoc ?? false;
   if (IMAGE_EXTS.has(ext)) {
     return {
-      targets: ["PNG", "JPG", "WEBP", "HEIC", "PDF", "REMOVE_BG", "TIFF", "GIF", "BMP", "ICO", "ICNS", "TXT"],
+      targets: ["PNG", "JPG", "WEBP", "HEIC", "PDF", "REMOVE_BG", "TIFF", "GIF", "BMP", "ICO", "ICNS", "TXT", ...(ext === "svg" ? ["DXF"] : [])],
       family: "image",
     };
+  }
+  if (MESH_EXTS.has(ext)) {
+    const meshTargets = ["STL", "OBJ", "PLY", "GLB", "GLTF", "3MF", "DAE", "FBX"].filter((t) => t.toLowerCase() !== ext);
+    return { targets: [...meshTargets, "PNG", "JPG", "WEBP", "BMP", "PDF", "GIF", "SVG", "DXF"], family: "mesh" };
+  }
+  if (VECTOR_EXTS.has(ext)) {
+    return { targets: ["SVG", "PNG", "JPG", "WEBP", "BMP", "PDF"], family: "vector" };
   }
   if (ARCHIVE_EXTS.has(ext)) {
     return { targets: ["UNZIP", ...ARCHIVE_TARGETS], family: "archive" };

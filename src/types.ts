@@ -12,7 +12,9 @@ export type FormatFamily =
   | "audio"
   | "video"
   | "iwork"
-  | "archive";
+  | "archive"
+  | "mesh"
+  | "vector";
 
 /** One file-type group of a (possibly mixed) selection; mirrors Rust `FileGroup` (`policy.rs`). */
 export interface FileGroup {
