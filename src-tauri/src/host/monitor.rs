@@ -395,6 +395,47 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
                 hide_wheel(app, state, "escape-key");
             }
         }
+        // Cmd+Shift+F: convert what is in the clipboard (FLIP 0.6.0 ClipboardFlipService).
+        "clipboard_convert" => {
+            if state.is_converting.load(Ordering::Relaxed) {
+                return;
+            }
+            let app_h = app.clone();
+            let state_arc = Arc::clone(state);
+            std::thread::spawn(move || {
+                let inspect = match bridge::clipboard_inspect() {
+                    Ok(inspect) if inspect.available && !inspect.extension.is_empty() => inspect,
+                    _ => {
+                        log_event("clipboard.hotkey.empty", None);
+                        return;
+                    }
+                };
+                let dir = std::env::temp_dir().join("flip-clipboard");
+                if std::fs::create_dir_all(&dir).is_err() {
+                    resync_monitor_wheel_state(&state_arc);
+                    return;
+                }
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                let dest = dir.join(format!("clipboard-{stamp}.{}", inspect.extension));
+                if let Err(err) = bridge::clipboard_save(&dest) {
+                    log_event(
+                        "clipboard.hotkey.save_failed",
+                        Some(json!({ "error": err.to_string() })),
+                    );
+                    resync_monitor_wheel_state(&state_arc);
+                    return;
+                }
+                let files = vec![dest.to_string_lossy().into_owned()];
+                if present_wheel_at(&app_h, &state_arc, "convert", files, false, None, None, None, None)
+                    .is_err()
+                {
+                    resync_monitor_wheel_state(&state_arc);
+                }
+            });
+        }
         "toggle_raw" => {
             if state.is_converting.load(Ordering::Relaxed) {
                 return;
