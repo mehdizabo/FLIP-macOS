@@ -1259,6 +1259,29 @@ textarea.mac-input {
   flex-wrap: wrap;
 }
 
+.update-download-status {
+  margin-top: 8px;
+}
+
+.update-download-status .status-inline,
+.settings-io-status .status-inline {
+  overflow-wrap: anywhere;
+}
+
+/* Settings file (export / import) */
+.settings-io-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.settings-io-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .diag-fallback {
   margin-top: 10px;
 }

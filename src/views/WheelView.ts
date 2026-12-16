@@ -23,6 +23,7 @@ import {
   cancelConversion,
   copyDiagnosticsToClipboard,
   copyTextWithFallback,
+  dismissEngineAdvice,
   dismissWheel,
   escapeHtml,
   events,
@@ -32,6 +33,7 @@ import {
   formatError,
   getNewFileKinds,
   getPreferences,
+  getTextPreview,
   getAudioPeaks,
   getThumbnail,
   isAudioWaveformPath,
@@ -39,6 +41,7 @@ import {
   inspectFiles,
   isTauriRuntime,
   openBatchWithFiles,
+  openSettingsTab,
   openWheelMode,
   openWindow,
   playWheelFeedback,
@@ -137,6 +140,28 @@ const OUTER_ARC_INNER_R = 162;
 const OUTER_ARC_OUTER_R = 214;
 const OUTER_PILL_HEIGHT = 26;
 const OUTER_PILL_HIT_PAD = 6;
+/** Accumulated wheel delta (px) needed to move the selection one sector. */
+const WHEEL_SECTOR_STEP_PX = 50;
+/** Extensions shown as text in the Space QuickLook preview instead of an image. */
+const TEXT_PREVIEW_EXTENSIONS = new Set([
+  "txt",
+  "md",
+  "csv",
+  "tsv",
+  "json",
+  "yaml",
+  "yml",
+  "toml",
+  "xml",
+  "ini",
+  "log",
+  "rst",
+]);
+
+/** True when the Space preview should render the file as scrollable text. */
+export function isTextPreviewPath(path: string): boolean {
+  return TEXT_PREVIEW_EXTENSIONS.has(extLower(path));
+}
 
 export interface ContainedImageRect {
   left: number;
@@ -304,6 +329,8 @@ export function mountWheelView(root: HTMLElement): () => void {
   let slots: PaginatedSlot<WheelActionItem>[] = [];
   let totalPages = 1;
   let activeIndex = -1;
+  let wheelDeltaAccum = 0;
+  let wheelDeltaDirection = 0;
   let phase: WheelPhase = "idle";
   let closing = false;
   let isDragHovering = false;
@@ -370,6 +397,10 @@ export function mountWheelView(root: HTMLElement): () => void {
   let spacePreviewFile = "";
   let spacePreviewPeaks: number[] | null = null;
   let spacePreviewAudioDuration: number | null = null;
+  let spacePreviewText: { text: string; truncated: boolean; bytes: number } | null = null;
+  let spacePreviewTextLoading = false;
+  let spacePreviewTextRequestId = 0;
+  let renderedNoticeText = "";
   let spacePreviewPalette: string[] = [];
   let spacePreviewPaletteRequestId = 0;
   let spacePreviewContrastFlipped = false;
@@ -461,6 +492,7 @@ export function mountWheelView(root: HTMLElement): () => void {
         <div class="wheel-hub" id="wheel-hub"></div>
         <div class="wheel-page-dots" id="wheel-page-dots" style="display:none"></div>
       </div>
+      <div class="wheel-availability-notice" id="wheel-availability-notice" role="status" aria-live="polite" style="display:none"></div>
       <div class="wheel-space-preview" id="wheel-space-preview" style="display:none" role="dialog" aria-label="QuickLook Preview"></div>
       <div class="wheel-crop-modal" id="wheel-crop-modal" style="display:none" role="dialog" aria-modal="true"></div>
       ${
@@ -492,6 +524,7 @@ export function mountWheelView(root: HTMLElement): () => void {
   const hubTetherEl = root.querySelector<HTMLElement>("#wheel-hub-tether")!;
   const hubEl = root.querySelector<HTMLElement>("#wheel-hub")!;
   const pageDotsEl = root.querySelector<HTMLElement>("#wheel-page-dots")!;
+  const noticeEl = root.querySelector<HTMLElement>("#wheel-availability-notice")!;
   const spacePreviewEl = root.querySelector<HTMLElement>("#wheel-space-preview")!;
   const cropModalEl = root.querySelector<HTMLElement>("#wheel-crop-modal")!;
   const topBarEl = root.querySelector<HTMLElement>(".wheel-top-bar");
@@ -942,24 +975,62 @@ export function mountWheelView(root: HTMLElement): () => void {
     );
   }
 
-  /** Discreet engine advice line for the hub (no install button yet). */
-  function engineAdviceLine(): string {
-    const advice = (state.engineAdvice ?? []).filter(
+  /** Missing optional engines that would unlock formats for this selection. */
+  function activeEngineAdvice(): EngineAdvice[] {
+    return (state.engineAdvice ?? []).filter(
       (a) => a && a.engine && Array.isArray(a.unlocks) && a.unlocks.length > 0,
     );
-    if (advice.length === 0) return "";
+  }
+
+  /** One advice row's localized text (same wording as before, per engine). */
+  function engineAdviceRowText(advice: EngineAdvice[], item: EngineAdvice): string {
     const l = lang();
-    const first = advice[0] as EngineAdvice;
     return advice.length > 1
       ? t(l, "wheel.engineMissingMany", {
-          engine: first.engine,
-          count: first.unlocks.length,
+          engine: item.engine,
+          count: item.unlocks.length,
           more: advice.length - 1,
         })
       : t(l, "wheel.engineMissing", {
-          engine: first.engine,
-          count: first.unlocks.length,
+          engine: item.engine,
+          count: item.unlocks.length,
         });
+  }
+
+  /** Localized availability warning, or "" for the default drop hint / empty. */
+  function availabilityAdvisoryText(): string {
+    const raw = (state.availabilityMessage ?? "").trim();
+    if (!raw) return "";
+    const l = lang();
+    if (raw === "Drop local files here" || raw === t(l, "avail.dropLocal")) return "";
+    const localized = localizeAvailabilityMessage(l, state.availabilityMessage).trim();
+    if (!localized || localized === t(l, "avail.dropLocal")) return "";
+    return localized;
+  }
+
+  /** Dark high-contrast notice attached under the wheel (window is centred on the cursor). */
+  function renderAvailabilityNotice(): void {
+    const text = phase === "idle" && !closing ? availabilityAdvisoryText() : "";
+    if (!text) {
+      noticeEl.style.display = "none";
+      noticeEl.innerHTML = "";
+      noticeEl.classList.remove("is-visible");
+      renderedNoticeText = "";
+      return;
+    }
+    const display = text
+      .split("\n")
+      .map((ln) => ln.trim())
+      .filter(Boolean)
+      .join(" · ");
+    noticeEl.style.display = "block";
+    if (display !== renderedNoticeText) {
+      renderedNoticeText = display;
+      noticeEl.textContent = display;
+      noticeEl.classList.remove("is-visible");
+      void noticeEl.offsetWidth;
+      noticeEl.classList.add("is-visible");
+    }
   }
 
   /** Index of the amber "last used" sector on the formats face, or null. */
@@ -1652,6 +1723,7 @@ export function mountWheelView(root: HTMLElement): () => void {
   }
 
   function renderHub(): void {
+    renderAvailabilityNotice();
     const l = lang();
     const fileCount = state.files.length;
     const toolsAvail = toolFaceAvailable();
@@ -1867,17 +1939,9 @@ export function mountWheelView(root: HTMLElement): () => void {
     let hoveredActionTitle = "";
 
     if (state.compatibleFormats.length === 0 && state.batchActions.length === 0) {
-      const rawMsg =
-        localizeAvailabilityMessage(l, state.availabilityMessage) ||
-        t(l, "wheel.noCommonFormat");
-      subtitleTitle = rawMsg;
-      const lines = rawMsg.split("\n").map((ln) => ln.trim()).filter(Boolean);
-      subtitle =
-        lines.length > 1 &&
-        (/^\d+\s+files?\s+selected$/i.test(lines[0]) ||
-          /^\d+\s+file\s+selezionat[io]$/i.test(lines[0]))
-          ? lines.slice(1).join(" · ")
-          : lines.join(" · ") || t(l, "wheel.noCommonFormat");
+      // The full warning is rendered by the dark notice near the cursor; keep the hub terse.
+      subtitleTitle = availabilityAdvisoryText();
+      subtitle = t(l, "wheel.noCommonFormat");
       subClass = "is-error";
     } else if (activeOuterItem) {
       hoveredActionToken = activeOuterItem.token;
@@ -1918,7 +1982,8 @@ export function mountWheelView(root: HTMLElement): () => void {
       }
     }
 
-    const adviceLine = engineAdviceLine();
+    const adviceList = activeEngineAdvice();
+    const adviceKey = adviceList.map((a) => `${a.engine}:${a.unlocks.length}`).join("|");
 
     const thumbVisual = thumbnailDataUrl
       ? `<img class="wheel-hub-thumb" src="${escapeHtml(thumbnailDataUrl)}" alt="" />`
@@ -1927,20 +1992,15 @@ export function mountWheelView(root: HTMLElement): () => void {
     const showMultiBtn =
       state.compatibleFormats.length > 0 || state.batchActions.length > 0;
 
-    const nextHubKey = `idle:convert:${l}:${fileCount}:${state.files[0] ?? ""}:${thumbnailDataUrl ?? ""}:${showMultiBtn ? 1 : 0}:${toolsAvail ? 1 : 0}:${adviceLine}`;
+    const nextHubKey = `idle:convert:${l}:${fileCount}:${state.files[0] ?? ""}:${thumbnailDataUrl ?? ""}:${showMultiBtn ? 1 : 0}:${toolsAvail ? 1 : 0}:${adviceKey}`;
     const existingTitle = hubEl.querySelector<HTMLElement>(".wheel-hub-title");
     const existingSubtitle = hubEl.querySelector<HTMLElement>(".wheel-hub-subtitle");
-    const existingAdvice = hubEl.querySelector<HTMLElement>(".wheel-hub-advice");
     if (renderedHubKey === nextHubKey && existingTitle && existingSubtitle) {
       existingTitle.textContent = primaryName;
       existingTitle.title = state.files.join("\n");
       existingSubtitle.textContent = subtitle;
       existingSubtitle.title = subtitleTitle || subtitle;
       existingSubtitle.className = subClass ? `wheel-hub-subtitle ${subClass}` : "wheel-hub-subtitle";
-      if (existingAdvice) {
-        existingAdvice.textContent = adviceLine;
-        existingAdvice.title = adviceLine;
-      }
       const formatsOpt = hubEl.querySelector<HTMLElement>('[data-hub-face="formats"]');
       const toolsOpt = hubEl.querySelector<HTMLElement>('[data-hub-face="tools"]');
       formatsOpt?.classList.toggle("is-active", !toolsActive);
@@ -1957,7 +2017,21 @@ export function mountWheelView(root: HTMLElement): () => void {
       </div>
       <div class="wheel-hub-title" title="${escapeHtml(state.files.join("\n"))}">${escapeHtml(primaryName)}</div>
       <div class="wheel-hub-subtitle ${subClass}" title="${escapeHtml(subtitleTitle || subtitle)}">${escapeHtml(subtitle)}</div>
-      ${adviceLine ? `<div class="wheel-hub-advice" title="${escapeHtml(adviceLine)}">${escapeHtml(adviceLine)}</div>` : ""}
+      ${
+        adviceList.length > 0
+          ? `<div class="wheel-hub-advice-list">${adviceList
+              .map((item) => {
+                const rowText = engineAdviceRowText(adviceList, item);
+                const openLabel = t(l, "wheel.engineAdviceOpen");
+                const dismissLabel = t(l, "wheel.engineAdviceDismiss");
+                return `<div class="wheel-hub-advice wheel-engine-advice" data-engine="${escapeHtml(item.engine)}">
+                          <button type="button" class="wheel-engine-advice-open" title="${escapeHtml(openLabel)}" aria-label="${escapeHtml(`${openLabel}: ${rowText}`)}">${escapeHtml(rowText)}</button>
+                          <button type="button" class="wheel-engine-advice-dismiss" aria-label="${escapeHtml(dismissLabel)}" title="${escapeHtml(dismissLabel)}">×</button>
+                        </div>`;
+              })
+              .join("")}</div>`
+          : ""
+      }
       ${
         showMultiBtn || toolsAvail
           ? `<div class="wheel-hub-actions">
@@ -1989,6 +2063,40 @@ export function mountWheelView(root: HTMLElement): () => void {
       (e.currentTarget as HTMLButtonElement).blur();
       toggleFace();
     });
+
+    for (const row of Array.from(hubEl.querySelectorAll<HTMLElement>(".wheel-engine-advice"))) {
+      const engine = row.dataset.engine ?? "";
+      row
+        .querySelector<HTMLButtonElement>(".wheel-engine-advice-open")
+        ?.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void openSettingsTab("engines").then(() => {
+            if (isTauriRuntime() && !disposed) {
+              requestDismiss("open-settings");
+            }
+          });
+          if (!isTauriRuntime()) {
+            requestDismiss("open-settings");
+          }
+        });
+      row
+        .querySelector<HTMLButtonElement>(".wheel-engine-advice-dismiss")
+        ?.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (!engine) return;
+          void dismissEngineAdvice(engine)
+            .then((updatedPrefs) => {
+              if (disposed) return;
+              if (updatedPrefs) prefs = updatedPrefs;
+              state = {
+                ...state,
+                engineAdvice: activeEngineAdvice().filter((a) => a.engine !== engine),
+              };
+              renderHub();
+            })
+            .catch(() => {});
+        });
+    }
   }
 
   async function refreshThumbnail(): Promise<void> {
@@ -2326,6 +2434,29 @@ export function mountWheelView(root: HTMLElement): () => void {
     bindSpacePreviewProbeActions();
   }
 
+  function renderTextPreviewHtml(l: string): string {
+    const title = escapeHtml(t(l, "preview.textTitle"));
+    let body = "";
+    if (spacePreviewTextLoading && !spacePreviewText) {
+      body = `<div class="wheel-space-preview-text-empty">…</div>`;
+    } else if (!spacePreviewText || spacePreviewText.text.length === 0) {
+      body = `<div class="wheel-space-preview-text-empty">${escapeHtml(t(l, "preview.textEmpty"))}</div>`;
+    } else {
+      const shown = spacePreviewText.text;
+      body = `<pre class="wheel-space-preview-text-body">${escapeHtml(shown)}</pre>${
+        spacePreviewText.truncated
+          ? `<div class="wheel-space-preview-text-truncated">${escapeHtml(
+              t(l, "preview.textTruncated", { chars: shown.length }),
+            )}</div>`
+          : ""
+      }`;
+    }
+    return `<div class="wheel-space-preview-text" data-text-preview>
+      <div class="wheel-space-preview-text-title">${title}</div>
+      ${body}
+    </div>`;
+  }
+
   function renderSpacePreviewInner(): void {
     if (!spacePreviewOpen || state.files.length === 0) {
       spacePreviewEl.style.display = "none";
@@ -2339,14 +2470,17 @@ export function mountWheelView(root: HTMLElement): () => void {
       state.imageWidth && state.imageHeight
         ? `${state.imageWidth}×${state.imageHeight}`
         : "";
+    const isText = isTextPreviewPath(firstFile);
     const isAudio = isAudioWaveformPath(firstFile);
     const hasWaveform =
-      isAudio && spacePreviewPeaks !== null && spacePreviewPeaks.length > 0;
-    const thumbHtml = hasWaveform
-      ? `<canvas class="wheel-space-preview-waveform" width="376" height="264" aria-label="${escapeHtml(fileName)}"></canvas>`
-      : spacePreviewDataUrl
-        ? `<img class="wheel-space-preview-img" src="${escapeHtml(spacePreviewDataUrl)}" alt="${escapeHtml(fileName)}" />`
-        : `<div class="wheel-space-preview-fallback">${UI_ICONS.image}</div>`;
+      !isText && isAudio && spacePreviewPeaks !== null && spacePreviewPeaks.length > 0;
+    const thumbHtml = isText
+      ? renderTextPreviewHtml(lang())
+      : hasWaveform
+        ? `<canvas class="wheel-space-preview-waveform" width="376" height="264" aria-label="${escapeHtml(fileName)}"></canvas>`
+        : spacePreviewDataUrl
+          ? `<img class="wheel-space-preview-img" src="${escapeHtml(spacePreviewDataUrl)}" alt="${escapeHtml(fileName)}" />`
+          : `<div class="wheel-space-preview-fallback">${UI_ICONS.image}</div>`;
     const durationText =
       isAudio && hasWaveform && spacePreviewAudioDuration !== null
         ? formatAudioDuration(spacePreviewAudioDuration)
@@ -2354,7 +2488,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     const paletteHtml = renderPaletteProbeHtml(lang());
 
     spacePreviewEl.innerHTML = `
-      <div class="wheel-space-preview-media">${thumbHtml}</div>
+      <div class="wheel-space-preview-media${isText ? " is-text" : ""}">${thumbHtml}</div>
       <div class="wheel-space-preview-meta">
         <div class="wheel-space-preview-name" title="${escapeHtml(firstFile)}">${escapeHtml(fileName)}</div>
         <div class="wheel-space-preview-badges">
@@ -2401,6 +2535,9 @@ export function mountWheelView(root: HTMLElement): () => void {
     spacePreviewFile = "";
     spacePreviewPeaks = null;
     spacePreviewAudioDuration = null;
+    spacePreviewText = null;
+    spacePreviewTextLoading = false;
+    spacePreviewTextRequestId++;
     spacePreviewPalette = [];
     spacePreviewContrastFlipped = false;
     spacePreviewPaletteRequestId++;
@@ -2420,7 +2557,38 @@ export function mountWheelView(root: HTMLElement): () => void {
     spacePreviewDataUrl = thumbnailDataUrl;
     spacePreviewPeaks = null;
     spacePreviewAudioDuration = null;
+    spacePreviewText = null;
+    spacePreviewTextLoading = false;
+    const textRequestId = ++spacePreviewTextRequestId;
+    if (isTextPreviewPath(firstFile)) {
+      spacePreviewTextLoading = true;
+    }
     renderSpacePreview();
+    if (isTextPreviewPath(firstFile)) {
+      void getTextPreview(firstFile)
+        .then((res) => {
+          if (disposed || !spacePreviewOpen || spacePreviewFile !== firstFile) return;
+          if (textRequestId !== spacePreviewTextRequestId) return;
+          spacePreviewText =
+            res && typeof res.text === "string"
+              ? {
+                  text: res.text,
+                  truncated: Boolean(res.truncated),
+                  bytes: Number(res.bytes) || 0,
+                }
+              : { text: "", truncated: false, bytes: 0 };
+          spacePreviewTextLoading = false;
+          renderSpacePreview();
+        })
+        .catch(() => {
+          if (disposed || !spacePreviewOpen || spacePreviewFile !== firstFile) return;
+          if (textRequestId !== spacePreviewTextRequestId) return;
+          spacePreviewText = { text: "", truncated: false, bytes: 0 };
+          spacePreviewTextLoading = false;
+          renderSpacePreview();
+        });
+      return;
+    }
     if (isAudioWaveformPath(firstFile)) {
       void getAudioPeaks(firstFile, 120)
         .then((res) => {
@@ -3600,6 +3768,37 @@ export function mountWheelView(root: HTMLElement): () => void {
   };
   window.addEventListener("blur", onWindowBlur);
 
+  // Mouse wheel over any open wheel moves the selection to the next/previous sector.
+  const onWheel = (ev: WheelEvent) => {
+    if (disposed || closing || cropModalOpen) return;
+    if (ev.ctrlKey) return; // pinch zoom, not a wheel scroll
+    if (isTextEditingTarget(ev.target) || isTextEditingTarget(document.activeElement)) return;
+    if (
+      ev.target instanceof Element &&
+      ev.target.closest("#wheel-space-preview")
+    ) {
+      return; // let the scrollable text preview scroll natively
+    }
+    if (phase !== "idle" || slots.length === 0) return;
+    const unit = ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? WHEEL_CANVAS_SIZE : 1;
+    const delta = ev.deltaY * unit;
+    if (!Number.isFinite(delta) || delta === 0) return;
+    ev.preventDefault();
+    const direction: 1 | -1 = delta > 0 ? 1 : -1;
+    if (direction !== wheelDeltaDirection) {
+      wheelDeltaDirection = direction;
+      wheelDeltaAccum = 0;
+    }
+    wheelDeltaAccum += delta;
+    if (Math.abs(wheelDeltaAccum) < WHEEL_SECTOR_STEP_PX) return;
+    wheelDeltaAccum = 0;
+    const next = findNextActionableSlot(slots, activeIndex, direction);
+    if (next >= 0) {
+      setActiveIndex(next);
+    }
+  };
+  window.addEventListener("wheel", onWheel, { passive: false });
+
   // Keyboard Navigation
   const onKeyDown = (ev: KeyboardEvent) => {
     if (cropModalOpen) {
@@ -4199,6 +4398,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     outerArcLayerEl.removeEventListener("click", onOuterArcClick);
     stageEl.removeEventListener("click", onBackdropClick);
     window.removeEventListener("blur", onWindowBlur);
+    window.removeEventListener("wheel", onWheel);
     window.removeEventListener("keydown", onKeyDown);
     shellEl.removeEventListener("dragenter", onHtmlDragEnter);
     shellEl.removeEventListener("dragover", onHtmlDragOver);

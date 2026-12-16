@@ -17,7 +17,12 @@ import type {
 import { mountBatchView } from "./views/BatchView";
 import { mountOnboardingView, ONBOARDING_COMPLETED_KEY } from "./views/OnboardingView";
 import { mountSettingsView } from "./views/SettingsView";
-import { computeContainedImageRect, mountWheelView, WAVEFORM_PNG_TOKEN } from "./views/WheelView";
+import {
+  computeContainedImageRect,
+  isTextPreviewPath,
+  mountWheelView,
+  WAVEFORM_PNG_TOKEN,
+} from "./views/WheelView";
 
 // =========================================================================
 // Lightweight In-Memory DOM + SVG Shim (cleanly restores all globals)
@@ -3634,35 +3639,59 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
   // -----------------------------------------------------------------------
   // 4. OnboardingView E2E
   // -----------------------------------------------------------------------
-  test("OnboardingView: steps 1 -> 2 -> 3, fires permission requests, and sets completion key on finish", async () => {
+  test("OnboardingView: 4-card tutorial -> permissions, fires permission requests, and sets completion key on finish", async () => {
     await withDomEnv(async ({ win, root, cleanups }) => {
     const harness = installTauriHarness(win);
     const dispose = mountOnboardingView(root);
     cleanups.push(dispose);
     await flushMicrotasks();
 
-    // Step 0 (step 1 of 3)
-    expect(root.querySelectorAll(".step-pip").length).toBe(3);
+    // Tutorial is the first screen: 4 clickable tabs, first card selected, back hidden
+    const tabs = Array.from(root.querySelectorAll(".tutorial-tab"));
+    expect(tabs.length).toBe(4);
+    expect(tabs[0].getAttribute("aria-selected")).toBe("true");
+    expect(tabs[0].textContent).toContain(t("en", "ob.tab1Title"));
+    expect(root.querySelector(".tutorial-wheel--tab1")).not.toBeNull();
     expect(root.querySelectorAll(".step-pip")[0].classList.contains("is-active")).toBe(true);
     expect(root.querySelector("#ob-back")).toBeNull();
 
-    // Next -> Step 1 (Shortcut/Idle wheel intro) -> Back -> Next -> Next -> Step 2 (Permissions + Finish)
+    // Next walks cards 1 -> 2 with ob.next; Back returns to card 1 (no back button there)
     root.querySelector<HTMLButtonElement>("#ob-next")!.click();
     await flushMicrotasks();
-    expect(root.querySelectorAll(".step-pip")[1].classList.contains("is-active")).toBe(true);
+    expect(root.querySelector(".tutorial-wheel--tab2")).not.toBeNull();
+    expect(root.querySelectorAll(".tutorial-tab")[1].getAttribute("aria-selected")).toBe("true");
 
     root.querySelector<HTMLButtonElement>("#ob-back")!.click();
     await flushMicrotasks();
-    expect(root.querySelectorAll(".step-pip")[0].classList.contains("is-active")).toBe(true);
+    expect(root.querySelector(".tutorial-wheel--tab1")).not.toBeNull();
     expect(root.querySelector("#ob-back")).toBeNull();
 
-    root.querySelector<HTMLButtonElement>("#ob-next")!.click();
+    // Clicking the 4th tab opens the "Space and clipboard" card with its Space pill + clipboard chip
+    (Array.from(root.querySelectorAll(".tutorial-tab"))[3] as unknown as ShimElement).click();
     await flushMicrotasks();
-    root.querySelector<HTMLButtonElement>("#ob-next")!.click();
-    await flushMicrotasks();
-    expect(root.querySelectorAll(".step-pip")[2].classList.contains("is-active")).toBe(true);
+    expect(root.querySelector(".tutorial-wheel--tab4")).not.toBeNull();
+    expect(root.querySelector(".tutorial-wheel-space")?.textContent).toContain(
+      t("en", "settings.shortcuts.presetSpace"),
+    );
+    expect(root.querySelector(".tutorial-wheel-clip")).not.toBeNull();
+    expect(root.querySelector(".tutorial-panel h1")?.textContent).toBe(t("en", "ob.tab4Title"));
 
-    // Step 2: Trigger permission buttons (#ob-grant-ax, #ob-open-ax, #ob-open-auto)
+    // ArrowLeft on the tablist moves back one card (wrap-safe keyboard navigation)
+    const tablist = root.querySelector(".tutorial-tabs") as unknown as ShimElement;
+    tablist.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }));
+    await flushMicrotasks();
+    expect(root.querySelector(".tutorial-wheel--tab3")).not.toBeNull();
+    expect(root.querySelectorAll(".tutorial-tab")[2].getAttribute("aria-selected")).toBe("true");
+
+    // On the last card Next leads to the existing permissions step (skip/finish preserved)
+    root.querySelector<HTMLButtonElement>("#ob-next")!.click();
+    await flushMicrotasks();
+    root.querySelector<HTMLButtonElement>("#ob-next")!.click();
+    await flushMicrotasks();
+    expect(root.querySelector(".setting-row")).not.toBeNull();
+    expect(root.querySelectorAll(".step-pip")[4].classList.contains("is-active")).toBe(true);
+
+    // Trigger permission buttons (#ob-grant-ax, #ob-open-ax, #ob-open-auto)
     const grantAx = root.querySelector<HTMLButtonElement>("#ob-grant-ax");
     const openAx = root.querySelector<HTMLButtonElement>("#ob-open-ax");
     const openAuto = root.querySelector<HTMLButtonElement>("#ob-open-auto");
@@ -4143,8 +4172,8 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       expect(arc!.getAttribute("d")).toContain("A ");
       // No other sector carries the marker.
       expect(root.querySelectorAll(".wheel-last-target-arc").length).toBe(1);
-      // Discreet engine advice next to the availability subtitle in the hub.
-      expect(root.querySelector(".wheel-hub-advice")?.textContent).toBe(
+      // Discreet engine advice row in the hub (clickable line + dismiss button).
+      expect(root.querySelector(".wheel-hub-advice .wheel-engine-advice-open")?.textContent).toBe(
         t("en", "wheel.engineMissing", { engine: "pandoc", count: 3 }),
       );
 
@@ -4228,6 +4257,271 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       const waveExec = harness.calls.filter((c) => c.cmd === "execute_conversion").pop();
       expect(waveExec?.args.paths).toEqual(["/tmp/tone.mp3"]);
       expect(waveExec?.args.formats).toEqual([WAVEFORM_PNG_TOKEN]);
+    });
+  });
+  test("WheelView: mouse wheel moves the selection between sectors with wrap-around, threshold and ctrlKey/input guards", async () => {
+    await withDomEnv(async ({ doc, win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/photo.heic"],
+        isDrag: false,
+        compatibleFormats: ["PNG", "JPG", "WEBP", "ZIP"],
+        batchActions: [],
+        toolActions: [],
+        availabilityMessage: "",
+        family: "image",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+
+      const dispatchWheel = (deltaY: number, init: { ctrlKey?: boolean; deltaMode?: number } = {}) => {
+        const ev: any = new Event("wheel", { bubbles: true, cancelable: true });
+        ev.deltaY = deltaY;
+        ev.deltaMode = init.deltaMode ?? 0;
+        ev.ctrlKey = Boolean(init.ctrlKey);
+        return win.dispatchEvent(ev);
+      };
+      const activeIdx = () => {
+        const idx = Array.from(root.querySelectorAll(".wheel-sector-group")).findIndex((el) =>
+          el.classList.contains("is-active"),
+        );
+        return idx;
+      };
+
+      expect(activeIdx()).toBe(-1);
+
+      // A full mouse-wheel notch (120px) selects the first sector.
+      expect(dispatchWheel(120)).toBe(false); // preventDefault applied
+      await flushMicrotasks();
+      expect(activeIdx()).toBe(0);
+
+      // Small trackpad ticks accumulate; below the threshold nothing moves.
+      for (let i = 0; i < 4; i++) {
+        dispatchWheel(10);
+        await flushMicrotasks();
+        expect(activeIdx()).toBe(0);
+      }
+      dispatchWheel(10); // 50px reached -> next sector
+      await flushMicrotasks();
+      expect(activeIdx()).toBe(1);
+
+      // Upward scroll goes back, and wraps from the first sector to the last.
+      dispatchWheel(-120);
+      await flushMicrotasks();
+      expect(activeIdx()).toBe(0);
+      dispatchWheel(-120);
+      await flushMicrotasks();
+      expect(activeIdx()).toBe(3);
+      dispatchWheel(120);
+      await flushMicrotasks();
+      expect(activeIdx()).toBe(0);
+
+      // Pinch zoom (ctrlKey) is ignored.
+      dispatchWheel(120, { ctrlKey: true });
+      await flushMicrotasks();
+      expect(activeIdx()).toBe(0);
+
+      // Line-mode deltas are normalized to pixels.
+      dispatchWheel(4, { deltaMode: 1 });
+      await flushMicrotasks();
+      expect(activeIdx()).toBe(1);
+
+      // Typing focus inside an input is ignored.
+      const input = doc.createElement("input") as unknown as ShimElement;
+      doc.body.appendChild(input as unknown as ShimNode);
+      input.focus();
+      dispatchWheel(120);
+      await flushMicrotasks();
+      expect(activeIdx()).toBe(1);
+      input.blur();
+    });
+  });
+
+  test("WheelView: availability warning shows in the dark notice near the cursor and suppresses the default drop hint", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      const notice = root.querySelector<HTMLElement>("#wheel-availability-notice")!;
+      expect(notice).not.toBeNull();
+      expect(notice.style.display).toBe("none");
+
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/blob.xyz"],
+        isDrag: false,
+        compatibleFormats: [],
+        batchActions: [],
+        availabilityMessage: "1 file selected\nUnsupported: XYZ\nNo common output format",
+        family: "other",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+
+      expect(notice.style.display).toBe("block");
+      expect(notice.textContent).toContain("Unsupported: XYZ");
+      expect(notice.textContent).toContain("No common output format");
+      // Hub keeps the terse generic label instead of duplicating the warning.
+      expect(root.querySelector(".wheel-hub-subtitle")?.textContent).toBe(
+        t("en", "wheel.noCommonFormat"),
+      );
+      // The notice is an overlay: sector labels remain untouched.
+      expect(root.querySelectorAll(".wheel-sector-group").length).toBe(8);
+
+      // The default drop hint is not shown as a notice.
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: [],
+        isDrag: false,
+        compatibleFormats: [],
+        batchActions: [],
+        availabilityMessage: "Drop local files here",
+        family: null,
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+      expect(notice.style.display).toBe("none");
+    });
+  });
+
+  test("WheelView: Space preview renders text files in an escaped scrollable <pre> with title, truncation and empty state", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      expect(isTextPreviewPath("/tmp/notes.md")).toBe(true);
+      expect(isTextPreviewPath("/tmp/data.csv")).toBe(true);
+      expect(isTextPreviewPath("/tmp/photo.png")).toBe(false);
+
+      const rawText = "<b>hello</b>\nline two & more";
+      harness.setCommandOverride("get_text_preview", async () => ({
+        text: rawText,
+        truncated: true,
+        bytes: 9999,
+      }));
+
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/notes.md"],
+        isDrag: false,
+        compatibleFormats: ["TXT", "HTML"],
+        batchActions: [],
+        availabilityMessage: "",
+        family: "document",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+
+      harness.emitEvent("wheel:space", {});
+      await flushMicrotasks();
+
+      const preview = root.querySelector<HTMLElement>("#wheel-space-preview")!;
+      expect(preview.style.display).toBe("flex");
+      expect(harness.calls.some((c) => c.cmd === "get_text_preview" && c.args.path === "/tmp/notes.md")).toBe(true);
+      expect(preview.textContent).toContain(t("en", "preview.textTitle"));
+      const pre = preview.querySelector("pre") as unknown as ShimElement | null;
+      expect(pre).not.toBeNull();
+      expect(pre!.textContent).toBe(rawText);
+      expect(preview.textContent).toContain(
+        t("en", "preview.textTruncated", { chars: rawText.length }),
+      );
+
+      // Empty text file -> empty message, no <pre>.
+      harness.setCommandOverride("get_text_preview", async () => ({
+        text: "",
+        truncated: false,
+        bytes: 0,
+      }));
+      harness.emitEvent("wheel:space", {}); // close
+      await flushMicrotasks();
+      expect(preview.style.display).toBe("none");
+      harness.emitEvent("wheel:space", {}); // reopen
+      await flushMicrotasks();
+      expect(preview.style.display).toBe("flex");
+      expect(preview.querySelector("pre")).toBeNull();
+      expect(preview.textContent).toContain(t("en", "preview.textEmpty"));
+    });
+  });
+
+  test("WheelView: engine advice rows open Settings ▸ Engines and dismiss removes the row", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      harness.setCommandOverride("dismiss_engine_advice", async () => ({
+        ...defaultPreferences(),
+      }));
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/photo.heic"],
+        isDrag: false,
+        compatibleFormats: ["PNG", "JPG"],
+        batchActions: [],
+        availabilityMessage: "",
+        engineAdvice: [
+          { engine: "pandoc", unlocks: ["DOCX", "EPUB", "MD"] },
+          { engine: "whisper", unlocks: ["SRT", "VTT"] },
+        ],
+        family: "image",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+
+      const rows = () => Array.from(root.querySelectorAll<HTMLElement>(".wheel-engine-advice"));
+      expect(rows().length).toBe(2);
+      expect(rows()[0].querySelector(".wheel-engine-advice-open")?.textContent).toBe(
+        t("en", "wheel.engineMissingMany", { engine: "pandoc", count: 3, more: 1 }),
+      );
+      expect(
+        rows()[0].querySelector(".wheel-engine-advice-dismiss")?.getAttribute("aria-label"),
+      ).toBe(t("en", "wheel.engineAdviceDismiss"));
+
+      // Dismiss the first engine: calls dismiss_engine_advice and removes its row locally.
+      rows()[0].querySelector<HTMLButtonElement>(".wheel-engine-advice-dismiss")!.click();
+      await flushMicrotasks();
+      expect(
+        harness.calls.some(
+          (c) => c.cmd === "dismiss_engine_advice" && c.args.engine === "pandoc",
+        ),
+      ).toBe(true);
+      expect(rows().length).toBe(1);
+      expect(rows()[0].dataset.engine).toBe("whisper");
+      expect(rows()[0].querySelector(".wheel-engine-advice-open")?.textContent).toBe(
+        t("en", "wheel.engineMissing", { engine: "whisper", count: 2 }),
+      );
+
+      // Clicking the remaining row opens Settings on the Engines tab and dismisses the wheel.
+      rows()[0].querySelector<HTMLButtonElement>(".wheel-engine-advice-open")!.click();
+      await flushMicrotasks();
+      expect(
+        harness.calls.some((c) => c.cmd === "open_settings_tab" && c.args.tab === "engines"),
+      ).toBe(true);
+      await new Promise<void>((r) => globalThis.setTimeout(r, 130));
+      await flushMicrotasks();
+      expect(
+        harness.calls.some((c) => c.cmd === "dismiss_wheel" && c.args.reason === "open-settings"),
+      ).toBe(true);
     });
   });
 });

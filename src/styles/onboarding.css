@@ -1,0 +1,318 @@
+/* FLIP macOS — Onboarding interactive tutorial (4 cards + mini wheel) */
+
+.tutorial {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.tutorial-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px;
+  border-radius: var(--radius-pill, 999px);
+  background: var(--bg-track, rgba(120, 120, 128, 0.14));
+}
+
+.tutorial-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary, rgba(0, 0, 0, 0.58));
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  padding: 8px 10px;
+  border-radius: var(--radius-pill, 999px);
+  cursor: pointer;
+  transition:
+    background-color 160ms ease,
+    color 160ms ease,
+    box-shadow 160ms ease;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tutorial-tab:hover {
+  color: var(--text-primary, rgba(0, 0, 0, 0.9));
+}
+
+.tutorial-tab:focus-visible {
+  outline: 2px solid #ff7a18;
+  outline-offset: 2px;
+}
+
+.tutorial-tab.is-active {
+  background: var(--bg-card, rgba(255, 255, 255, 0.86));
+  color: var(--text-primary, rgba(0, 0, 0, 0.9));
+  box-shadow:
+    0 1px 2px rgba(0, 0, 0, 0.08),
+    0 4px 12px rgba(0, 0, 0, 0.06);
+}
+
+.tutorial-panel {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  padding: 18px;
+  border-radius: var(--radius-group, 10px);
+  border: 1px solid var(--border, rgba(0, 0, 0, 0.1));
+  background: var(--bg-card, rgba(255, 255, 255, 0.72));
+  min-height: 176px;
+}
+
+.tutorial-panel:focus-visible {
+  outline: 2px solid #ff7a18;
+  outline-offset: 2px;
+}
+
+.tutorial-wheel {
+  position: relative;
+  flex: 0 0 160px;
+  width: 160px;
+  height: 160px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-primary, rgba(0, 0, 0, 0.9));
+}
+
+.tutorial-wheel-svg {
+  display: block;
+  overflow: visible;
+}
+
+.tutorial-wheel-track {
+  fill: none;
+  stroke: currentColor;
+  stroke-opacity: 0.14;
+  stroke-width: 1;
+  stroke-dasharray: 3 4;
+}
+
+.tutorial-wheel-sector {
+  fill: currentColor;
+  fill-opacity: 0.14;
+  stroke: currentColor;
+  stroke-opacity: 0.2;
+  stroke-width: 1;
+  transition:
+    fill-opacity 180ms ease,
+    fill 180ms ease;
+}
+
+.tutorial-wheel-sector.is-lit {
+  fill: #ff7a18;
+  fill-opacity: 1;
+  stroke: #ff7a18;
+  stroke-opacity: 1;
+  filter: drop-shadow(0 2px 6px rgba(255, 122, 24, 0.45));
+  animation: tutorial-sector-pop 1.6s ease-in-out infinite;
+}
+
+.tutorial-wheel-hub {
+  fill: var(--bg-card, rgba(255, 255, 255, 0.86));
+  stroke: currentColor;
+  stroke-opacity: 0.28;
+  stroke-width: 1.25;
+}
+
+/* Card 1 — simulated hover/drop */
+.tutorial-wheel-drop {
+  fill: #ff7a18;
+  stroke: var(--bg-card, #ffffff);
+  stroke-width: 1.5;
+  animation: tutorial-drop-pulse 1.6s ease-in-out infinite;
+}
+
+.tutorial-wheel-cursor path {
+  fill: #ff7a18;
+  stroke: var(--bg-card, #ffffff);
+  stroke-width: 1.2;
+  stroke-linejoin: round;
+}
+
+/* Card 2 — pressure / hold ring */
+.tutorial-wheel-hold-track {
+  fill: none;
+  stroke: currentColor;
+  stroke-opacity: 0.14;
+  stroke-width: 4;
+}
+
+.tutorial-wheel-hold-ring {
+  fill: none;
+  stroke: #ff7a18;
+  stroke-width: 4;
+  stroke-linecap: round;
+  stroke-dasharray: 396;
+  stroke-dashoffset: 396;
+  transform-origin: 80px 80px;
+  transform: rotate(-90deg);
+  animation: tutorial-hold-sweep 1.9s ease-in-out infinite;
+}
+
+/* Card 3 — key badges R / T / A / G / Z */
+.tutorial-wheel-key circle {
+  fill: var(--bg-card, rgba(255, 255, 255, 0.92));
+  stroke: currentColor;
+  stroke-opacity: 0.24;
+  stroke-width: 1;
+}
+
+.tutorial-wheel-key text {
+  fill: var(--text-primary, rgba(0, 0, 0, 0.9));
+  font-family: var(--font-display, -apple-system, BlinkMacSystemFont, sans-serif);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0;
+  pointer-events: none;
+}
+
+.tutorial-wheel--tab3 .tutorial-wheel-key circle {
+  stroke: #ff7a18;
+  stroke-opacity: 0.85;
+  stroke-width: 1.25;
+}
+
+/* Card 4 — Space pill + clipboard chip */
+.tutorial-wheel-hub-ring {
+  fill: none;
+  stroke: #ff7a18;
+  stroke-opacity: 0.9;
+  stroke-width: 2;
+  stroke-dasharray: 4 3;
+}
+
+.tutorial-wheel-chip {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-primary, rgba(0, 0, 0, 0.9));
+  background: var(--bg-card, rgba(255, 255, 255, 0.92));
+  border: 1px solid var(--border-strong, rgba(0, 0, 0, 0.17));
+  border-radius: var(--radius-pill, 999px);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+  padding: 4px 8px;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.tutorial-wheel-space {
+  left: 50%;
+  bottom: -6px;
+  transform: translateX(-50%);
+}
+
+.tutorial-wheel-space-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #ff7a18;
+  box-shadow: 0 0 0 3px rgba(255, 122, 24, 0.18);
+}
+
+.tutorial-wheel-clip {
+  top: 4px;
+  right: -4px;
+  padding: 6px;
+  border-radius: 50%;
+  color: #ff7a18;
+}
+
+.tutorial-wheel-clip svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+}
+
+.tutorial-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tutorial-copy h1 {
+  margin: 0;
+  font-family: var(--font-display, -apple-system, BlinkMacSystemFont, sans-serif);
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 1.2;
+  letter-spacing: -0.015em;
+  color: var(--text-primary, rgba(0, 0, 0, 0.9));
+}
+
+.tutorial-copy p {
+  margin: 0;
+  color: var(--text-secondary, rgba(0, 0, 0, 0.58));
+  font-size: 13px;
+  line-height: 1.48;
+}
+
+@keyframes tutorial-sector-pop {
+  0%,
+  100% {
+    fill-opacity: 0.72;
+  }
+  50% {
+    fill-opacity: 1;
+  }
+}
+
+@keyframes tutorial-drop-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.25);
+    opacity: 1;
+  }
+}
+
+@keyframes tutorial-hold-sweep {
+  0% {
+    stroke-dashoffset: 396;
+  }
+  55% {
+    stroke-dashoffset: 90;
+  }
+  100% {
+    stroke-dashoffset: 396;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tutorial-wheel-sector.is-lit,
+  .tutorial-wheel-drop,
+  .tutorial-wheel-hold-ring {
+    animation: none;
+  }
+  .tutorial-wheel-hold-ring {
+    stroke-dashoffset: 130;
+  }
+}
+
+@media (max-width: 520px) {
+  .tutorial-panel {
+    flex-direction: column;
+    text-align: center;
+  }
+  .tutorial-copy {
+    align-items: center;
+  }
+  .tutorial-tab {
+    font-size: 11px;
+    padding: 7px 6px;
+  }
+}

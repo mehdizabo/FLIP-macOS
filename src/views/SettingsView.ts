@@ -15,8 +15,10 @@ import {
   copyDiagnosticsToClipboard,
   copyTextWithFallback,
   defaultPreferences,
+  downloadUpdate,
   escapeHtml,
   events,
+  exportSettingsFile,
   formatError,
   getEngineStatus,
   getNewFileKinds,
@@ -24,6 +26,7 @@ import {
   getPreferences,
   getQuickActionsStatus,
   getRecentConversions,
+  importSettingsFile,
   installEngine,
   type InstallableEngine,
   installFinderQuickActions,
@@ -121,6 +124,17 @@ export function mountSettingsView(root: HTMLElement): () => void {
   let updateResult: UpdateCheckResult | null = null;
   let updateError: string | null = null;
   let lastUpdateTriggerMs = 0;
+  let updateDownloading = false;
+  let updateDownloadResult: { path: string; name: string; sha256: string } | null = null;
+  let updateDownloadError: string | null = null;
+
+  type SettingsIoStatus =
+    | { kind: "exported"; path: string }
+    | { kind: "imported" }
+    | { kind: "failed"; error: string }
+    | null;
+  let settingsIoBusy: "export" | "import" | null = null;
+  let settingsIoStatus: SettingsIoStatus = null;
   let diagCopiedState: "idle" | "copied" | "manual" = "idle";
   let diagFallbackText = "";
   let diagCopyTimer: number | null = null;
@@ -485,7 +499,34 @@ export function mountSettingsView(root: HTMLElement): () => void {
           </div>
         </div>
       </section>
+
+      <section class="settings-section">
+        <div class="settings-section-header">
+          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.io.title"))}</h2>
+        </div>
+        <div class="settings-group">
+          <div class="setting-row-block settings-io-block">
+            <div class="settings-io-actions">
+              <button type="button" class="btn btn-sm" id="btn-export-settings" ${settingsIoBusy ? "disabled" : ""}>${escapeHtml(t(l, "settings.io.export"))}</button>
+              <button type="button" class="btn btn-sm" id="btn-import-settings" ${settingsIoBusy ? "disabled" : ""}>${escapeHtml(t(l, "settings.io.import"))}</button>
+            </div>
+            ${settingsIoStatusHtml(l)}
+          </div>
+        </div>
+        <p class="settings-group-footer">${escapeHtml(t(l, "settings.io.sub"))}</p>
+      </section>
     `;
+  }
+
+  function settingsIoStatusHtml(l: ReturnType<typeof lang>): string {
+    if (!settingsIoStatus) return "";
+    if (settingsIoStatus.kind === "exported") {
+      return `<div class="settings-io-status"><div class="update-status-inline">${renderStatusInline(true, t(l, "settings.io.exported", { path: settingsIoStatus.path }))}</div></div>`;
+    }
+    if (settingsIoStatus.kind === "imported") {
+      return `<div class="settings-io-status"><div class="update-status-inline">${renderStatusInline(true, t(l, "settings.io.imported"))}</div></div>`;
+    }
+    return `<div class="settings-io-status"><div class="update-status-inline">${renderStatusInline(false, t(l, "settings.io.failed", { error: settingsIoStatus.error }))}</div></div>`;
   }
 
   function renderShortcutsTab(): string {
@@ -1197,6 +1238,21 @@ export function mountSettingsView(root: HTMLElement): () => void {
 
   function renderAboutTab(): string {
     const l = lang();
+    let updateDownloadHtml = "";
+    if (updateDownloading) {
+      updateDownloadHtml = `<div class="update-status-inline update-download-status">${renderStatusInline(false, t(l, "settings.update.downloading"))}</div>`;
+    } else if (updateDownloadError) {
+      updateDownloadHtml = `<div class="update-status-inline update-download-status">${renderStatusInline(false, t(l, "settings.update.failed", { error: updateDownloadError }))}</div>`;
+    } else if (updateDownloadResult) {
+      updateDownloadHtml = `
+        <div class="update-status-row update-download-status">
+          <div class="update-status-inline">
+            ${renderStatusInline(true, t(l, "settings.update.downloaded", { path: updateDownloadResult.path }))}
+          </div>
+          <button type="button" class="btn btn-sm" id="btn-reveal-update">${UI_ICONS.finder}<span>${escapeHtml(t(l, "common.showInFinder"))}</span></button>
+        </div>
+      `;
+    }
     let updateBodyHtml = `
       <div class="setting-desc">
         ${t(l, "settings.about.updatesHint")}
@@ -1225,7 +1281,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
         updateBodyHtml = `
           <div class="update-panel">
             <div class="update-status-inline">
-              ${renderStatusInline(true, t(l, "settings.about.updateAvailable", { tag: updateResult.latestTag }))}
+              ${renderStatusInline(true, t(l, "settings.update.available", { version: updateResult.latestTag }))}
               <span class="setting-desc tabular-nums">${escapeHtml(t(l, "settings.about.installedVersion", { version: updateResult.currentVersion, pubDate }))}</span>
             </div>
             ${
@@ -1234,19 +1290,21 @@ export function mountSettingsView(root: HTMLElement): () => void {
                 : ""
             }
             <div class="update-actions">
-              <button type="button" class="btn btn-primary btn-sm" id="btn-open-release-url">${escapeHtml(t(l, "settings.about.openRelease"))}</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-download-update" ${updateDownloading ? "disabled" : ""}>${escapeHtml(updateDownloading ? t(l, "settings.update.downloading") : t(l, "settings.update.download"))}</button>
+              <button type="button" class="btn btn-sm" id="btn-open-release-url">${escapeHtml(t(l, "settings.update.openRelease"))}</button>
               <button type="button" class="btn btn-sm" id="btn-copy-release-url">${escapeHtml(t(l, "settings.about.copyReleaseUrl"))}</button>
             </div>
+            ${updateDownloadHtml}
           </div>
         `;
       } else {
         updateBodyHtml = `
           <div class="update-status-row">
             <div class="update-status-inline">
-              ${renderStatusInline(true, t(l, "settings.about.upToDate"))}
+              ${renderStatusInline(true, t(l, "settings.update.upToDate", { version: updateResult.currentVersion }))}
               <span class="setting-desc tabular-nums">${t(l, "settings.about.upToDateDesc", { version: escapeHtml(updateResult.currentVersion), tag: escapeHtml(updateResult.latestTag), pubDate })}</span>
             </div>
-            <button type="button" class="btn btn-sm" id="btn-open-release-url">${escapeHtml(t(l, "settings.about.releasesPage"))}</button>
+            <button type="button" class="btn btn-sm" id="btn-open-release-url">${escapeHtml(t(l, "settings.update.openRelease"))}</button>
           </div>
         `;
       }
@@ -1287,7 +1345,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
 
       <section class="settings-section">
         <div class="settings-section-header">
-          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.about.updatesTitle"))}</h2>
+          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.update.title"))}</h2>
         </div>
         <div class="settings-group">
           <div class="setting-row-block">
@@ -1296,14 +1354,14 @@ export function mountSettingsView(root: HTMLElement): () => void {
           </div>
           <div class="setting-row shortcut-actions-row shortcut-actions-row-end">
             <button type="button" class="btn btn-sm" id="btn-check-updates" ${updateChecking ? "disabled" : ""}>
-              ${escapeHtml(updateChecking ? t(l, "settings.about.checking") : t(l, "settings.about.checkUpdates"))}
+              ${escapeHtml(updateChecking ? t(l, "settings.about.checking") : t(l, "settings.update.check"))}
             </button>
             <button type="button" class="btn btn-sm" id="btn-copy-diagnostics">
               ${escapeHtml(diagCopiedState === "copied" ? t(l, "common.copied") : t(l, "common.copyDiagnostics"))}
             </button>
           </div>
         </div>
-        <p class="settings-group-footer">${escapeHtml(t(l, "settings.about.updatesSub"))}</p>
+        <p class="settings-group-footer">${escapeHtml(t(l, "settings.update.sub"))}</p>
       </section>
 
       <section class="settings-section">
@@ -1454,6 +1512,8 @@ export function mountSettingsView(root: HTMLElement): () => void {
       });
     });
     mainEl.querySelector("#btn-reveal-logs")?.addEventListener("click", () => void revealLogs());
+    mainEl.querySelector("#btn-export-settings")?.addEventListener("click", () => void runExportSettings());
+    mainEl.querySelector("#btn-import-settings")?.addEventListener("click", () => void runImportSettings());
 
     // Shortcuts
     mainEl.querySelector("#btn-record-drag")?.addEventListener("click", () => {
@@ -1752,6 +1812,10 @@ export function mountSettingsView(root: HTMLElement): () => void {
     mainEl.querySelector("#btn-about-tour")?.addEventListener("click", () => void openWindow("onboarding"));
     mainEl.querySelector("#btn-about-logs")?.addEventListener("click", () => void revealLogs());
     mainEl.querySelector("#btn-check-updates")?.addEventListener("click", () => void runUpdateCheck());
+    mainEl.querySelector("#btn-download-update")?.addEventListener("click", () => void runUpdateDownload());
+    mainEl.querySelector("#btn-reveal-update")?.addEventListener("click", () => {
+      if (updateDownloadResult?.path) void revealInFinder([updateDownloadResult.path]);
+    });
     mainEl.querySelector("#btn-copy-diagnostics")?.addEventListener("click", () => void runCopyDiagnostics());
     mainEl.querySelector("#btn-open-release-url")?.addEventListener("click", async () => {
       if (!updateResult?.htmlUrl) return;
@@ -2111,6 +2175,8 @@ export function mountSettingsView(root: HTMLElement): () => void {
     lastUpdateTriggerMs = Date.now();
     updateChecking = true;
     updateError = null;
+    updateDownloadResult = null;
+    updateDownloadError = null;
     if (activeTab === "about") renderMain();
     try {
       const res = await checkForUpdates();
@@ -2125,6 +2191,62 @@ export function mountSettingsView(root: HTMLElement): () => void {
       updateChecking = false;
       if (!disposed && activeTab === "about") renderMain();
     }
+  }
+
+  async function runUpdateDownload(): Promise<void> {
+    if (updateDownloading || disposed) return;
+    updateDownloading = true;
+    updateDownloadError = null;
+    updateDownloadResult = null;
+    if (activeTab === "about") renderMain();
+    try {
+      const res = await downloadUpdate();
+      if (disposed) return;
+      updateDownloadResult = res;
+    } catch (err) {
+      if (disposed) return;
+      updateDownloadError = formatError(err);
+    } finally {
+      updateDownloading = false;
+      if (!disposed && activeTab === "about") renderMain();
+    }
+  }
+
+  async function runExportSettings(): Promise<void> {
+    if (settingsIoBusy || disposed) return;
+    settingsIoBusy = "export";
+    if (activeTab === "general") renderMain();
+    let nextStatus: SettingsIoStatus = null;
+    try {
+      const path = await exportSettingsFile();
+      nextStatus = path ? { kind: "exported", path } : null;
+    } catch (err) {
+      nextStatus = { kind: "failed", error: formatError(err) };
+    }
+    if (disposed) return;
+    settingsIoBusy = null;
+    settingsIoStatus = nextStatus;
+    if (activeTab === "general") renderMain();
+  }
+
+  async function runImportSettings(): Promise<void> {
+    if (settingsIoBusy || disposed) return;
+    settingsIoBusy = "import";
+    if (activeTab === "general") renderMain();
+    let nextStatus: SettingsIoStatus = null;
+    try {
+      const path = await importSettingsFile();
+      if (path) {
+        prefs = await getPreferences().catch(() => prefs);
+        nextStatus = { kind: "imported" };
+      }
+    } catch (err) {
+      nextStatus = { kind: "failed", error: formatError(err) };
+    }
+    if (disposed) return;
+    settingsIoBusy = null;
+    settingsIoStatus = nextStatus;
+    if (activeTab === "general") renderMain();
   }
 
   async function runCopyDiagnostics(): Promise<void> {

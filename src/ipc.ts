@@ -1533,7 +1533,7 @@ export async function openSettingsTab(tab: string): Promise<void> {
   if (!isTauriRuntime()) {
     return;
   }
-  await invoke("open_settings_tab", { tab });
+  await invoke<void>("open_settings_tab", { tab });
 }
 
 export async function consumeSettingsNavigation(): Promise<SettingsNavigatePayload | null> {
