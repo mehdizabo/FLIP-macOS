@@ -1,5 +1,6 @@
 import { describe, expect, setDefaultTimeout, test } from "bun:test";
 import { t } from "./i18n";
+import { APP_VERSION } from "./version";
 
 // The mock conversion flow animates four progress steps per conversion and this file
 // exercises many of them, so the per-test budget is raised from bun's 5 s default.
@@ -281,7 +282,7 @@ describe("Frontend IPC surface & contract alignment", () => {
       uTmpl();
 
       const upd = await checkForUpdates();
-      expect(upd.currentVersion).toBe("0.6.1");
+      expect(upd.currentVersion).toBe(APP_VERSION);
       expect(upd.latestTag.startsWith("v")).toBe(true);
       expect(upd.htmlUrl.startsWith("https://github.com/")).toBe(true);
       expect(typeof upd.updateAvailable).toBe("boolean");

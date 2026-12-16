@@ -8,6 +8,7 @@ import {
   type TranslationKey,
 } from "../i18n";
 import { UI_ICONS } from "../icons";
+import { APP_VERSION } from "../version";
 import {
   basename,
   checkForUpdates,
@@ -154,7 +155,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <span class="brand-mark-svg">${UI_ICONS.flipMark}</span>
           <div>
             <div class="brand-title">FLIP</div>
-            <div class="brand-sub">v0.6.1</div>
+            <div class="brand-sub">v${escapeHtml(APP_VERSION)}</div>
           </div>
         </div>
         <nav class="nav-list" id="settings-nav">
@@ -1255,7 +1256,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
     }
     let updateBodyHtml = `
       <div class="setting-desc">
-        ${t(l, "settings.about.updatesHint")}
+        ${t(l, "settings.about.updatesHint", { version: APP_VERSION })}
       </div>
     `;
 
@@ -1326,7 +1327,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
               <span class="brand-mark-svg">${UI_ICONS.flipMark}</span>
               <div>
                 <h2 class="about-brand-title">${escapeHtml(t(l, "settings.about.appTitle"))}</h2>
-                <p class="about-brand-sub">${escapeHtml(t(l, "settings.about.appSub"))}</p>
+                <p class="about-brand-sub">${escapeHtml(t(l, "settings.about.appSub", { version: APP_VERSION }))}</p>
               </div>
             </div>
             <span class="about-studio-name">The Tiny Foundry</span>

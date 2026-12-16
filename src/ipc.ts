@@ -2,6 +2,7 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { normalizeLanguage } from "./i18n";
+import { APP_VERSION } from "./version";
 import {
   isImageToolToken,
   toolActionsForExtensions,
@@ -1501,9 +1502,9 @@ export async function uninstallFinderQuickActions(
 export async function checkForUpdates(repoUrl?: string): Promise<UpdateCheckResult> {
   if (!isTauriRuntime()) {
     return {
-      currentVersion: "0.6.1",
-      latestTag: "v0.6.1",
-      releaseName: "FLIP 0.6.1",
+      currentVersion: APP_VERSION,
+      latestTag: `v${APP_VERSION}`,
+      releaseName: `FLIP ${APP_VERSION}`,
       htmlUrl: "https://github.com/thetinyfoundry/FLIP/releases",
       publishedAt: new Date().toISOString(),
       body: "Browser preview mock release check (you are up to date).",
@@ -1551,7 +1552,7 @@ export async function getDiagnosticsReport(): Promise<string> {
       `Generated (UTC): ${new Date().toISOString()}`,
       "",
       "## App & System",
-      "- **FLIP Version**: 0.6.1 (`com.thetinyfoundry.flip.mac`, arm64)",
+      `- **FLIP Version**: ${APP_VERSION} (\`com.thetinyfoundry.flip.mac\`, arm64)`,
       "- **macOS**: macOS 27.2.1 (26B131) [Browser Preview]",
       "",
       "## Engines & Frameworks",
