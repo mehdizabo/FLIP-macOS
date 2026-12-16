@@ -24,6 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- **Window dragging on Settings, Batch and the tutorial window.** The drag regions now cover their whole subtree (Tauri `data-tauri-drag-region="deep"`), so dragging works from the title text and labels instead of only from empty pixels of the header; the sidebar and onboarding window also stop text selection from taking over the drag.
 - **Wave 5 — data and metadata fidelity.** Closes the gaps where the port quietly changed the user's files, which is what FLIP 1.0.1 fixed upstream:
   - **Text that looks like a number keeps its written form**: `00123`, `007`, `0815551234`, `+39081` and `1.50` stay text in CSV/TSV/INI/XML instead of becoming `123`, `815551234`, `39081`, `1.5`; `0`, `42`, `-15`, `0.5`, `-0.25` stay numbers. The rule is a canonical round-trip (a token is a number only when its canonical rendering is byte-identical), so no precision is invented either. JSON keeps serde's types and XLSX keeps the file's real numbers.
   - **CSV files with `;` or an Excel `sep=` header** parse with the right delimiter (comma wins ties); **non-UTF-8 files** decode as Windows-1252 instead of failing; **duplicate column headers** no longer collapse (`a`, `a_2`, `a_3`); **XML mixed content** keeps text that sits next to child elements; the UTF-8 BOM is dropped on every text format.
