@@ -3501,3 +3501,124 @@ fn wave2_media_archive_and_data_formats_convert() {
     let md_text = fs::read_to_string(&md.outputs[0]).unwrap();
     assert!(md_text.contains("```json"), "MD metadata report missing fenced json: {md_text:?}");
 }
+
+
+#[test]
+fn mesh_and_vector_conversions_end_to_end() {
+    use flip_lib::engines::mesh3d::{write::write_mesh, Mesh};
+
+    let dir = tempdir().unwrap();
+    let prefs = AppPreferences::default();
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    // Unit cube (12 triangles) built in code: every format's reader and writer is
+    // exercised across the full mesh matrix.
+    let mut mesh = Mesh {
+        positions: Vec::new(),
+        mesh_count: 1,
+    };
+    let corners: [[f32; 3]; 8] = [
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0],
+    ];
+    let faces: [[usize; 3]; 12] = [
+        [0, 2, 1], [0, 3, 2], [4, 5, 6], [4, 6, 7], [0, 1, 5], [0, 5, 4],
+        [2, 3, 7], [2, 7, 6], [0, 4, 7], [0, 7, 3], [1, 2, 6], [1, 6, 5],
+    ];
+    for f in faces {
+        mesh.push_triangle(corners[f[0]], corners[f[1]], corners[f[2]]);
+    }
+
+    let sources: [(&str, &str); 8] = [
+        ("cube_stl.stl", "stl"),
+        ("cube_obj.obj", "obj"),
+        ("cube_ply.ply", "ply"),
+        ("cube_glb.glb", "glb"),
+        ("cube_gltf.gltf", "gltf"),
+        ("cube_3mf.3mf", "3mf"),
+        ("cube_dae.dae", "dae"),
+        ("cube_fbx.fbx", "fbx"),
+    ];
+    for (name, ext) in sources {
+        let bytes = write_mesh(ext, &mesh).unwrap_or_else(|e| panic!("write {ext}: {e}"));
+        fs::write(dir.path().join(name), bytes).unwrap();
+    }
+
+    // Each source converts to a different mesh target.
+    let mesh_target_for: [(&str, &str); 8] = [
+        ("cube_stl.stl", "OBJ"),
+        ("cube_obj.obj", "GLB"),
+        ("cube_ply.ply", "DAE"),
+        ("cube_glb.glb", "3MF"),
+        ("cube_gltf.gltf", "FBX"),
+        ("cube_3mf.3mf", "STL"),
+        ("cube_dae.dae", "PLY"),
+        ("cube_fbx.fbx", "GLTF"),
+    ];
+    for (name, target) in mesh_target_for {
+        let src = dir.path().join(name);
+        let res = convert_files(
+            std::slice::from_ref(&src),
+            &[target.to_string()],
+            &prefs,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert!(
+            res[0].error.is_none(),
+            "{name} -> {target} failed: {:?}",
+            res[0].error
+        );
+        let out = PathBuf::from(&res[0].outputs[0]);
+        assert!(out.exists(), "missing output for {name} -> {target}");
+        assert!(out.metadata().unwrap().len() > 0);
+    }
+
+    // One mesh source renders every image, vector and PDF deliverable.
+    let src = dir.path().join("cube_stl.stl");
+    let renders: Vec<String> = ["PNG", "JPG", "WEBP", "BMP", "PDF", "GIF", "SVG", "DXF"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let res = convert_files(std::slice::from_ref(&src), &renders, &prefs, &cancel, None).unwrap();
+    for r in &res {
+        assert!(r.error.is_none(), "stl -> {} failed: {:?}", r.format, r.error);
+        let out = PathBuf::from(&r.outputs[0]);
+        assert!(
+            out.exists() && out.metadata().unwrap().len() > 0,
+            "empty output for {}",
+            r.format
+        );
+        validate_output(&out, &r.format).unwrap_or_else(|e| panic!("validation {}: {e}", r.format));
+    }
+
+    // Vector: SVG -> DXF -> SVG/PNG/PDF.
+    let svg = dir.path().join("shape.svg");
+    fs::write(
+        &svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect x="10" y="10" width="40" height="30"/><circle cx="70" cy="60" r="20"/><path d="M5 90 L40 95 L20 60 Z"/></svg>"#,
+    )
+    .unwrap();
+    let dxf = convert_files(
+        std::slice::from_ref(&svg),
+        &["DXF".to_string()],
+        &prefs,
+        &cancel,
+        None,
+    )
+    .unwrap();
+    assert!(dxf[0].error.is_none(), "svg -> DXF failed: {:?}", dxf[0].error);
+    let dxf_path = PathBuf::from(&dxf[0].outputs[0]);
+    assert!(dxf_path.exists());
+    let back: Vec<String> = ["SVG", "PNG", "PDF"].iter().map(|s| s.to_string()).collect();
+    let vec_res = convert_files(std::slice::from_ref(&dxf_path), &back, &prefs, &cancel, None).unwrap();
+    for r in &vec_res {
+        assert!(r.error.is_none(), "dxf -> {} failed: {:?}", r.format, r.error);
+        assert!(
+            PathBuf::from(&r.outputs[0]).exists(),
+            "dxf -> {} produced no file",
+            r.format
+        );
+    }
+}
