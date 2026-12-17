@@ -11,6 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Parallel PDF to GIF.** Up to two single-page PDF chains can run in the same batch. PDF page rasterisation rejects bitmaps larger than 40 megapixels before allocating them.
 - **Batch conversions.** Run up to two independent conversions at once for supported data, geographic and SVG/DXF formats.
 - **Conversion chains.** Reach additional formats in up to three steps using available engines. FLIP publishes only the final output and keeps the original file intact.
+- **Mesh Studio fragment removal.** Optionally remove small detached pieces before retopology in image generation and OBJ cleanup.
 - **Mesh Studio image intake.** Open selected photos from Wheel → Tools, or drag them into Mesh Studio. By default, output goes beside the first photo.
 - **Mesh Studio job status.** A fixed status bar shows elapsed time and the final result. Cancel stops the active conversion and cleans up its backend processes.
 - **Mesh Studio.** Install TripoSR, CurioMesh, COLMAP and Real-ESRGAN on demand in Settings → Mesh Studio. Check Blender availability and open the local conversion tool from the same panel.

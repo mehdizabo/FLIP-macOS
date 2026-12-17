@@ -68,6 +68,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="split into parts before retopology (clean, OBJ only)",
     )
     parser.add_argument(
+        "--remove-fragments",
+        action="store_true",
+        help="remove disconnected fragments before retopology (clean: OBJ only)",
+    )
+    parser.add_argument(
         "--target",
         type=int,
         metavar="N",
@@ -98,6 +103,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         target=args.target,
         topology=args.topology,
         high_detail=args.high_detail,
+        remove_fragments=args.remove_fragments,
     )
     try:
         with lifecycle.shutdown_guard():

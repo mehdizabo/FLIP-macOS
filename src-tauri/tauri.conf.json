@@ -113,6 +113,7 @@
       "../tools/mesh-studio/mesh_studio/__init__.py": "mesh-studio/mesh_studio/__init__.py",
       "../tools/mesh-studio/mesh_studio/__main__.py": "mesh-studio/mesh_studio/__main__.py",
       "../tools/mesh-studio/mesh_studio/curio.py": "mesh-studio/mesh_studio/curio.py",
+      "../tools/mesh-studio/mesh_studio/fragments.py": "mesh-studio/mesh_studio/fragments.py",
       "../tools/mesh-studio/mesh_studio/lifecycle.py": "mesh-studio/mesh_studio/lifecycle.py",
       "../tools/mesh-studio/mesh_studio/parts.py": "mesh-studio/mesh_studio/parts.py",
       "../tools/mesh-studio/mesh_studio/pipeline.py": "mesh-studio/mesh_studio/pipeline.py",

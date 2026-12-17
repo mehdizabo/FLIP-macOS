@@ -250,6 +250,12 @@ struct ConversionRequest {
     var topology: Topology? = nil
     var highDetail: Bool = false
     var split: Bool = false
+    var removeFragments: Bool = false
+
+    /// Fragment removal applies to generated meshes and to OBJ cleanup.
+    private var fragmentsSupported: Bool {
+        mode == .images || inputs.first?.pathExtension.lowercased() == "obj"
+    }
 
     /// Arguments after `-m mesh_studio`.
     var meshStudioArguments: [String] {
@@ -268,6 +274,10 @@ struct ConversionRequest {
 
         if mode == .clean && split {
             arguments += ["--split"]
+        }
+
+        if removeFragments && fragmentsSupported {
+            arguments += ["--remove-fragments"]
         }
 
         if mode == .images {
@@ -349,11 +359,20 @@ enum Elapsed {
 final class StudioModel: ObservableObject {
     // Input
     @Published var mode: StudioMode = .images {
-        didSet { if mode != oldValue { resetRun() } }
+        didSet {
+            guard mode != oldValue else { return }
+            if !canRemoveFragments { removeFragments = false }
+            resetRun()
+        }
     }
     @Published var imageURLs: [URL] = []
     @Published var meshURL: URL? {
-        didSet { if meshURL?.pathExtension.lowercased() != "obj" { split = false } }
+        didSet {
+            if meshURL?.pathExtension.lowercased() != "obj" {
+                split = false
+                removeFragments = false
+            }
+        }
     }
     @Published var outputParent: URL?
     @Published var outputName: String = AppInfo.defaultOutputName
@@ -377,6 +396,7 @@ final class StudioModel: ObservableObject {
         didSet { if highDetail { topology = .quad } }
     }
     @Published var split = false
+    @Published var removeFragments = false
 
     // Execution
     @Published var phase: Phase = .idle
@@ -452,6 +472,17 @@ final class StudioModel: ObservableObject {
         mode == .clean && meshURL?.pathExtension.lowercased() == "obj"
     }
 
+    /// Image generation always supports it; cleanup only for OBJ.
+    var canRemoveFragments: Bool {
+        mode == .images || canSplit
+    }
+
+    var fragmentsHint: String {
+        canRemoveFragments
+            ? "Deletes small detached pieces around the main surface. Attached dents and holes are kept."
+            : "Removing fragments is available only for OBJ files."
+    }
+
     var maxTargetLabel: String { Limits.format(Limits.maxTarget(highDetail: highDetail)) }
 
     var targetValue: Int? {
@@ -485,7 +516,8 @@ final class StudioModel: ObservableObject {
             target: usesRetopo ? targetValue : nil,
             topology: (usesRetopo && !highDetail) ? topology : nil,
             highDetail: usesRetopo && highDetail,
-            split: canSplit && split
+            split: canSplit && split,
+            removeFragments: canRemoveFragments && removeFragments
         )
     }
 
@@ -1015,6 +1047,18 @@ struct ContentView: View {
                     Toggle("Upscale", isOn: $model.upscale)
                 }
             }
+            fragmentsToggle
+        }
+    }
+
+    /// One opt-in cleanup toggle, shared by image generation and OBJ cleanup.
+    private var fragmentsToggle: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Toggle("Remove floating fragments", isOn: $model.removeFragments)
+                .disabled(!model.canRemoveFragments)
+            Text(model.fragmentsHint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -1087,6 +1131,7 @@ struct ContentView: View {
             )
             .font(.caption)
             .foregroundStyle(.secondary)
+            fragmentsToggle
         }
     }
 
@@ -1436,6 +1481,37 @@ enum SelfTest {
             ["clean", ply.path, "--output", output.path]
         )
 
+        checkArgs(
+            "images with fragment removal",
+            ConversionRequest(
+                mode: .images, inputs: [imageOne], output: output, removeFragments: true
+            ),
+            ["images", imageOne.path, "--output", output.path,
+             "--quality", "standard", "--remove-fragments"]
+        )
+
+        checkArgs(
+            "fragment removal is opt-in",
+            ConversionRequest(mode: .images, inputs: [imageOne], output: output),
+            ["images", imageOne.path, "--output", output.path, "--quality", "standard"]
+        )
+
+        checkArgs(
+            "clean removes fragments from OBJ",
+            ConversionRequest(
+                mode: .clean, inputs: [obj], output: output, removeFragments: true
+            ),
+            ["clean", obj.path, "--output", output.path, "--remove-fragments"]
+        )
+
+        checkArgs(
+            "clean ignores fragments for unsupported formats",
+            ConversionRequest(
+                mode: .clean, inputs: [ply], output: output, removeFragments: true
+            ),
+            ["clean", ply.path, "--output", output.path]
+        )
+
         check("minimum limit", Limits.rangeError(24, highDetail: false) == nil)
         check("standard limit", Limits.rangeError(15000, highDetail: false) == nil)
         check("above standard limit", Limits.rangeError(15001, highDetail: false) != nil)
@@ -1531,6 +1607,28 @@ enum SelfTest {
             "got \(cleanModel.outputURL?.path ?? "nil")"
         )
         check("output without input", StudioModel().outputURL == nil)
+
+        // Fragment removal: available for images and OBJ cleanup, never emitted otherwise.
+        let fragmentsModel = StudioModel()
+        check("images allow fragment removal", fragmentsModel.canRemoveFragments)
+        fragmentsModel.mode = .clean
+        fragmentsModel.meshURL = obj
+        check("OBJ cleanup allows fragment removal", fragmentsModel.canRemoveFragments)
+        fragmentsModel.removeFragments = true
+        check(
+            "fragment flag reaches the command",
+            fragmentsModel.request.meshStudioArguments.contains("--remove-fragments")
+        )
+        fragmentsModel.meshURL = ply
+        check(
+            "non-OBJ cleanup disables fragment removal",
+            !fragmentsModel.canRemoveFragments && !fragmentsModel.removeFragments
+        )
+        fragmentsModel.removeFragments = true
+        check(
+            "unsupported format never emits the flag",
+            !fragmentsModel.request.meshStudioArguments.contains("--remove-fragments")
+        )
 
         let existingParent = FileManager.default.temporaryDirectory
             .appendingPathComponent("meshstudio-output-\(UUID().uuidString)", isDirectory: true)

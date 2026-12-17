@@ -89,6 +89,7 @@ class FakeCurio:
         self.calls.append(
             {
                 "source": Path(source),
+                "source_text": Path(source).read_text(encoding="utf-8"),
                 "output": Path(output),
                 "target": target,
                 "topology": topology,
@@ -142,6 +143,42 @@ class FakeParts:
         return [max(minimum, target // len(parts)) for _ in parts]
 
 
+_DEFAULT_RESULT = object()
+
+
+class FakeFragments:
+    def __init__(
+        self,
+        result=_DEFAULT_RESULT,
+        fail: bool = False,
+        write: bool = True,
+        obj_text: str = OBJ_TEXT,
+    ) -> None:
+        self.calls: list[tuple[Path, Path]] = []
+        self.result = (
+            {
+                "components_before": 3,
+                "components_removed": 1,
+                "faces_removed": 4,
+            }
+            if result is _DEFAULT_RESULT
+            else result
+        )
+        self.fail = fail
+        self.write = write
+        self.obj_text = obj_text
+
+    def remove_fragments(self, source, output):
+        self.calls.append((Path(source), Path(output)))
+        if self.fail:
+            raise RuntimeError("fragments broken")
+        output = Path(output)
+        if self.write:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(self.obj_text, encoding="utf-8")
+        return self.result
+
+
 # ---------------------------------------------------------------------------
 # Base
 
@@ -157,6 +194,7 @@ class PipelineTestCase(unittest.TestCase):
         self.runner = FakeRunner()
         self.curio = FakeCurio()
         self.parts = FakeParts()
+        self.fragments = FakeFragments()
 
     def pipeline(self, **overrides) -> Pipeline:
         return Pipeline(
@@ -164,6 +202,7 @@ class PipelineTestCase(unittest.TestCase):
             runner=overrides.pop("runner", self.runner),
             curio=overrides.pop("curio", self.curio),
             parts=overrides.pop("parts", self.parts),
+            fragments=overrides.pop("fragments", self.fragments),
         )
 
     def image(self, name: str = "photo.png", data: bytes = PNG_BYTES) -> Path:
@@ -277,6 +316,64 @@ class ImagesTests(PipelineTestCase):
         self.assertTrue(call["high_detail"])
         self.assertEqual(call["topology"], "quad")
         self.assertIsNone(manifest["options"]["topology"])
+
+    def test_single_photo_remove_fragments_before_retopo(self) -> None:
+        image = self.image()
+        cleaned_text = "v 7 7 7\nf 1 1 1\n"
+        fragments = FakeFragments(obj_text=cleaned_text)
+        manifest = self.pipeline(fragments=fragments).run(
+            "images",
+            [image],
+            self.out,
+            Options(reduce=True, target=100, remove_fragments=True),
+        )
+
+        self.assertEqual(len(fragments.calls), 1)
+        source, cleaned = fragments.calls[0]
+        self.assertEqual(source.name, "dense.obj")
+        self.assertEqual(cleaned.parent.name, pipeline.FRAGMENTS_DIR)
+        # Retopology consumes the cleaned dense mesh, not the raw one.
+        self.assertEqual(self.curio.calls[0]["source"], source)
+        self.assertEqual(self.curio.calls[0]["source_text"], cleaned_text)
+        self.assertEqual(
+            [stage["name"] for stage in manifest["stages"]],
+            ["dense", "remove-fragments", "retopo"],
+        )
+        stage = manifest["stages"][1]
+        self.assertEqual(stage["components_before"], 3)
+        self.assertEqual(stage["components_removed"], 1)
+        self.assertEqual(stage["faces_removed"], 4)
+        self.assertTrue(manifest["options"]["remove_fragments"])
+        self.assertTrue((self.out / "model.obj").is_file())
+        self.assertFalse((self.out / pipeline.FRAGMENTS_DIR).exists())
+        self.assert_no_temp_dirs()
+
+    def test_multiple_photos_remove_fragments(self) -> None:
+        first = self.image("front.png")
+        second = self.image("side.jpg")
+        cleaned_text = "v 8 8 8\nf 1 1 1\n"
+        fragments = FakeFragments(obj_text=cleaned_text)
+        manifest = self.pipeline(fragments=fragments).run(
+            "images", [first, second], self.out, Options(remove_fragments=True)
+        )
+
+        self.assertEqual(len(fragments.calls), 1)
+        self.assertEqual(fragments.calls[0][0].name, "dense.obj")
+        self.assertEqual(
+            [stage["name"] for stage in manifest["stages"]],
+            ["dense", "remove-fragments"],
+        )
+        # The cleaned dense mesh is what gets published.
+        self.assertEqual(
+            (self.out / "model.obj").read_text(encoding="utf-8"), cleaned_text
+        )
+        self.assertTrue((self.out / "model.obj").is_file())
+        self.assertFalse((self.out / pipeline.FRAGMENTS_DIR).exists())
+        self.assert_no_temp_dirs()
+
+    def test_remove_fragments_is_skipped_by_default(self) -> None:
+        self.pipeline().run("images", [self.image()], self.out)
+        self.assertEqual(self.fragments.calls, [])
 
     def test_texture_without_reduce_keeps_baked_mesh(self) -> None:
         image = self.image()
@@ -396,6 +493,97 @@ class CleanTests(PipelineTestCase):
             )
         self.assertFalse(self.out.exists())
 
+    def test_remove_fragments_before_retopo(self) -> None:
+        source = self.mesh()
+        original = source.read_text(encoding="utf-8")
+        fragments = FakeFragments()
+        manifest = self.pipeline(fragments=fragments).run(
+            "clean", [source], self.out, Options(target=100, remove_fragments=True)
+        )
+
+        self.assertEqual(len(fragments.calls), 1)
+        given_source, cleaned = fragments.calls[0]
+        self.assertEqual(given_source, source.resolve())
+        self.assertEqual(cleaned.name, "input.obj")
+        self.assertEqual(cleaned.parent.name, pipeline.FRAGMENTS_DIR)
+        self.assertEqual(self.curio.calls[0]["source"], cleaned)
+        # The input mesh is never modified.
+        self.assertEqual(source.read_text(encoding="utf-8"), original)
+        self.assertEqual(
+            [stage["name"] for stage in manifest["stages"]],
+            ["remove-fragments", "retopo"],
+        )
+        stage = manifest["stages"][0]
+        self.assertEqual(stage["components_before"], 3)
+        self.assertEqual(stage["components_removed"], 1)
+        self.assertEqual(stage["faces_removed"], 4)
+        self.assertEqual(stage["outputs"], [f"{pipeline.FRAGMENTS_DIR}/input.obj"])
+        self.assertTrue(manifest["options"]["remove_fragments"])
+        self.assertFalse((self.out / pipeline.FRAGMENTS_DIR).exists())
+        self.assert_no_temp_dirs()
+
+    def test_remove_fragments_before_split(self) -> None:
+        fragments = FakeFragments()
+        parts = FakeParts(count=2, budgets_override=[100, 200])
+        manifest = self.pipeline(fragments=fragments, parts=parts).run(
+            "clean",
+            [self.mesh()],
+            self.out,
+            Options(target=300, split=True, remove_fragments=True),
+        )
+
+        self.assertEqual(len(fragments.calls), 1)
+        split_source, _ = parts.split_calls[0]
+        self.assertEqual(split_source, fragments.calls[0][1])
+        names = [stage["name"] for stage in manifest["stages"]]
+        self.assertEqual(names[0], "remove-fragments")
+        self.assertEqual(names[1], "split")
+        self.assertFalse((self.out / pipeline.FRAGMENTS_DIR).exists())
+        self.assertTrue((self.out / "model.obj").is_file())
+        self.assert_no_temp_dirs()
+
+    def test_remove_fragments_is_skipped_by_default(self) -> None:
+        self.pipeline().run("clean", [self.mesh()], self.out, Options(target=100))
+        self.assertEqual(self.fragments.calls, [])
+
+    def test_remove_fragments_failure_removes_staging(self) -> None:
+        with self.assertRaises(StageError) as caught:
+            self.pipeline(fragments=FakeFragments(fail=True)).run(
+                "clean",
+                [self.mesh()],
+                self.out,
+                Options(target=100, remove_fragments=True),
+            )
+        self.assertIn("fragment removal", str(caught.exception))
+        self.assertFalse(self.out.exists())
+        self.assert_no_temp_dirs()
+
+    def test_remove_fragments_result_contract_is_validated(self) -> None:
+        invalid = (
+            None,
+            {"components_before": 1},
+            {"components_before": 1, "components_removed": 2, "faces_removed": 0},
+            {"components_before": True, "components_removed": 0, "faces_removed": 0},
+            {"components_before": 3, "components_removed": 1, "faces_removed": -1},
+        )
+        for result in invalid:
+            with self.subTest(result=result):
+                with self.assertRaises(StageError):
+                    self.pipeline(fragments=FakeFragments(result=result)).run(
+                        "clean",
+                        [self.mesh()],
+                        self.out,
+                        Options(target=100, remove_fragments=True),
+                    )
+                self.assertFalse(self.out.exists())
+        with self.assertRaises(StageError):
+            self.pipeline(fragments=FakeFragments(write=False)).run(
+                "clean",
+                [self.mesh()],
+                self.out,
+                Options(target=100, remove_fragments=True),
+            )
+
     def test_curio_failure_removes_staging(self) -> None:
         source = self.mesh()
         with self.assertRaises(StageError):
@@ -488,6 +676,31 @@ class ValidationTests(PipelineTestCase):
                 self.out,
                 Options(split=True),
             )
+
+    def test_remove_fragments_guards_non_obj_clean(self) -> None:
+        for name, text in (("input.glb", "glTF"), ("input.ply", "ply")):
+            with self.subTest(name=name):
+                mesh = self.mesh(name, text)
+                with self.assertRaises(UsageError) as caught:
+                    validate_request(
+                        "clean",
+                        [mesh],
+                        self.out,
+                        Options(target=100, remove_fragments=True),
+                    )
+                message = str(caught.exception)
+                self.assertIn("--remove-fragments", message)
+                self.assertIn("OBJ", message)
+                self.assertIn(name, message)
+        validate_request(
+            "clean",
+            [self.mesh()],
+            self.out,
+            Options(target=100, remove_fragments=True),
+        )
+        validate_request(
+            "images", [self.image()], self.out, Options(remove_fragments=True)
+        )
 
     def test_mode_specific_options(self) -> None:
         source = self.mesh()
@@ -637,6 +850,25 @@ class CliTests(unittest.TestCase):
         self.assertEqual(args[3].quality, "2k")
         self.assertEqual(args[3].texture, 2048)
         self.assertTrue(args[3].upscale)
+
+    def test_main_passes_remove_fragments(self) -> None:
+        with mock.patch.object(cli, "Pipeline") as pipeline_class:
+            pipeline_class.return_value.run.return_value = {"files": []}
+            with redirect_stdout(io.StringIO()):
+                code = cli.main(
+                    [
+                        "clean",
+                        "input.obj",
+                        "--output",
+                        "out",
+                        "--target",
+                        "100",
+                        "--remove-fragments",
+                    ]
+                )
+        self.assertEqual(code, 0)
+        options = pipeline_class.return_value.run.call_args.args[3]
+        self.assertTrue(options.remove_fragments)
 
     def test_main_maps_usage_error_to_two(self) -> None:
         with mock.patch.object(cli, "Pipeline") as pipeline_class:

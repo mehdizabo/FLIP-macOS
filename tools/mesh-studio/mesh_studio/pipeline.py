@@ -47,6 +47,9 @@ BAKED_NAME = "textured.obj"
 UPSCALED_NAME = "enlarged.png"
 PARTS_DIR = "parts"
 RAW_PARTS_DIR = ".split"
+FRAGMENTS_DIR = ".fragments"
+
+FRAGMENT_KEYS = ("components_before", "components_removed", "faces_removed")
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -81,6 +84,7 @@ class Options:
     target: int | None = None
     topology: str | None = None
     high_detail: bool = False
+    remove_fragments: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +167,11 @@ def validate_request(
         )
     if options.split and source.suffix.lower() != ".obj":
         raise UsageError("--split is only available for OBJ files")
+    if options.remove_fragments and source.suffix.lower() != ".obj":
+        raise UsageError(
+            f"--remove-fragments is only available for OBJ files: {source} "
+            "(convert the mesh to OBJ first)"
+        )
     if options.texture is not None:
         raise UsageError("--texture is only available with images")
     if options.upscale:
@@ -261,6 +270,28 @@ def _verify_file(path: Path, kind: str = "any") -> None:
         _verify_png(path)
     elif kind == "mesh":
         _verify_mesh(path)
+
+
+def _fragment_metadata(result: object) -> dict:
+    """Validate the ``fragments.remove_fragments`` contract and extract it."""
+
+    if not isinstance(result, dict):
+        raise StageError(
+            f"invalid fragment removal result: expected a dict, got {type(result).__name__}"
+        )
+    metadata: dict[str, int] = {}
+    for key in FRAGMENT_KEYS:
+        value = result.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise StageError(f"invalid fragment removal result: {key}={value!r}")
+        metadata[key] = value
+    if metadata["components_removed"] > metadata["components_before"]:
+        raise StageError(
+            "invalid fragment removal result: components_removed "
+            f"({metadata['components_removed']}) exceeds components_before "
+            f"({metadata['components_before']})"
+        )
+    return metadata
 
 
 # ---------------------------------------------------------------------------
@@ -379,11 +410,13 @@ class Pipeline:
         runner: Runner | None = None,
         curio: object | None = None,
         parts: object | None = None,
+        fragments: object | None = None,
     ) -> None:
         self.root = Path(root).resolve() if root is not None else PROJECT_ROOT
         self.runner = runner if runner is not None else subprocess_runner
         self._curio_module = curio
         self._parts_module = parts
+        self._fragments_module = fragments
         self._stages: list[dict] = []
         self._work: Path | None = None
 
@@ -398,6 +431,13 @@ class Pipeline:
         if self._parts_module is None:
             self._parts_module = importlib.import_module(".parts", package=__package__)
         return self._parts_module
+
+    def _fragments(self):
+        if self._fragments_module is None:
+            self._fragments_module = importlib.import_module(
+                ".fragments", package=__package__
+            )
+        return self._fragments_module
 
     # -- public path -------------------------------------------------------
 
@@ -473,6 +513,7 @@ class Pipeline:
             "upscale": bool(options.upscale),
             "reduce": bool(options.reduce) if mode == "images" else False,
             "split": bool(options.split) if mode == "clean" else False,
+            "remove_fragments": bool(options.remove_fragments),
             "target": options.target,
             "topology": _manifest_topology(mode, options),
             "high_detail": bool(options.high_detail),
@@ -540,6 +581,32 @@ class Pipeline:
 
     # -- shared stages -----------------------------------------------------
 
+    def _fragments_stage(self, source: Path, directory: Path) -> Path:
+        """Remove disconnected fragments into a private staging directory.
+
+        The cleaned mesh is written under *directory* and returned; the
+        original *source* is only read.
+        """
+
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        output = directory / Path(source).name
+        started = time.monotonic()
+        try:
+            result = self._fragments().remove_fragments(
+                source=Path(source), output=output
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise StageError(f"fragment removal failed: {exc}") from exc
+        _verify_file(output, "obj")
+        self._record(
+            "remove-fragments",
+            started,
+            outputs=[output],
+            extra=_fragment_metadata(result),
+        )
+        return output
+
     def _retopo(
         self,
         source: Path,
@@ -599,6 +666,12 @@ class Pipeline:
             command.append("--colors")
         self._run_stage("dense", command, [(dense, "obj")])
 
+        if options.remove_fragments:
+            fragments_dir = work / FRAGMENTS_DIR
+            cleaned = self._fragments_stage(dense, fragments_dir)
+            os.replace(cleaned, dense)
+            shutil.rmtree(fragments_dir, ignore_errors=True)
+
         current = dense
         if options.reduce:
             reduced = work / FINAL_MESH_NAME
@@ -656,6 +729,17 @@ class Pipeline:
     # -- clean mode --------------------------------------------------------
 
     def _run_clean(self, source: Path, work: Path, options: Options) -> None:
+        if not options.remove_fragments:
+            self._run_clean_stages(source, work, options)
+            return
+        fragments_dir = work / FRAGMENTS_DIR
+        cleaned = self._fragments_stage(source, fragments_dir)
+        try:
+            self._run_clean_stages(cleaned, work, options)
+        finally:
+            shutil.rmtree(fragments_dir, ignore_errors=True)
+
+    def _run_clean_stages(self, source: Path, work: Path, options: Options) -> None:
         if not options.split:
             self._retopo(source, work / FINAL_MESH_NAME, options)
             return
