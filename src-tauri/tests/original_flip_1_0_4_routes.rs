@@ -223,12 +223,11 @@ fn is_sensible_route(source: &str, target: &str, hops: &[String]) -> bool {
         return true;
     }
 
-    if matches!(
+    if (matches!(
         source_category,
         Some(Category::TextAndMarkup | Category::DataAndConfig)
-    ) || canonical(source) == "rtf"
-    {
-        if matches!(
+    ) || canonical(source) == "rtf")
+        && matches!(
             target_category,
             Some(
                 Category::RasterAndRaw
@@ -238,9 +237,9 @@ fn is_sensible_route(source: &str, target: &str, hops: &[String]) -> bool {
                     | Category::Cad
                     | Category::Vector
             )
-        ) {
-            return false;
-        }
+        )
+    {
+        return false;
     }
 
     if source_category == Some(Category::Spreadsheet)

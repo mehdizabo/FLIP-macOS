@@ -27,14 +27,16 @@ use std::path::PathBuf;
 
 // ---- Upstream 1.0.4 format lists, copied verbatim ------------------------------------------
 
-const IMAGE_FORMATS: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "ico", "wdp", "jxr"];
+const IMAGE_FORMATS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tiff", "tif", "ico", "wdp", "jxr",
+];
 
 const PDF_TO_IMAGE: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const PDF_TO_TEXT: &[&str] = &["txt", "md", "html", "json", "docx", "odt", "rtf"];
 const IMAGE_TO_PDF: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const TEXT_TO_PDF: &[&str] = &[
-    "txt", "md", "html", "rtf", "docx", "odt", "xlsx", "xlsm", "xltx", "xls", "ods", "csv", "tsv", "json",
-    "yaml", "xml",
+    "txt", "md", "html", "rtf", "docx", "odt", "xlsx", "xlsm", "xltx", "xls", "ods", "csv", "tsv",
+    "json", "yaml", "xml",
 ];
 
 const ARCHIVE_NATIVE_IN: &[&str] = &["zip", "tar", "gz", "tgz", "cbz", "epub"];
@@ -42,7 +44,9 @@ const ARCHIVE_EXTENDED_IN: &[&str] = &["7z", "rar"];
 /// `7z` is added when the system `tar` (libarchive) exists, which macOS always has.
 const ARCHIVE_OUT: &[&str] = &["zip", "tar", "gz", "tgz", "7z"];
 
-const DATA_IN: &[&str] = &["json", "jsonl", "csv", "tsv", "xml", "yaml", "yml", "toml", "ini"];
+const DATA_IN: &[&str] = &[
+    "json", "jsonl", "csv", "tsv", "xml", "yaml", "yml", "toml", "ini",
+];
 const DATA_EXTRA_OUT: &[&str] = &["html", "md"];
 
 const OOXML_DOC_TEXT: &[&str] = &["txt", "md", "html", "docx", "odt", "rtf"];
@@ -56,28 +60,32 @@ const MESH_RASTER_OUT: &[&str] = &["png", "jpg", "jpeg", "webp", "bmp"];
 const GEO: &[&str] = &["gpx", "kml", "geojson"];
 
 const FF_VIDEO: &[&str] = &[
-    "mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "ts", "m2ts", "gif", "m4v", "3gp", "vob", "ogv", "mpg",
-    "mpeg", "asf", "f4v", "rmvb", "divx", "xvid", "hevc",
+    "mp4", "mkv", "webm", "mov", "avi", "flv", "wmv", "ts", "m2ts", "gif", "m4v", "3gp", "vob",
+    "ogv", "mpg", "mpeg", "asf", "f4v", "rmvb", "divx", "xvid", "hevc",
 ];
 const FF_AUDIO: &[&str] = &[
-    "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "aiff", "alac", "ac3", "eac3", "dts", "mp2",
-    "mka", "amr", "wv", "ra", "voc", "au", "caf",
+    "mp3", "wav", "flac", "aac", "m4a", "ogg", "opus", "wma", "aiff", "alac", "ac3", "eac3", "dts",
+    "mp2", "mka", "amr", "wv", "ra", "voc", "au", "caf",
 ];
 const FF_AUDIO_INPUT_ONLY: &[&str] = &["ape"];
 const FF_SUBTITLES: &[&str] = &["srt", "vtt", "ass"];
 
 const PANDOC: &[&str] = &[
-    "md", "markdown", "rst", "tex", "typ", "adoc", "org", "ipynb", "html", "htm", "docx", "odt", "epub", "rtf",
-    "pptx", "txt",
+    "md", "markdown", "rst", "tex", "typ", "adoc", "org", "ipynb", "html", "htm", "docx", "odt",
+    "epub", "rtf", "pptx", "txt",
 ];
 
 const LIBREOFFICE_IN: &[&str] = &[
-    "doc", "docx", "odt", "rtf", "wps", "pages", "xls", "xlsx", "xlsm", "xltx", "xlsb", "ods", "csv",
-    "numbers", "ppt", "pptx", "odp", "key", "pub",
+    "doc", "docx", "odt", "rtf", "wps", "pages", "xls", "xlsx", "xlsm", "xltx", "xlsb", "ods",
+    "csv", "numbers", "ppt", "pptx", "odp", "key", "pub",
 ];
-const LIBREOFFICE_OUT: &[&str] = &["pdf", "docx", "odt", "rtf", "xlsx", "ods", "pptx", "odp", "html", "txt"];
+const LIBREOFFICE_OUT: &[&str] = &[
+    "pdf", "docx", "odt", "rtf", "xlsx", "ods", "pptx", "odp", "html", "txt",
+];
 
-const CALIBRE_OUT: &[&str] = &["epub", "kepub", "mobi", "azw3", "fb2", "lit", "lrf", "pdb", "pdf", "txt"];
+const CALIBRE_OUT: &[&str] = &[
+    "epub", "kepub", "mobi", "azw3", "fb2", "lit", "lrf", "pdb", "pdf", "txt",
+];
 
 const WHISPER_IN: &[&str] = &[
     "mp3", "wav", "m4a", "mp4", "mkv", "ogg", "opus", "flac", "aac", "mov", "webm", "avi",
@@ -111,8 +119,11 @@ pub(crate) fn upstream_edges() -> Vec<(String, String)> {
     cross(&mut e, &["pdf"], PDF_TO_TEXT);
     cross(&mut e, IMAGE_TO_PDF, &["pdf", "pdfa"]);
     cross(&mut e, TEXT_TO_PDF, &["pdf"]);
-    let text_to_pdfa: Vec<&str> =
-        TEXT_TO_PDF.iter().copied().filter(|s| !matches!(*s, "docx" | "odt" | "rtf")).collect();
+    let text_to_pdfa: Vec<&str> = TEXT_TO_PDF
+        .iter()
+        .copied()
+        .filter(|s| !matches!(*s, "docx" | "odt" | "rtf"))
+        .collect();
     cross(&mut e, &text_to_pdfa, &["pdfa"]);
     // ArchiveEngine
     cross(&mut e, ARCHIVE_NATIVE_IN, ARCHIVE_OUT);
@@ -138,7 +149,11 @@ pub(crate) fn upstream_edges() -> Vec<(String, String)> {
     // FfmpegEngine
     cross(&mut e, FF_VIDEO, FF_VIDEO);
     cross(&mut e, FF_VIDEO, FF_AUDIO);
-    let audio_in: Vec<&str> = FF_AUDIO.iter().chain(FF_AUDIO_INPUT_ONLY).copied().collect();
+    let audio_in: Vec<&str> = FF_AUDIO
+        .iter()
+        .chain(FF_AUDIO_INPUT_ONLY)
+        .copied()
+        .collect();
     cross(&mut e, &audio_in, FF_AUDIO);
     cross(&mut e, FF_VIDEO, FF_SUBTITLES);
     cross(&mut e, FF_SUBTITLES, FF_SUBTITLES);
@@ -174,7 +189,8 @@ pub(crate) fn port_covers(have: &[String], src: &str, dst: &str) -> bool {
     if have.contains(&want) {
         return true;
     }
-    let is_av = FF_VIDEO.contains(&src) || FF_AUDIO.contains(&src) || FF_AUDIO_INPUT_ONLY.contains(&src);
+    let is_av =
+        FF_VIDEO.contains(&src) || FF_AUDIO.contains(&src) || FF_AUDIO_INPUT_ONLY.contains(&src);
     want == "TXT" && is_av && have.iter().any(|h| h == "TRANSCRIBE")
 }
 
@@ -189,9 +205,12 @@ fn computed_gaps() -> BTreeMap<String, BTreeSet<String>> {
         if token(&src) == token(&dst) {
             continue;
         }
-        let have = cache
-            .entry(src.clone())
-            .or_insert_with(|| outputs(&[PathBuf::from(format!("/tmp/flip-parity/sample.{src}"))], &caps));
+        let have = cache.entry(src.clone()).or_insert_with(|| {
+            outputs(
+                &[PathBuf::from(format!("/tmp/flip-parity/sample.{src}"))],
+                &caps,
+            )
+        });
         if !port_covers(have, &src, &dst) {
             by_src.entry(src.clone()).or_default().insert(token(&dst));
         }
@@ -204,7 +223,11 @@ fn render(gaps: &BTreeMap<String, BTreeSet<String>>) -> String {
     let mut out = String::new();
     out.push_str("# Direct conversions FLIP 1.0.4 offers that this port does not (one line per source extension).\n");
     out.push_str("# Generated by tests/original_flip_1_0_4_parity.rs; regenerate with FLIP_UPDATE_PARITY=1.\n");
-    out.push_str(&format!("# {} source extensions, {} missing conversions.\n", gaps.len(), total));
+    out.push_str(&format!(
+        "# {} source extensions, {} missing conversions.\n",
+        gaps.len(),
+        total
+    ));
     for (src, dsts) in gaps {
         let list: Vec<&str> = dsts.iter().map(String::as_str).collect();
         out.push_str(&format!("{src}: {}\n", list.join(" ")));
@@ -216,7 +239,12 @@ fn parse(text: &str) -> BTreeMap<String, BTreeSet<String>> {
     text.lines()
         .filter(|l| !l.starts_with('#') && !l.trim().is_empty())
         .filter_map(|l| l.split_once(':'))
-        .map(|(src, dsts)| (src.trim().to_string(), dsts.split_whitespace().map(str::to_string).collect()))
+        .map(|(src, dsts)| {
+            (
+                src.trim().to_string(),
+                dsts.split_whitespace().map(str::to_string).collect(),
+            )
+        })
         .collect()
 }
 
@@ -267,7 +295,10 @@ fn the_wave2_formats_close_their_gaps() {
     // Guard for the wave-2 work: these targets must never reappear in the ledger.
     let caps = EngineCapabilities::all();
     let outputs_for = |ext: &str| {
-        outputs(&[PathBuf::from(format!("/tmp/flip-parity/sample.{ext}"))], &caps)
+        outputs(
+            &[PathBuf::from(format!("/tmp/flip-parity/sample.{ext}"))],
+            &caps,
+        )
     };
 
     let mp4 = outputs_for("mp4");
@@ -281,11 +312,16 @@ fn the_wave2_formats_close_their_gaps() {
     for covered in ["DTS", "RA", "WMA", "MD"] {
         assert!(wav.contains(&covered.to_string()), "wav missing {covered}");
     }
-    for ext in ["json", "csv", "yaml", "xml", "toml", "xlsx", "tsv", "jsonl", "ini"] {
+    for ext in [
+        "json", "csv", "yaml", "xml", "toml", "xlsx", "tsv", "jsonl", "ini",
+    ] {
         let have = outputs_for(ext);
         for covered in ["TSV", "INI", "JSONL"] {
             if token(ext) != covered {
-                assert!(have.contains(&covered.to_string()), "{ext} missing {covered}");
+                assert!(
+                    have.contains(&covered.to_string()),
+                    "{ext} missing {covered}"
+                );
             }
         }
     }
@@ -301,7 +337,9 @@ fn the_wave2_formats_close_their_gaps() {
             "{ext} missing PDFA with Ghostscript"
         );
     }
-    for ext in ["hevc", "mpeg", "mpg", "ra", "tsv", "jsonl", "ini", "tar", "gz", "tgz", "7z", "rar", "cbz"] {
+    for ext in [
+        "hevc", "mpeg", "mpg", "ra", "tsv", "jsonl", "ini", "tar", "gz", "tgz", "7z", "rar", "cbz",
+    ] {
         assert!(!outputs_for(ext).is_empty(), ".{ext} must be recognised");
     }
 }
@@ -310,18 +348,30 @@ fn the_wave2_formats_close_their_gaps() {
 fn the_new_ffmpeg_containers_and_subtitles_close_their_gaps() {
     // Guard for the wave-1 media work: these must never reappear in the ledger.
     let gaps = computed_gaps();
-    for src in ["mp4", "mkv", "ac3", "eac3", "wv", "mp2", "au", "voc", "mka", "3gp", "ts", "flv", "vob", "srt", "vtt", "ass"] {
+    for src in [
+        "mp4", "mkv", "ac3", "eac3", "wv", "mp2", "au", "voc", "mka", "3gp", "ts", "flv", "vob",
+        "srt", "vtt", "ass",
+    ] {
         let missing = gaps.get(src).cloned().unwrap_or_default();
-        for covered in ["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA", "3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV"] {
+        for covered in [
+            "AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA", "3GP", "TS", "M2TS", "FLV", "F4V",
+            "ASF", "VOB", "WMV", "OGV",
+        ] {
             if FF_SUBTITLES.contains(&src) {
                 continue;
             }
-            assert!(!missing.contains(covered), ".{src} → {covered} must be offered by the port");
+            assert!(
+                !missing.contains(covered),
+                ".{src} → {covered} must be offered by the port"
+            );
         }
         if FF_SUBTITLES.contains(&src) || FF_VIDEO.contains(&src) {
             for sub in ["SRT", "VTT", "ASS"] {
                 if token(src) != sub {
-                    assert!(!missing.contains(sub), ".{src} → {sub} must be offered by the port");
+                    assert!(
+                        !missing.contains(sub),
+                        ".{src} → {sub} must be offered by the port"
+                    );
                 }
             }
         }
