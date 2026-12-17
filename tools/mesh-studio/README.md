@@ -50,7 +50,7 @@ Run the full multi-view tests in their own environment:
 
 ## Controls and limits
 
-- **Single photo:** PNG, JPEG or WebP. Prefer an isolated subject on a transparent background. TripoSR estimates hidden surfaces; check the back before using the model.
+- **Single photo:** PNG, JPEG or WebP. Prefer an isolated subject on a real transparent background (a PNG with an alpha channel). A checkerboard that is only drawn into the pixels is not transparency: the mesh will follow the squares. TripoSR estimates hidden surfaces; check the back before using the model.
 - **Quality:** `--quality standard`, `2k` or `4k` selects an extraction grid of 256, 384 or 512. These names denote geometric detail profiles, independent of texture pixels.
 - **Texture:** omit `--texture` to export geometry only. With `--texture 2048` or `--texture 4096`, Blender transfers the dense mesh colours onto a UV atlas. `--upscale` doubles the size of this atlas. Upscaling does not recover detail that is absent from the photo.
 - **Fragment removal:** enable **Remove floating fragments** (CLI `--remove-fragments`) to filter small detached pieces before reduction, in image generation or when cleaning an OBJ. The original stays untouched; the manifest reports removals. It does not smooth connected surfaces or fill holes.

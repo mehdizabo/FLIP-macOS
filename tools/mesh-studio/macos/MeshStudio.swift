@@ -1005,6 +1005,19 @@ struct ContentView: View {
                     .font(.callout)
                 }
             }
+            if model.imageURLs.count == 1 {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "info.circle")
+                    Text(
+                        "A PNG with a real transparent background gives the best result. "
+                            + "A checkerboard drawn into the pixels is not transparency: "
+                            + "the mesh will follow the squares."
+                    )
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
                 Button("Add photos…") { model.addImages() }
                 Button("Clear") { model.clearImages() }
