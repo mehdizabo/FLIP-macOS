@@ -101,7 +101,7 @@ fn cross(edges: &mut Vec<(String, String)>, srcs: &[&str], dsts: &[&str]) {
     }
 }
 
-fn upstream_edges() -> Vec<(String, String)> {
+pub(crate) fn upstream_edges() -> Vec<(String, String)> {
     let mut e = Vec::new();
     // ImageEngine
     cross(&mut e, IMAGE_FORMATS, IMAGE_FORMATS);
@@ -169,7 +169,7 @@ fn token(ext: &str) -> String {
 }
 
 /// Port tokens that satisfy an upstream target. The port's Whisper target is `TRANSCRIBE` (a `.txt`).
-fn port_covers(have: &[String], src: &str, dst: &str) -> bool {
+pub(crate) fn port_covers(have: &[String], src: &str, dst: &str) -> bool {
     let want = token(dst);
     if have.contains(&want) {
         return true;

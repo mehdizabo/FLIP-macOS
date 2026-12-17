@@ -72,11 +72,8 @@
 
 ## Non-goals dichiarati (parità 1.0.4)
 
-- **3D mesh e vettori** (STL OBJ PLY GLB GLTF 3MF DAE FBX, SVG↔DXF) e quindi anche l'**anteprima QuickLook 3D** (Orbit/four-view): richiedono un renderer mesh e conversione vettoriale, non esistono crate Rust maturi equivalenti al motore Windows. (GPX/KML/GeoJSON invece supportati in wave 3; l'anteprima waveform audio è arrivata in wave 4.)
 - **RAR in creazione**: l'archivio RAR si estrae (`unrar`/`unar` di sistema) ma non si crea; servirebbe il CLI `rar` di RARLAB, non incluso.
 - **GPS nelle foto incorporate nei PDF** (Strip Metadata): rimossi metadati di documento, XMP di pagina, PieceInfo e autori dei commenti (con ricontrollo del file prima della consegna); il GPS dentro le immagini JPEG incorporate resta, perché PDFKit ricopia gli stream `DCTDecode` byte per byte e la rimozione richiederebbe una riscrittura a basso livello dell'xref. Il caso resta contato in `unstrippableGPS` nel risultato.
-- **Ebook Calibre** (MOBI, AZW3, KEPUB, LIT, LRF, PDB): dipende da Calibre installato dall'utente, non incluso nel port.
-- **Output Office / LibreOffice** (Office→DOCX/ODP/ODS/ODT/PPTX/RTF/XLSX, DOC, XLSB, PPT, PUB, WPS): richiede LibreOffice come motore esterno; il port non lo integra. Da wave 3 il port **legge** XLS/XLSM/XLTX/ODS come sorgenti dati (→ CSV/JSON/YAML/XLSX/…).
 - **AMR in scrittura**: questo FFmpeg non compila un encoder AMR; resta solo in lettura.
 - **AMR/APE in scrittura**: nessun encoder in questo FFmpeg (restano in lettura). Da wave 3: repack archivio→archivio (ZIP/TAR/TGZ/GZ/7Z), Pandoc-only (ADOC/IPYNB/ORG/TEX/TYP/PPTX) e SRT/VTT da audio con Whisper **sono implementati** (richiedono Pandoc o Whisper installati).
 
