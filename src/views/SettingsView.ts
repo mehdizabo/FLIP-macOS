@@ -57,6 +57,7 @@ import type {
   UserTemplateInfo,
 } from "../types";
 import { moveFormatToIndex, reorderFormatList } from "../wheelGeometry";
+import { createMeshStudioSettings } from "./MeshStudioSettings";
 
 type SettingsTab =
   | "general"
@@ -64,6 +65,7 @@ type SettingsTab =
   | "formats"
   | "newfile"
   | "engines"
+  | "meshstudio"
   | "about"
   | "automation";
 
@@ -73,6 +75,7 @@ const SETTINGS_TABS: SettingsTab[] = [
   "formats",
   "newfile",
   "engines",
+  "meshstudio",
   "about",
   "automation",
 ];
@@ -116,6 +119,10 @@ export function mountSettingsView(root: HTMLElement): () => void {
   let templates: UserTemplateInfo[] = [];
   let clipboardInfo: ClipboardStatusInfo | undefined;
   let recent: RecentConversion[] = [];
+
+  const meshStudio = createMeshStudioSettings(() => {
+    if (!disposed) renderMain();
+  });
 
   let recordingTarget: "drag" | "idle" | null = null;
   let recorderFeedbackKey: TranslationKey | null = null;
@@ -166,6 +173,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <button type="button" class="nav-item" data-tab="formats">${UI_ICONS.sliders}<span data-nav-label="formats">${escapeHtml(t(lang(), "nav.formats"))}</span></button>
           <button type="button" class="nav-item" data-tab="newfile">${UI_ICONS.newFile}<span data-nav-label="newfile">${escapeHtml(t(lang(), "nav.newFile"))}</span></button>
           <button type="button" class="nav-item" data-tab="engines">${UI_ICONS.shield}<span data-nav-label="engines">${escapeHtml(t(lang(), "nav.engines"))}</span></button>
+          <button type="button" class="nav-item" data-tab="meshstudio">${UI_ICONS.mesh}<span data-nav-label="meshstudio">${escapeHtml(t(lang(), "nav.meshStudio"))}</span></button>
           <button type="button" class="nav-item" data-tab="about">${UI_ICONS.info}<span data-nav-label="about">${escapeHtml(t(lang(), "nav.about"))}</span></button>
           <button type="button" class="nav-item" data-tab="automation">${UI_ICONS.sliders}<span data-nav-label="automation">${escapeHtml(t(lang(), "nav.automation"))}</span></button>
         </nav>
@@ -210,6 +218,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
       formats: "nav.formats",
       newfile: "nav.newFile",
       engines: "nav.engines",
+      meshstudio: "nav.meshStudio",
       about: "nav.about",
       automation: "nav.automation",
     };
@@ -295,6 +304,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
       formats: t(l, "settings.title.formats"),
       newfile: t(l, "settings.title.newfile"),
       engines: t(l, "settings.title.engines"),
+      meshstudio: t(l, "settings.title.meshstudio"),
       about: t(l, "settings.title.about"),
       automation: t(l, "settings.title.automation"),
     };
@@ -324,6 +334,9 @@ export function mountSettingsView(root: HTMLElement): () => void {
       case "engines":
         bodyHtml = renderEnginesTab();
         break;
+      case "meshstudio":
+        bodyHtml = meshStudio.render(l);
+        break;
       case "about":
         bodyHtml = renderAboutTab();
         break;
@@ -339,6 +352,8 @@ export function mountSettingsView(root: HTMLElement): () => void {
     syncScrollHeader();
 
     bindTabHandlers();
+    meshStudio.bind(paneContentEl);
+    if (activeTab === "meshstudio") meshStudio.ensureLoaded();
 
     if (focusSelector) {
       mainEl.querySelector<HTMLElement>(focusSelector)?.focus();
@@ -2348,7 +2363,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
   const initialTab = hashParams.get("tab") as SettingsTab | null;
   if (
     initialTab &&
-    ["general", "shortcuts", "formats", "newfile", "engines", "about"].includes(initialTab)
+    ["general", "shortcuts", "formats", "newfile", "engines", "meshstudio", "about"].includes(initialTab)
   ) {
     activeTab = initialTab;
   }
@@ -2402,6 +2417,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
 
   return () => {
     disposed = true;
+    meshStudio.dispose();
     if (saveToastTimer !== null) window.clearTimeout(saveToastTimer);
     if (diagCopyTimer !== null) window.clearTimeout(diagCopyTimer);
     if (unlistenNavigate) unlistenNavigate();

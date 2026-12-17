@@ -2,6 +2,8 @@ pub mod cli;
 pub mod core;
 pub mod engines;
 pub mod host;
+pub mod mesh_studio;
+mod mesh_studio_runtime;
 
 use crate::core::ipc_socket::{self, IpcCommand, IpcResponse, IpcServerHandle};
 use crate::core::logging::log_event;
@@ -604,6 +606,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
 
     let app = tauri::Builder::default()
         .manage(host_state)
+        .manage(mesh_studio::MeshStudioInstallState::default())
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -732,6 +735,9 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             host::commands::open_release_url,
             host::commands::consume_settings_navigation,
             host::commands::get_diagnostics_report,
+            mesh_studio::mesh_studio_status,
+            mesh_studio::install_mesh_studio_component,
+            mesh_studio::open_mesh_studio,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FLIP tauri application");

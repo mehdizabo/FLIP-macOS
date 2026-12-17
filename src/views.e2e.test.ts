@@ -3009,8 +3009,8 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     expect(root.querySelector(".settings-sidebar")?.getAttribute("data-tauri-drag-region")).toBe("deep");
     expect(root.querySelector("#settings-pane-header")?.getAttribute("data-tauri-drag-region")).toBe("deep");
 
-    // Verify all 6 tabs switch cleanly
-    const allTabs = ["general", "shortcuts", "formats", "newfile", "engines", "about"] as const;
+    // Verify all 7 tabs switch cleanly
+    const allTabs = ["general", "shortcuts", "formats", "newfile", "engines", "meshstudio", "about"] as const;
     for (const tab of allTabs) {
       const btn = root.querySelector<HTMLButtonElement>(`.nav-item[data-tab="${tab}"]`)!;
       expect(btn).not.toBeNull();
@@ -4029,14 +4029,14 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     });
   });
 
-  test("SettingsView: Cmd+1..Cmd+6 switches tabs with aria-current='page', PDF segmented buttons update aria-pressed, and #save-toast survives same-tab re-renders", async () => {
+  test("SettingsView: Cmd+1..Cmd+7 switches tabs with aria-current='page', PDF segmented buttons update aria-pressed, and #save-toast survives same-tab re-renders", async () => {
     await withDomEnv(async ({ win, root, cleanups }) => {
       installTauriHarness(win);
       const dispose = mountSettingsView(root);
       cleanups.push(dispose);
       await flushMicrotasks();
 
-      const tabs = ["general", "shortcuts", "formats", "newfile", "engines", "about"] as const;
+      const tabs = ["general", "shortcuts", "formats", "newfile", "engines", "meshstudio", "about"] as const;
       const assertActiveTab = (expectedTab: (typeof tabs)[number]) => {
         for (const tab of tabs) {
           const btn = root.querySelector<HTMLButtonElement>(`.nav-item[data-tab="${tab}"]`)!;
@@ -4055,8 +4055,8 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
 
       assertActiveTab("general");
 
-      // Cmd+2 .. Cmd+6 then Cmd+1 switch tabs cleanly
-      for (const idx of [1, 2, 3, 4, 5, 0]) {
+      // Cmd+2 .. Cmd+7 then Cmd+1 switch tabs cleanly
+      for (const idx of [1, 2, 3, 4, 5, 6, 0]) {
         win.dispatchEvent(
           new KeyboardEvent("keydown", {
             key: String(idx + 1),

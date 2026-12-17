@@ -1345,6 +1345,39 @@ textarea.mac-input {
   color: var(--text-secondary);
 }
 
+/* Mesh Studio settings tab */
+.meshstudio-prereq-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--group-border);
+}
+
+.meshstudio-prereq-row:last-child {
+  border-bottom: none;
+}
+
+.meshstudio-prereq-name {
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.meshstudio-tool-chip {
+  text-transform: none;
+}
+
+.meshstudio-extra-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.meshstudio-error .status-inline {
+  color: var(--danger);
+}
+
 /* =========================================================================
    Batch Window (#batch)
    ========================================================================= */
