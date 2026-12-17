@@ -21,7 +21,7 @@
 //! DataSerializationEngine, OfficeOpenXmlEngine, Mesh3DVectorGeoEngine, and in ExternalCliEngines.cs
 //! FfmpegEngine, PandocEngine, LibreOfficeEngine, CalibreEngine, LocalAiEngine (Whisper).
 
-use flip_lib::core::policy::{outputs, EngineCapabilities};
+use flip_lib::core::policy::{direct_outputs as outputs, EngineCapabilities};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 

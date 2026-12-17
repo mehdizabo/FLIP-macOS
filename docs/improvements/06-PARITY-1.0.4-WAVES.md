@@ -1,6 +1,6 @@
 # 06 — Parità con FLIP Windows 1.0.4: catene, LibreOffice, Calibre (piano)
 
-Status (2026-12-17): **Wave 0 in progress** on `feat/0.6-tools`. Reference and documentation work can run alongside the 3D track. The route baseline must pass before Wave A begins. No push or release without explicit approval.
+Status (2026-12-17): **Wave A implemented and verified** on `feat/0.6-tools`. Reference and documentation work can run alongside the 3D track. The route baseline must pass before Wave A begins. No push or release without explicit approval.
 
 ## Progress and verification
 
@@ -10,7 +10,7 @@ Mark a step complete only after reviewing its changes and running the relevant c
 - [x] **0.2 — Documentation:** superseded non-goals removed from `docs/OPEN_ISSUES.md`; RAR, GPS-in-PDF and AMR limitations kept. The routing contract in §5 was corrected against the real C# source: ten statements in the first draft were wrong or imprecise, notably the per-hop depth cost, the text bridge being a hard rejection, audio versus video transcription rules, wheel ordering, and the non-existent `IsEdgeCompatible` symbol.
 - [x] **0.3 — Route baseline:** `src-tauri/tests/original_flip_1_0_4_routes.rs` compares the port against a deterministic transcription of `RoutePlanner`. Fixture `flip-1.0.4-route-gaps.txt`: **16 source extensions, 93 missing routes within three hops (51 at two, 42 at three)**. Gate `cargo test --offline --test original_flip_1_0_4_routes` passes, and regeneration is byte-identical.
 - [ ] **0.4 — Improve the baseline model:** the comparison graph holds direct edges only and does not model `IsUsableEdge`, engine availability or costs, so 93 is a lower bound. Widen it before treating the numbers as the Wave A target.
-- [ ] **A — Route planner and execution:** pending the Wave 0 baseline.
+- [x] **A — Route planner and execution:** capability-filtered chains of up to three hops use the shared dispatcher. PDF → BMP → GIF verified with real engines; cancellation and second-hop failure are covered by staging tests. On the same comparison baseline, remaining gaps fell from 93 to 59; the direct-only ledger is unchanged. Live wheel gestures remain to be checked.
 - [ ] **B — Optional LibreOffice engine:** pending Wave A.
 - [ ] **C — Optional Calibre engine:** pending Wave B.
 - [ ] **D — Optional formats:** deferred until the main waves are complete.

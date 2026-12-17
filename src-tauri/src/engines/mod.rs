@@ -12,6 +12,7 @@ pub mod mesh3d;
 pub mod pdf;
 pub mod pdfa;
 pub mod redact;
+pub mod route_exec;
 pub mod transcribe;
 pub mod vector;
 
@@ -23,6 +24,7 @@ use crate::core::policy::{
 };
 use crate::core::preferences::{expand_tilde_path, AppPreferences};
 use crate::core::staging::JobStaging;
+use route_exec::StagingArea;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::fs::{self, File};
@@ -1503,7 +1505,7 @@ fn is_raw_rendered_target_format(format: &str) -> bool {
 fn convert_raw_text_unit(
     source: &Path,
     format: &str,
-    staging: &JobStaging,
+    staging: &dyn StagingArea,
     prefs: &AppPreferences,
     tools: &DetectedTools,
     cancel: &Arc<AtomicBool>,
@@ -1555,7 +1557,7 @@ fn convert_raw_text_unit(
 fn convert_transcribe_unit(
     source: &Path,
     format: &str,
-    staging: &JobStaging,
+    staging: &dyn StagingArea,
     tools: &DetectedTools,
     cancel: &Arc<AtomicBool>,
     unit_progress: &dyn Fn(u8),
@@ -1604,7 +1606,7 @@ fn convert_transcribe_unit(
 /// Converts one PDF to PDF/A-2b; both tools arrive from `DetectedTools`, nothing is searched.
 fn convert_pdfa_unit(
     source: &Path,
-    staging: &JobStaging,
+    staging: &dyn StagingArea,
     tools: &DetectedTools,
     cancel: &Arc<AtomicBool>,
     unit_progress: &dyn Fn(u8),
@@ -1661,20 +1663,35 @@ fn convert_standard_unit(
     cancel: &Arc<AtomicBool>,
     unit_progress: &dyn Fn(u8),
 ) -> Result<Vec<PathBuf>, EngineError> {
-    convert_standard_unit_with_target(source, ext, format, staging, prefs, tools, cancel, unit_progress, None)
+    convert_standard_unit_with_target(
+        source,
+        ext,
+        format,
+        staging,
+        prefs,
+        tools,
+        cancel,
+        unit_progress,
+        None,
+        true,
+    )
 }
 
+/// `apply_output_recipe` is false for the intermediate hops of a planned chain: the
+/// per-format recipe (quality, max size, metadata stripping) describes the requested
+/// output, not a bridge format the user never asked for.
 #[allow(clippy::too_many_arguments)]
 fn convert_standard_unit_with_target(
     source: &Path,
     ext: &str,
     format: &str,
-    staging: &JobStaging,
+    staging: &dyn StagingArea,
     prefs: &AppPreferences,
     tools: &DetectedTools,
     cancel: &Arc<AtomicBool>,
     unit_progress: &dyn Fn(u8),
     explicit_video_target_mb: Option<f64>,
+    apply_output_recipe: bool,
 ) -> Result<Vec<PathBuf>, EngineError> {
     if ext == "svg" && format == "DXF" {
         // SVG stays in the image family, but DXF is a vector target of its own.
@@ -1702,7 +1719,12 @@ fn convert_standard_unit_with_target(
                 return convert_transcribe_unit(source, format, staging, tools, cancel, unit_progress);
             }
             let out = staging.staged_path(&format!("output.{}", format_extension(format)));
-            if let Some(target_mb) = video_target_mb_for(format, prefs, explicit_video_target_mb) {
+            let target_mb = if apply_output_recipe {
+                video_target_mb_for(format, prefs, explicit_video_target_mb)
+            } else {
+                None
+            };
+            if let Some(target_mb) = target_mb {
                 media::convert_to_target_size(source, &out, target_mb, tools, cancel, unit_progress)?;
             } else {
                 media::convert(source, format, &out, tools, cancel, unit_progress)?;
@@ -1728,7 +1750,11 @@ fn convert_standard_unit_with_target(
             return convert_pdfa_unit(&intermediate, staging, tools, cancel, unit_progress);
         }
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
-        let recipe = prefs.recipe_for_format(format);
+        let recipe = if apply_output_recipe {
+            prefs.recipe_for_format(format)
+        } else {
+            None
+        };
         let quality_pct = recipe
             .filter(|r| r.quality >= 10)
             .map(|r| r.quality)
@@ -1779,7 +1805,12 @@ fn convert_standard_unit_with_target(
             return convert_transcribe_unit(source, format, staging, tools, cancel, unit_progress);
         }
         let out = staging.staged_path(&format!("output.{}", format_extension(format)));
-        if let Some(target_mb) = video_target_mb_for(format, prefs, explicit_video_target_mb) {
+        let target_mb = if apply_output_recipe {
+            video_target_mb_for(format, prefs, explicit_video_target_mb)
+        } else {
+            None
+        };
+        if let Some(target_mb) = target_mb {
             media::convert_to_target_size(source, &out, target_mb, tools, cancel, unit_progress)?;
         } else {
             media::convert(source, format, &out, tools, cancel, unit_progress)?;
@@ -1962,7 +1993,46 @@ fn convert_single_unit_with_target(
     let target_dir = resolve_target_dir(source, prefs)?;
     let staging = JobStaging::create(&target_dir)?;
 
-    let staged_outputs: Vec<PathBuf> = if raw_mode && is_raw_text_source_ext(&ext) {
+    // Wave A: when the policy planner registered a multi-hop route for this
+    // source/target pair, run it atomically through the same per-unit dispatcher
+    // instead of the direct engine table. Raw mode and direct targets keep the
+    // historical path unchanged, and the chain never re-enters the public
+    // dispatch entry point (whose conversion gate this job already holds).
+    let planned_chain = if raw_mode {
+        None
+    } else {
+        crate::core::policy::planned_conversion_hops(&ext, format, caps)
+    };
+
+    let staged_outputs: Vec<PathBuf> = if let Some(planned) = planned_chain.filter(|c| c.len() > 1) {
+        route_exec::run_chain(
+            source,
+            &planned,
+            &staging,
+            cancel,
+            unit_progress,
+            |hop_source, hop_format, hop_staging, hop_progress, position| {
+                convert_standard_unit_with_target(
+                    hop_source,
+                    &ext_lower(hop_source),
+                    hop_format,
+                    hop_staging,
+                    prefs,
+                    tools,
+                    cancel,
+                    hop_progress,
+                    if position.is_final() {
+                        explicit_video_target_mb
+                    } else {
+                        None
+                    },
+                    // Intermediate bridge formats never get the requested
+                    // output's recipe (quality, max size, metadata stripping).
+                    position.is_final(),
+                )
+            },
+        )?
+    } else if raw_mode && is_raw_text_source_ext(&ext) {
         if let Some(raw_outputs) = convert_raw_text_unit(
             source,
             format,
@@ -1984,6 +2054,7 @@ fn convert_single_unit_with_target(
                 cancel,
                 unit_progress,
                 explicit_video_target_mb,
+                true,
             )?
         }
     } else {
@@ -1997,6 +2068,7 @@ fn convert_single_unit_with_target(
             cancel,
             unit_progress,
             explicit_video_target_mb,
+            true,
         )?
     };
 
@@ -2990,5 +3062,83 @@ esac
         assert_eq!(video_target_mb_for("JPG", &prefs, Some(20.0)), None);
         assert_eq!(video_target_mb_for("MP3", &prefs, Some(20.0)), None);
         assert_eq!(video_target_mb_for("MP4", &prefs, None), Some(10.0));
+    }
+
+    /// A route the policy planner registered as a chain really runs through the
+    /// per-unit dispatcher, hop by hop, and is committed once under the usual
+    /// naming rules. `pdf -> GIF` plans as `BMP -> GIF` with the installed engines.
+    #[test]
+    fn planned_chain_runs_through_the_unit_dispatcher_and_commits_once() {
+        if bridge::resolve_bridge_binary().is_err() {
+            eprintln!("SKIP: native bridge not available");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        // One-page PDF seed (image -> PDF is native), so the first hop produces a
+        // single BMP and the multi-artifact intermediate rule is not tripped.
+        let seed_dir = dir.path().join("seed");
+        fs::create_dir_all(&seed_dir).unwrap();
+        let seed_png = seed_dir.join("seed.png");
+        ::image::RgbaImage::from_pixel(8, 8, ::image::Rgba([10, 20, 30, 255]))
+            .save(&seed_png)
+            .unwrap();
+        let source = dir.path().join("sample.pdf");
+        image::convert(
+            &seed_png,
+            "PDF",
+            &source,
+            &seed_dir,
+            image::ImageEncodeOptions {
+                quality_pct: 90,
+                preserve_exif: false,
+                strip_gps_exif: false,
+            },
+            &cancel,
+        )
+        .unwrap();
+        let original = fs::read(&source).unwrap();
+
+        let prefs = AppPreferences::default();
+        let tools = detect_tools(Some(&prefs));
+        let caps = tools.capabilities();
+        let Some(planned) = crate::core::policy::planned_conversion_hops("pdf", "GIF", &caps)
+        else {
+            eprintln!("SKIP: pdf -> GIF is not a planned chain with the installed engines");
+            return;
+        };
+        assert!(
+            planned.len() >= 2,
+            "planned hops must be a chain, not a direct edge: {planned:?}"
+        );
+
+        let outputs = convert_single_unit(
+            &source,
+            "GIF",
+            &prefs,
+            &tools,
+            &caps,
+            &cancel,
+            false,
+            &|_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outputs.len(), 1, "a one-page PDF must yield one GIF: {outputs:?}");
+        assert_eq!(
+            outputs[0].file_name().and_then(|n| n.to_str()),
+            Some("sample.gif")
+        );
+        assert!(validate_output(&outputs[0], "GIF").is_ok());
+        assert_eq!(fs::read(&source).unwrap(), original, "the original must be untouched");
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["sample.gif", "sample.pdf"], "one commit, no staging left");
     }
 }

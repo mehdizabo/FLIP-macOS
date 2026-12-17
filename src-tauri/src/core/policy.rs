@@ -1,6 +1,10 @@
 use crate::core::preferences::{default_preferred_formats, AppPreferences};
+use crate::core::route_planner::{
+    canonical_extension, Capabilities, Category, Edge, FormatCatalog, Route, RoutePlanner,
+    MAX_ROUTE_HOPS,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::Read;
@@ -405,7 +409,278 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
     }
 }
 
-pub fn outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<String> {
+// ---- Multi-hop planning (Wave A) -----------------------------------------------------------
+
+/// Output tokens that are actions, not file formats: they can never be an
+/// intermediate hop of a planned chain (batch, directory and sidecar exporters).
+const NON_ROUTABLE_TOKENS: &[&str] = &[
+    "ZIP",
+    "UNZIP",
+    "TAR",
+    "TGZ",
+    "GZ",
+    "7Z",
+    "TRANSCRIBE",
+    "REMOVE_BG",
+    "OPTIMIZE_PDF",
+    "STRIP_METADATA",
+];
+
+/// Every file extension the policy tables can receive as a source.
+fn policy_source_extensions() -> BTreeSet<&'static str> {
+    let mut out = BTreeSet::new();
+    for table in [
+        IMAGE_EXTS,
+        DATA_EXTS,
+        AUDIO_ALL_EXTS,
+        VIDEO_ALL_EXTS,
+        SUBTITLE_EXTS,
+        DOC_NATIVE_EXTS,
+        DOC_PANDOC_ONLY_EXTS,
+        IWORK_EXTS,
+        ARCHIVE_EXTS,
+        GEO_EXTS,
+        MESH_EXTS,
+        VECTOR_EXTS,
+    ] {
+        out.extend(table.iter().copied());
+    }
+    out.insert("pdf");
+    out
+}
+
+/// The extension a wheel token stands for, when a chain may pass through it.
+fn route_node_extension(token: &str) -> Option<String> {
+    let upper = token.trim().to_ascii_uppercase();
+    if NON_ROUTABLE_TOKENS.contains(&upper.as_str()) {
+        return None;
+    }
+    let ext = upper.to_ascii_lowercase();
+    let canonical = canonical_extension(&ext);
+    if canonical == "pdfa" || family_for_ext(canonical).is_some() {
+        Some(canonical.to_string())
+    } else {
+        None
+    }
+}
+
+/// The engine the dispatcher actually runs for one direct policy edge.
+///
+/// Where the dispatcher chooses the engine internally (a document target that
+/// native and Pandoc can both write), the tag stays neutral instead of guessing.
+fn engine_for_policy_edge(
+    source: &str,
+    target_token: &str,
+    caps: &EngineCapabilities,
+) -> &'static str {
+    let target = target_token.to_ascii_uppercase();
+    let target_ext = target.to_ascii_lowercase();
+    let target_is_media = matches!(
+        family_for_ext(&target_ext),
+        Some(FormatFamily::Audio | FormatFamily::Video)
+    ) || is_subtitle_ext(&target_ext);
+
+    if target == "PDFA" {
+        return "ghostscript";
+    }
+    if IMAGE_EXTS.contains(&source) {
+        // GIF is a video container too, and FFmpeg is what turns it into media.
+        if source == "gif" && target_is_media {
+            return "ffmpeg";
+        }
+        return "image_builtin";
+    }
+    if VECTOR_EXTS.contains(&source) {
+        return "vector_builtin";
+    }
+    if GEO_EXTS.contains(&source) {
+        return "geo_builtin";
+    }
+    if DATA_EXTS.contains(&source) {
+        return "data_builtin";
+    }
+    if MESH_EXTS.contains(&source) {
+        return "mesh_builtin";
+    }
+    if AUDIO_ALL_EXTS.contains(&source) || VIDEO_ALL_EXTS.contains(&source) {
+        if caps.whisper
+            && AUDIO_ALL_EXTS.contains(&source)
+            && matches!(target.as_str(), "SRT" | "VTT")
+        {
+            return "whisper";
+        }
+        return if caps.ffmpeg { "ffmpeg" } else { "native_audio" };
+    }
+    if SUBTITLE_EXTS.contains(&source) {
+        return if caps.ffmpeg { "ffmpeg" } else { "native_audio" };
+    }
+    if source == "pdf" {
+        return "pdf_builtin";
+    }
+    if IWORK_EXTS.contains(&source) {
+        return "iwork_bridge";
+    }
+    if ARCHIVE_EXTS.contains(&source) {
+        return "archive_builtin";
+    }
+    if DOC_NATIVE_EXTS.contains(&source) || DOC_PANDOC_ONLY_EXTS.contains(&source) {
+        if matches!(target.as_str(), "TEX" | "TYP" | "ADOC" | "ORG" | "IPYNB" | "PPTX") {
+            return "pandoc";
+        }
+        return "document";
+    }
+    "native"
+}
+
+/// [`FormatCatalog`] backed by the policy's own extension tables.
+struct PolicyCatalog;
+
+impl FormatCatalog for PolicyCatalog {
+    fn category(&self, extension: &str) -> Option<Category> {
+        let ext = extension.to_ascii_lowercase();
+        let e = ext.as_str();
+        if MESH_EXTS.contains(&e) {
+            Some(Category::Model3D)
+        } else if VECTOR_EXTS.contains(&e) {
+            Some(Category::Cad)
+        } else if IMAGE_EXTS.contains(&e) {
+            if e == "svg" {
+                Some(Category::Vector)
+            } else {
+                Some(Category::RasterAndRaw)
+            }
+        } else if DATA_EXTS.contains(&e) {
+            Some(Category::DataAndConfig)
+        } else if GEO_EXTS.contains(&e) {
+            Some(Category::Geospatial)
+        } else if AUDIO_ALL_EXTS.contains(&e) {
+            Some(Category::Audio)
+        } else if VIDEO_ALL_EXTS.contains(&e) {
+            Some(Category::Video)
+        } else if SUBTITLE_EXTS.contains(&e) {
+            Some(Category::Subtitle)
+        } else if matches!(e, "pdf" | "pdfa") {
+            Some(Category::Pdf)
+        } else if e == "pptx" {
+            Some(Category::Presentation)
+        } else if matches!(
+            e,
+            "txt" | "md" | "markdown" | "html" | "htm" | "rst" | "tex" | "typ" | "adoc" | "org"
+                | "ipynb"
+        ) {
+            Some(Category::TextAndMarkup)
+        } else if DOC_NATIVE_EXTS.contains(&e)
+            || DOC_PANDOC_ONLY_EXTS.contains(&e)
+            || IWORK_EXTS.contains(&e)
+        {
+            Some(Category::DocumentAndEmail)
+        } else if ARCHIVE_EXTS.contains(&e) {
+            Some(Category::ArchiveAndDisk)
+        } else {
+            None
+        }
+    }
+}
+
+/// The chain graph: only the current direct, capability-filtered targets, with
+/// non-executable intermediates dropped. Broadened `outputs` is never an input.
+fn policy_route_edges(caps: &EngineCapabilities) -> Vec<Edge> {
+    let mut edges = Vec::new();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+    for source in policy_source_extensions() {
+        let probe = format!("probe.{source}");
+        for token in direct_outputs(&[probe.as_str()], caps) {
+            let Some(target) = route_node_extension(&token) else {
+                continue;
+            };
+            if target == source {
+                continue;
+            }
+            if !seen.insert((source.to_string(), target.clone())) {
+                continue;
+            }
+            let engine = engine_for_policy_edge(source, &token, caps);
+            edges.push(Edge::new(source, target, engine, 1));
+        }
+    }
+    edges
+}
+
+/// Plans every route for the given sources from one shared graph.
+fn planned_routes(
+    extensions: &[String],
+    caps: &EngineCapabilities,
+) -> BTreeMap<String, BTreeMap<String, Route>> {
+    let edges = policy_route_edges(caps);
+    let capabilities = Capabilities::from_edges(&edges);
+    let catalog = PolicyCatalog;
+    let planner = RoutePlanner::new(&edges, &capabilities, &catalog);
+    extensions
+        .iter()
+        .map(|ext| (ext.clone(), planner.find_routes(ext, MAX_ROUTE_HOPS)))
+        .collect()
+}
+
+/// Multi-hop targets of one source, as wheel tokens, cheapest first.
+fn chain_targets(routes: &BTreeMap<String, Route>) -> Vec<String> {
+    let mut planned: Vec<(usize, u64, String)> = routes
+        .values()
+        .filter(|route| route.hops.len() >= 2)
+        .map(|route| {
+            (
+                route.hops.len(),
+                route.total_cost,
+                canonical_format_for_ext(&route.target),
+            )
+        })
+        .collect();
+    planned.sort();
+    let mut out = Vec::new();
+    for (_, _, token) in planned {
+        if !out.contains(&token) {
+            out.push(token);
+        }
+    }
+    out
+}
+
+/// The execution contract for a planned chain: `None` when the target is direct
+/// (or unreachable), otherwise the ordered executable target tokens of the
+/// cheapest multi-hop plan, final token included.
+pub fn planned_conversion_hops(
+    source_ext: &str,
+    target_format: &str,
+    caps: &EngineCapabilities,
+) -> Option<Vec<String>> {
+    let source = source_ext
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let target = target_format
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let target = canonical_extension(&target).to_string();
+    if source.is_empty() || target.is_empty() {
+        return None;
+    }
+    let extensions = [source.clone()];
+    let routes = planned_routes(&extensions, caps);
+    let route = routes.get(&source)?.get(&target)?;
+    if route.hops.len() < 2 {
+        return None;
+    }
+    Some(
+        route
+            .hops
+            .iter()
+            .map(|hop| canonical_format_for_ext(&hop.target))
+            .collect(),
+    )
+}
+
+/// Capability-filtered direct targets (the historical `outputs` behaviour).
+pub fn direct_outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<String> {
     if paths.is_empty() || paths.len() > MAX_BATCH_FILES {
         return Vec::new();
     }
@@ -465,6 +740,60 @@ pub fn outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<St
     }
 
     shared.unwrap_or_default()
+}
+
+/// Wheel targets: the direct list, in its original order, followed by safe
+/// multi-hop targets. A mixed selection keeps a format only when every file
+/// reaches it, directly or through a chain.
+pub fn outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<String> {
+    let direct = direct_outputs(paths, caps);
+    if paths.is_empty() || paths.len() > MAX_BATCH_FILES {
+        return direct;
+    }
+    // A lone plain folder is archived as-is; only an iWork package routes like
+    // its file extension.
+    if paths.len() == 1 {
+        let single = paths[0].as_ref();
+        if single.is_dir() && !IWORK_EXTS.contains(&ext_lower(single).as_str()) {
+            return direct;
+        }
+    }
+    if paths.len() > 1 && paths.iter().any(|p| p.as_ref().is_dir()) {
+        return direct;
+    }
+
+    let extensions: Vec<String> = paths.iter().map(|p| ext_lower(p.as_ref())).collect();
+    let routes = planned_routes(&extensions, caps);
+
+    if paths.len() == 1 {
+        let mut out = direct;
+        for token in chain_targets(&routes[&extensions[0]]) {
+            if !out.contains(&token) {
+                out.push(token);
+            }
+        }
+        return out;
+    }
+
+    let mut intersection: Option<Vec<String>> = None;
+    for ext in &extensions {
+        let same = canonical_format_for_ext(ext);
+        let mut full: Vec<String> = targets_for_single_ext(ext, caps)
+            .into_iter()
+            .filter(|t| *t != same && *t != "UNZIP")
+            .map(String::from)
+            .collect();
+        for token in chain_targets(&routes[ext]) {
+            if !full.contains(&token) {
+                full.push(token);
+            }
+        }
+        intersection = Some(match intersection {
+            None => full,
+            Some(prev) => prev.into_iter().filter(|t| full.contains(t)).collect(),
+        });
+    }
+    intersection.unwrap_or_default()
 }
 
 /// One file-type group of a (possibly mixed) selection: every file of a family, with the
@@ -1626,5 +1955,177 @@ mod tests {
             validate_container(&multi_bomb),
             Err(PolicyError::ContainerBombDetected)
         );
+    }
+
+    // ---- Wave A: multi-hop planning ------------------------------------------------------
+
+    #[test]
+    fn direct_targets_keep_their_order_and_chains_are_appended() {
+        for caps in [EngineCapabilities::all(), EngineCapabilities::native_only()] {
+            for file in [
+                "x.png", "x.docx", "x.epub", "x.pdf", "x.mp3", "x.mp4", "x.dxf", "x.json",
+                "x.cbz",
+            ] {
+                let direct = direct_outputs(&[file], &caps);
+                let full = outputs(&[file], &caps);
+                assert!(
+                    full.starts_with(&direct),
+                    "{file}: {full:?} does not extend {direct:?}"
+                );
+            }
+            // A mixed selection also keeps the direct intersection as its prefix.
+            let pair = ["a.docx", "b.epub"];
+            let direct = direct_outputs(&pair, &caps);
+            let full = outputs(&pair, &caps);
+            assert!(
+                full.starts_with(&direct),
+                "mixed: {full:?} does not extend {direct:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn planned_hops_are_multi_hop_executable_tokens_only() {
+        let caps = EngineCapabilities::all();
+        let hops = planned_conversion_hops("docx", "GIF", &caps).expect("docx -> gif is chain-only");
+        assert_eq!(hops, vec!["HEIC".to_string(), "GIF".to_string()]);
+        assert!(hops.len() >= 2 && hops.len() <= MAX_ROUTE_HOPS);
+
+        // Every token is a real direct target of the step before it.
+        let mut previous = "docx".to_string();
+        for hop in &hops {
+            let token = hop.to_ascii_uppercase();
+            let probe = format!("probe.{previous}");
+            assert!(
+                direct_outputs(&[probe.as_str()], &caps).contains(&token),
+                "{token} is not a direct target of {previous}"
+            );
+            previous = hop.to_ascii_lowercase();
+        }
+
+        // Direct targets return no plan: the wheel already has them.
+        assert!(direct_outputs(&["x.docx"], &caps).contains(&"PDF".to_string()));
+        assert_eq!(planned_conversion_hops("docx", "PDF", &caps), None);
+        // Case and dot tolerance.
+        assert_eq!(planned_conversion_hops(".DOCX", ".gif", &caps), Some(hops));
+    }
+
+    #[test]
+    fn planned_hops_respect_family_prunes_and_unreachable_targets() {
+        let caps = EngineCapabilities::all();
+        // Text never bridges into raster, media never becomes a document, and a
+        // raster source never continues past PDF.
+        assert_eq!(planned_conversion_hops("txt", "PNG", &caps), None);
+        assert_eq!(planned_conversion_hops("mp3", "DOCX", &caps), None);
+        assert_eq!(planned_conversion_hops("png", "DOCX", &caps), None);
+        assert_eq!(planned_conversion_hops("epub", "MP3", &caps), None);
+        assert_eq!(planned_conversion_hops("", "PNG", &caps), None);
+        assert_eq!(planned_conversion_hops("docx", "", &caps), None);
+    }
+
+    #[test]
+    fn chains_follow_engine_capabilities() {
+        let with_gs = EngineCapabilities {
+            ghostscript: true,
+            ..Default::default()
+        };
+        let no_gs = EngineCapabilities::native_only();
+        assert_eq!(
+            planned_conversion_hops("pages", "PDFA", &with_gs),
+            Some(vec!["PDF".to_string(), "PDFA".to_string()])
+        );
+        assert_eq!(planned_conversion_hops("pages", "PDFA", &no_gs), None);
+        assert!(outputs(&["x.pages"], &with_gs).contains(&"PDFA".to_string()));
+        assert!(!outputs(&["x.pages"], &no_gs).contains(&"PDFA".to_string()));
+
+        // Without FFmpeg the native audio bridge fills the gap; with FFmpeg the
+        // target is direct, so no plan is returned.
+        let no_ffmpeg = EngineCapabilities::native_only();
+        let with_ffmpeg = EngineCapabilities {
+            ffmpeg: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            planned_conversion_hops("mp4", "FLAC", &no_ffmpeg),
+            Some(vec!["M4A".to_string(), "FLAC".to_string()])
+        );
+        assert_eq!(planned_conversion_hops("mp4", "FLAC", &with_ffmpeg), None);
+        assert!(outputs(&["x.mp4"], &no_ffmpeg).contains(&"FLAC".to_string()));
+    }
+
+    #[test]
+    fn mixed_selection_intersects_chain_targets() {
+        let caps = EngineCapabilities::all();
+        assert!(outputs(&["a.docx"], &caps).contains(&"GIF".to_string()));
+        assert!(outputs(&["b.epub"], &caps).contains(&"GIF".to_string()));
+        let both = outputs(&["a.docx", "b.epub"], &caps);
+        assert!(both.contains(&"GIF".to_string()), "{both:?}");
+
+        // Every target of the intersection is offered by each file alone.
+        let docx = outputs(&["a.docx"], &caps);
+        let epub = outputs(&["b.epub"], &caps);
+        assert!(
+            both.iter().all(|t| docx.contains(t) && epub.contains(t)),
+            "{both:?}"
+        );
+
+        // A chain target only one source reaches does not survive the intersection.
+        assert!(!outputs(&["b.mp3"], &caps).contains(&"GIF".to_string()));
+        assert!(!outputs(&["a.docx", "b.mp3"], &caps).contains(&"GIF".to_string()));
+    }
+
+    #[test]
+    fn chain_graph_is_built_from_direct_targets_only() {
+        let caps = EngineCapabilities::all();
+        let edges = policy_route_edges(&caps);
+        let docx_nodes: BTreeSet<&str> = edges
+            .iter()
+            .filter(|edge| edge.source == "docx")
+            .map(|edge| edge.target.as_str())
+            .collect();
+        let direct_nodes: BTreeSet<String> = direct_outputs(&["x.docx"], &caps)
+            .iter()
+            .filter_map(|token| route_node_extension(token))
+            .collect();
+        assert_eq!(
+            docx_nodes,
+            direct_nodes.iter().map(String::as_str).collect(),
+            "the graph must contain exactly the direct targets, never a chain"
+        );
+        assert!(docx_nodes.contains("pdf"));
+        assert!(
+            !docx_nodes.contains("gif"),
+            "gif is only reached through a chain"
+        );
+    }
+
+    #[test]
+    fn plans_never_pass_through_action_tokens() {
+        let caps = EngineCapabilities::all();
+        for source in ["docx", "epub", "pdf", "dxf", "mp4", "png", "json", "cbz"] {
+            let probe = format!("probe.{source}");
+            let direct = direct_outputs(&[probe.as_str()], &caps);
+            let full = outputs(&[probe.as_str()], &caps);
+            for token in full.into_iter().skip(direct.len()) {
+                match planned_conversion_hops(source, &token, &caps) {
+                    Some(hops) => {
+                        assert!(
+                            (2..=MAX_ROUTE_HOPS).contains(&hops.len()),
+                            "{source}->{token}: {hops:?}"
+                        );
+                        for hop in &hops {
+                            assert!(
+                                !NON_ROUTABLE_TOKENS.contains(&hop.as_str()),
+                                "{source}->{token} passes through {hop}: {hops:?}"
+                            );
+                        }
+                    }
+                    None => assert!(
+                        direct.contains(&token),
+                        "{token} appended for {source} without a plan"
+                    ),
+                }
+            }
+        }
     }
 }

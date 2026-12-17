@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Conversion chains.** Reach additional formats in up to three steps using available engines. FLIP publishes only the final output and keeps the original file intact.
 - **Mesh Studio.** Install TripoSR, CurioMesh, COLMAP and Real-ESRGAN on demand in Settings → Mesh Studio. Check Blender availability and open the local conversion tool from the same panel.
 - **3D meshes and vectors (FLIP 1.0.4 parity).** `STL`, `OBJ`, `PLY`, `GLB`/`GLTF`, `3MF`, `DAE` and `FBX` now convert into one another, render the four-view blueprint (`PNG`, `JPG`, `WEBP`, `BMP`, `PDF`) and the 360° turntable `GIF`, and project to `SVG`/`DXF`; `SVG` adds `DXF` and `DXF` becomes a source (`SVG`, raster, `PDF`). Readers and writers are native Rust (FBX reading through the vendored ufbx C library) with the geometry drawn by the native bridge (`mesh-blueprint`, `mesh-turntable`: orthographic wireframes, z-buffered shaded isometric, vector PDF, ImageIO GIF). Every parse is capped at 2 million triangles and every output passes its header check (STL, OBJ, PLY, GLB/GLTF, 3MF, DAE, FBX, SVG, DXF) before delivery. The parity ledger drops to **250** missing conversions over 73 source extensions (127 mesh and vector pairs closed).
 - **More native conversions.** TXT and Markdown to CSV and JSON; PDF to BMP (one image per page) and JSON (page count and text); EPUB packaged into 7Z, GZ, TAR and TGZ; CBZ to PDF, EPUB and OCR text.
