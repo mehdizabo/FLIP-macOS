@@ -32,6 +32,22 @@ uv run --no-project --python 3.11 python -m mesh_studio images .local/tripo/Trip
 
 Open `model.obj`. To move it, copy the whole folder: the textured model also uses `textured.mtl` and `texture.png`. `manifest.json` holds the settings, timings and file fingerprints. In the chair test with a target of 3,000 the result was 3,242 quads: the requested face count is an estimate.
 
+## Reconstruct an object from several photos
+
+Run `bash scripts/setup_multiview.sh` once. In **From images**, select multiple overlapping photos of the same stationary object. Walk around the object in small steps, keeping lighting and focus consistent. Use a textured surface; reflections, uniform surfaces and large gaps between views can prevent alignment.
+
+```sh
+uv run --no-project --python 3.11 python -m mesh_studio images views/*.jpg --output .local/scan
+```
+
+The CPU backend uses local photogrammetry without model weights. It needs at least two distinct views and may reject a set if it cannot match enough features. Check the result for gaps where surfaces were hidden. A test with 16 synthetic views produced an OBJ with 44,164 vertices and 62,903 faces. Real-world results depend on coverage and image quality.
+
+Run the full multi-view tests in their own environment:
+
+```sh
+.local/multiview/bin/python -m unittest discover -s tests -p test_multiview.py
+```
+
 ## Controls and limits
 
 - **Single photo:** PNG, JPEG or WebP. Prefer an isolated subject on a transparent background. TripoSR estimates hidden surfaces; check the back before using the model.

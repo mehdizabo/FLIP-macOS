@@ -6,6 +6,7 @@ The original code in this directory is distributed under [GPL-3.0-only](LICENSE)
 | --- | --- |
 | [CurioMesh standalone](https://github.com/CurioCrafter/CurioMesh/tree/4a459fba2f97560908c2a7b75ff6e987b1103ab9/standalone) | Rust retopology CLI, GPL-3.0-or-later according to Cargo.toml. Dependencies and attributions in the upstream THIRD_PARTY_NOTICES.md. |
 | [Blender](https://www.blender.org/about/license/) | Bake in an external process, GNU GPL, separate installation. |
+| [COLMAP / pycolmap](https://github.com/colmap/colmap) | Multi-view camera alignment on CPU, BSD-3-Clause. Depth estimation and meshing use NumPy and [SciPy](https://scipy.org/) (BSD-3-Clause); Pillow (HPND) loads the photos. No model weights required. |
 | [TripoSR](https://github.com/VAST-AI-Research/TripoSR) | MIT code; [stabilityai/TripoSR checkpoint](https://huggingface.co/stabilityai/TripoSR) MIT. The script verifies the checkpoint with SHA-256. |
 | [DINO ViT-B/16](https://huggingface.co/facebook/dino-vitb16) | Apache-2.0 configuration only, without downloading separate DINO weights. |
 | [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) | BSD-3-Clause code. The optional setup downloads the [x2plus checkpoint](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.1) and verifies its SHA-256. No distinct license has been verified for the weights file: do not assume redistribution rights from the code alone. |
