@@ -23,6 +23,7 @@ use flip_lib::core::policy::{
 use flip_lib::core::preferences::AppPreferences;
 use flip_lib::engines::bridge;
 use flip_lib::engines::{convert_files, detect_tools};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -43,13 +44,20 @@ fn contains_token(tokens: &[String], token: &str) -> bool {
 }
 
 fn assert_no_residual_staging(root: &Path) {
-    for entry in fs::read_dir(root).unwrap() {
-        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-        assert!(
-            !name.starts_with(".flip-job-"),
-            "Residual staging directory leaked in {}: {name}",
-            root.display()
-        );
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with(".flip-job-"),
+                "Residual staging directory leaked in {}: {name}",
+                dir.display()
+            );
+            if entry.file_type().unwrap().is_dir() {
+                pending.push(entry.path());
+            }
+        }
     }
 }
 
@@ -142,11 +150,12 @@ fn make_page_png(path: &Path, shade: u8) {
 }
 
 /// A real single-page PDF built by the native bridge from a PNG page, so the
-/// chain's intermediate stays a single file.
-fn make_single_page_pdf(dir: &Path) -> PathBuf {
-    let png = dir.join("page.png");
-    make_page_png(&png, 90);
-    let pdf = dir.join("page.pdf");
+/// chain's intermediate stays a single file. `stem` names both fixtures, which
+/// lets a batch hold several independent sources in one directory.
+fn make_single_page_pdf(dir: &Path, stem: &str, shade: u8) -> PathBuf {
+    let png = dir.join(format!("{stem}.png"));
+    make_page_png(&png, shade);
+    let pdf = dir.join(format!("{stem}.pdf"));
     bridge::convert_pdf_from_images(&pdf, &[png], None).expect("build fixture pdf");
     pdf
 }
@@ -208,7 +217,7 @@ fn wave_a_chain_runs_end_to_end_and_keeps_the_original() {
     let prefs = AppPreferences::default();
     let caps = capabilities();
 
-    let pdf = make_single_page_pdf(dir.path());
+    let pdf = make_single_page_pdf(dir.path(), "page", 90);
     let original = fs::read(&pdf).unwrap();
 
     let chain = planned_conversion_hops(CHAIN_SOURCE, CHAIN_TARGET, &caps)
@@ -222,5 +231,95 @@ fn wave_a_chain_runs_end_to_end_and_keeps_the_original() {
         original,
         "the original must be untouched"
     );
+    assert_no_residual_staging(dir.path());
+}
+
+/// Batch regression: several independent sources, one chained target.
+///
+/// The dispatcher is source-major: every input yields exactly one result, in
+/// input order, and each runs its own planned chain in its own staging job. A
+/// batch must not let one source's staging, naming or artifacts leak into
+/// another's. This pins that contract only; it does not measure parallel
+/// overlap (the scheduler worker owns that proof).
+#[test]
+fn wave_a_batch_runs_each_independent_chain_and_keeps_every_original() {
+    let dir = tempdir().unwrap();
+    let prefs = AppPreferences::default();
+    let caps = capabilities();
+
+    // GIF is a chain target for PDF: the planner is the only route to it.
+    let chain = planned_conversion_hops(CHAIN_SOURCE, CHAIN_TARGET, &caps)
+        .expect("a planned chain must exist on this Mac");
+    assert!(chain.len() >= 2, "not a chain: {chain:?}");
+    assert!(!contains_token(
+        &direct_outputs(&[PathBuf::from("probe.pdf")], &caps),
+        "GIF"
+    ));
+
+    let sources: Vec<PathBuf> = ["alpha", "beta", "gamma"]
+        .into_iter()
+        .zip([30u8, 90, 150])
+        .map(|(stem, shade)| make_single_page_pdf(dir.path(), stem, shade))
+        .collect();
+    let originals: Vec<Vec<u8>> = sources.iter().map(|p| fs::read(p).unwrap()).collect();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let results = convert_files(
+        &sources,
+        &[CHAIN_TARGET.to_ascii_uppercase()],
+        &prefs,
+        &cancel,
+        None,
+    )
+    .expect("batch dispatch");
+
+    // One result per source, in input order (the dispatcher is source-major).
+    assert_eq!(results.len(), sources.len(), "batch results: {results:?}");
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result.source, sources[index].to_string_lossy());
+        assert_eq!(result.format, "GIF");
+        assert!(
+            result.error.is_none(),
+            "source {index} failed: {:?}",
+            result.error
+        );
+        assert_eq!(
+            result.outputs.len(),
+            1,
+            "one page in, one GIF out: {:?}",
+            result.outputs
+        );
+    }
+
+    let outputs: Vec<PathBuf> = results
+        .iter()
+        .flat_map(|result| result.outputs.iter().map(PathBuf::from))
+        .collect();
+    assert_eq!(outputs.len(), sources.len());
+
+    // Every output is a real GIF next to its own source, and no two sources
+    // commit to the same path.
+    let unique: HashSet<&PathBuf> = outputs.iter().collect();
+    assert_eq!(
+        unique.len(),
+        outputs.len(),
+        "outputs must be distinct: {outputs:?}"
+    );
+    for (index, output) in outputs.iter().enumerate() {
+        assert_eq!(output.parent(), sources[index].parent());
+        assert_result_header("GIF", output);
+    }
+
+    // The batch never touches its inputs: every original survives byte for byte.
+    for (index, source) in sources.iter().enumerate() {
+        assert_eq!(
+            fs::read(source).unwrap(),
+            originals[index],
+            "{} must be untouched",
+            source.display()
+        );
+    }
+
+    // Every per-source staging job cleaned up after itself.
     assert_no_residual_staging(dir.path());
 }

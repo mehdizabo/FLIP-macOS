@@ -1,4 +1,5 @@
 pub mod archive;
+pub mod batch_exec;
 pub mod bridge;
 pub mod comic;
 pub mod create_new;
@@ -1188,6 +1189,10 @@ fn convert_files_inner(
         .lock()
         .map_err(|_| EngineError::ConversionFailed("Conversion gate poisoned".to_string()))?;
 
+    if cancel.load(Ordering::Relaxed) {
+        return Err(EngineError::Cancelled);
+    }
+
     let tools = detect_tools(Some(prefs));
     let caps = tools.capabilities();
     let mut results = Vec::new();
@@ -1257,87 +1262,184 @@ fn convert_files_inner(
     }
 
     let total_units = (validated.len() * per_file_formats.len()).max(1);
-    let mut completed_units = 0usize;
 
-    for source in &validated {
-        for format in &per_file_formats {
-            if cancel.load(Ordering::Relaxed) {
-                return Err(EngineError::Cancelled);
-            }
-
+    // Submission order is the historical loop order (source-major, format-minor).
+    // Every result is folded back in this order even when units run in parallel
+    // and finish out of order.
+    let jobs: Vec<(&PathBuf, &String)> = validated
+        .iter()
+        .flat_map(|source| per_file_formats.iter().map(move |format| (source, format)))
+        .collect();
+    let unit_labels: Vec<String> = jobs
+        .iter()
+        .map(|(source, format)| {
             let file_name = source
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("file");
-            let step_label = format!("{file_name} → {format}");
-            let base_pct = ((completed_units * 100) / total_units).clamp(2, 95) as u8;
-            if let Some(cb) = progress {
-                cb(base_pct, &step_label);
-            }
+            format!("{file_name} → {format}")
+        })
+        .collect();
 
-            match convert_single_unit_with_target(
-                source,
-                format,
-                prefs,
-                &tools,
-                &caps,
-                cancel,
-                raw_mode,
-                explicit_video_target_mb,
-                &|pct| {
-                    if let Some(cb) = progress {
-                        let mapped = (((completed_units as f64) + (pct as f64 / 100.0)) * 100.0
-                            / (total_units as f64))
-                            .round()
-                            .clamp(3.0, 98.0) as u8;
-                        cb(mapped, &step_label);
+    // Batch concurrency: only units whose conversion is audited thread-safe
+    // (pure in-process engines, see `batch_exec`) share the bounded pool.
+    // Everything else keeps running one at a time. The pool only ever sees
+    // per-file units, so the batch-wide actions above (COMBINE_PDF / MERGE_PDF /
+    // ANIMATE_GIF / ZIP) stay exclusive.
+    let mut parallel_units = Vec::new();
+    let mut sequential_units = Vec::new();
+    for (index, (source, format)) in jobs.iter().enumerate() {
+        if batch_exec::is_parallel_safe_unit(&ext_lower(source), format, &caps) {
+            parallel_units.push(index);
+        } else {
+            sequential_units.push(index);
+        }
+    }
+
+    let progress_map = std::cell::RefCell::new(batch_exec::AggregateProgress::new(total_units));
+    let mut unit_results: Vec<Option<Result<Vec<PathBuf>, EngineError>>> =
+        jobs.iter().map(|_| None).collect();
+
+    let max_parallel = batch_exec::default_parallelism(parallel_units.len());
+    if parallel_units.len() > 1 && max_parallel > 1 {
+        let outcomes = batch_exec::run_ordered(
+            &parallel_units,
+            max_parallel,
+            cancel,
+            |index, unit_progress| {
+                let (source, format) = jobs[index];
+                convert_single_unit_with_target(
+                    source,
+                    format,
+                    prefs,
+                    &tools,
+                    &caps,
+                    cancel,
+                    raw_mode,
+                    explicit_video_target_mb,
+                    unit_progress,
+                )
+            },
+            |event| match event {
+                batch_exec::Event::Progress { unit, pct } => {
+                    if let Some(mapped) = progress_map.borrow_mut().unit_progress(pct) {
+                        if let Some(cb) = progress {
+                            cb(mapped, &unit_labels[unit]);
+                        }
                     }
-                },
-            ) {
-                Ok(outputs_vec) => {
-                    let out_strings: Vec<String> = outputs_vec
-                        .into_iter()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .collect();
-                    log_event(
-                        "conversion.completed",
-                        Some(json!({
-                            "source": source.to_string_lossy(),
-                            "format": format,
-                            "outputs": &out_strings,
-                            "rawMode": raw_mode,
-                        })),
-                    );
-                    results.push(ConversionResult {
-                        source: source.to_string_lossy().into_owned(),
-                        format: format.clone(),
-                        outputs: out_strings,
-                        error: None,
-                    });
                 }
-                Err(err) if err.is_cancelled() => return Err(EngineError::Cancelled),
-                Err(err) => {
-                    log_event(
-                        "conversion.failed",
-                        Some(json!({
-                            "source": source.to_string_lossy(),
-                            "format": format,
-                            "error": err.to_string(),
-                        })),
-                    );
-                    results.push(ConversionResult {
-                        source: source.to_string_lossy().into_owned(),
-                        format: format.clone(),
-                        outputs: Vec::new(),
-                        error: Some(err.to_string()),
-                    });
+                batch_exec::Event::Finished { unit } => {
+                    if let Some(mapped) = progress_map.borrow_mut().unit_finished() {
+                        if let Some(cb) = progress {
+                            cb(mapped, &unit_labels[unit]);
+                        }
+                    }
                 }
-            }
+            },
+        );
+        for (slot, outcome) in outcomes.into_iter().enumerate() {
+            unit_results[parallel_units[slot]] = outcome;
+        }
+    } else {
+        // Too few audited units to be worth a pool: run everything in order.
+        sequential_units.extend(parallel_units);
+        sequential_units.sort_unstable();
+    }
 
-            completed_units += 1;
+    for index in sequential_units {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+
+        if let Some(mapped) = progress_map.borrow_mut().unit_started() {
             if let Some(cb) = progress {
-                let done_pct = ((completed_units * 100) / total_units).min(100) as u8;
-                cb(done_pct, &step_label);
+                cb(mapped, &unit_labels[index]);
+            }
+        }
+
+        let (source, format) = jobs[index];
+        let outcome = convert_single_unit_with_target(
+            source,
+            format,
+            prefs,
+            &tools,
+            &caps,
+            cancel,
+            raw_mode,
+            explicit_video_target_mb,
+            &|pct| {
+                if let Some(mapped) = progress_map.borrow_mut().unit_progress(pct) {
+                    if let Some(cb) = progress {
+                        cb(mapped, &unit_labels[index]);
+                    }
+                }
+            },
+        );
+        if matches!(&outcome, Err(err) if err.is_cancelled()) {
+            return Err(EngineError::Cancelled);
+        }
+        if let Some(mapped) = progress_map.borrow_mut().unit_finished() {
+            if let Some(cb) = progress {
+                cb(mapped, &unit_labels[index]);
+            }
+        }
+        unit_results[index] = Some(outcome);
+    }
+
+    // Cancellation is per batch: one cancelled unit stops the whole job and no
+    // result of this run is returned, exactly like the sequential loop.
+    if cancel.load(Ordering::Relaxed)
+        || unit_results
+            .iter()
+            .flatten()
+            .any(|outcome| matches!(outcome, Err(err) if err.is_cancelled()))
+    {
+        return Err(EngineError::Cancelled);
+    }
+
+    for (index, outcome) in unit_results.into_iter().enumerate() {
+        let Some(outcome) = outcome else {
+            continue;
+        };
+        let (source, format) = jobs[index];
+        match outcome {
+            Ok(outputs_vec) => {
+                let out_strings: Vec<String> = outputs_vec
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect();
+                log_event(
+                    "conversion.completed",
+                    Some(json!({
+                        "source": source.to_string_lossy(),
+                        "format": format,
+                        "outputs": &out_strings,
+                        "rawMode": raw_mode,
+                    })),
+                );
+                results.push(ConversionResult {
+                    source: source.to_string_lossy().into_owned(),
+                    format: format.clone(),
+                    outputs: out_strings,
+                    error: None,
+                });
+            }
+            Err(err) if err.is_cancelled() => return Err(EngineError::Cancelled),
+            Err(err) => {
+                log_event(
+                    "conversion.failed",
+                    Some(json!({
+                        "source": source.to_string_lossy(),
+                        "format": format,
+                        "error": err.to_string(),
+                    })),
+                );
+                results.push(ConversionResult {
+                    source: source.to_string_lossy().into_owned(),
+                    format: format.clone(),
+                    outputs: Vec::new(),
+                    error: Some(err.to_string()),
+                });
             }
         }
     }
@@ -3140,5 +3242,84 @@ esac
             .collect();
         names.sort();
         assert_eq!(names, vec!["sample.gif", "sample.pdf"], "one commit, no staging left");
+    }
+
+    /// Parallel chains end to end: a batch of pure in-process data units runs
+    /// through the bounded pool and still returns one result per unit in
+    /// submission order, with every output committed and no staging left.
+    #[test]
+    fn parallel_data_units_keep_submission_order_and_commit_every_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let inputs: Vec<PathBuf> = (0..3)
+            .map(|i| {
+                let path = dir.path().join(format!("table-{i}.json"));
+                fs::write(&path, format!("{{\"row\": {i}, \"name\": \"n{i}\"}}")).unwrap();
+                path
+            })
+            .collect();
+        let formats = vec!["CSV".to_string(), "YAML".to_string()];
+        let prefs = AppPreferences::default();
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        let results =
+            convert_files_with_options(&inputs, &formats, &prefs, &cancel, None, false).unwrap();
+
+        assert_eq!(results.len(), inputs.len() * formats.len());
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(
+                result.source,
+                inputs[index / formats.len()].to_string_lossy()
+            );
+            assert_eq!(result.format, formats[index % formats.len()]);
+            assert!(result.error.is_none(), "{result:?}");
+            assert!(!result.outputs.is_empty());
+            for output in &result.outputs {
+                assert!(
+                    Path::new(output).is_file(),
+                    "missing committed output {output}"
+                );
+            }
+        }
+        let mut names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "table-0.csv",
+                "table-0.json",
+                "table-0.yaml",
+                "table-1.csv",
+                "table-1.json",
+                "table-1.yaml",
+                "table-2.csv",
+                "table-2.json",
+                "table-2.yaml",
+            ],
+            "every unit commits exactly one output and no staging leaks"
+        );
+    }
+
+    /// A batch cancelled before it starts never launches a unit.
+    #[test]
+    fn cancelled_batch_returns_cancelled_without_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("table.json");
+        fs::write(&input, "{\"a\": 1}").unwrap();
+        let prefs = AppPreferences::default();
+        let cancel = Arc::new(AtomicBool::new(true));
+
+        let result = convert_files_with_options(
+            &[input],
+            &["CSV".to_string()],
+            &prefs,
+            &cancel,
+            None,
+            false,
+        );
+        assert!(matches!(result, Err(EngineError::Cancelled)));
     }
 }
