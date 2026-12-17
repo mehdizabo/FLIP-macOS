@@ -545,6 +545,10 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
             {
                 tool_actions.push("WAVEFORM_PNG".to_string());
             }
+            // Supported images can also be handed to Mesh Studio instead of converted.
+            if crate::mesh_studio::supports_image_paths(&valid) {
+                tool_actions.push(crate::mesh_studio::OPEN_MESH_STUDIO_TOKEN.to_string());
+            }
             let (image_width, image_height) =
                 if family == Some(FormatFamily::Image) && !valid.is_empty() {
                     image::image_dimensions(&valid[0])
@@ -1060,6 +1064,37 @@ mod tests {
             &prefs,
         );
         assert!(!mixed.tool_actions.contains(&"WAVEFORM_PNG".to_string()));
+    }
+
+    #[test]
+    fn inspect_paths_offers_mesh_studio_only_for_supported_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = AppPreferences::default();
+        let token = crate::mesh_studio::OPEN_MESH_STUDIO_TOKEN.to_string();
+        let inspect = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [0u8; 8]).unwrap();
+            inspect_paths_with_prefs(&[path.to_string_lossy().into_owned()], &prefs)
+        };
+
+        for name in ["photo.png", "photo.jpg", "photo.jpeg", "photo.webp", "photo.JPG"] {
+            let payload = inspect(name);
+            assert!(payload.tool_actions.contains(&token), "{name}: {:?}", payload.tool_actions);
+        }
+        // Valid FLIP images that Mesh Studio's interface cannot open.
+        for name in ["photo.heic", "photo.gif", "photo.svg", "photo.tiff"] {
+            let payload = inspect(name);
+            assert!(!payload.tool_actions.contains(&token), "{name}: {:?}", payload.tool_actions);
+        }
+        // A mixed selection is only offered when every file is supported.
+        let mixed = inspect_paths_with_prefs(
+            &[
+                dir.path().join("photo.png").to_string_lossy().into_owned(),
+                dir.path().join("photo.heic").to_string_lossy().into_owned(),
+            ],
+            &prefs,
+        );
+        assert!(!mixed.tool_actions.contains(&token));
     }
 
     #[test]

@@ -170,6 +170,22 @@ describe("Mesh Studio IPC in the Tauri runtime", () => {
       h.restore();
     }
   });
+
+  test("openMeshStudio forwards selected images as one array argument", async () => {
+    const h = useRuntime(true);
+    try {
+      const images = ["/tmp/photo one.png", "/tmp/photo-two.jpg"];
+      await openMeshStudio(images);
+      expect(h.calls).toEqual([{ cmd: "open_mesh_studio", args: { images } }]);
+      // The caller's array is copied, never shared with the IPC layer.
+      expect(h.calls[0].args?.images).not.toBe(images);
+
+      await openMeshStudio([]);
+      expect(h.calls[1]).toEqual({ cmd: "open_mesh_studio", args: {} });
+    } finally {
+      h.restore();
+    }
+  });
 });
 
 describe("Mesh Studio component guard", () => {

@@ -24,6 +24,121 @@ enum Formats {
     static let meshes = ["obj", "glb", "gltf", "ply"]
 }
 
+// MARK: - Image intake
+
+enum IntakeIssue: Equatable {
+    case notAbsolute
+    case notAFile
+    case unsupported(String)
+
+    var detail: String {
+        switch self {
+        case .notAbsolute: return "not an absolute path"
+        case .notAFile: return "not a file"
+        case .unsupported(let ext):
+            return ext.isEmpty ? "unsupported format" : "unsupported format .\(ext)"
+        }
+    }
+}
+
+struct IntakeRejection: Equatable {
+    let name: String
+    let issue: IntakeIssue
+}
+
+/// Outcome of one intake: Finder drop or `--open-images` paths.
+struct IntakeReport: Equatable {
+    var accepted: [URL] = []
+    var duplicates: [URL] = []
+    var rejected: [IntakeRejection] = []
+
+    var isEmpty: Bool { accepted.isEmpty && duplicates.isEmpty && rejected.isEmpty }
+    var isWarning: Bool { !rejected.isEmpty }
+
+    var message: String? {
+        var parts: [String] = []
+        if !accepted.isEmpty {
+            parts.append("Added \(accepted.count) photo\(accepted.count == 1 ? "" : "s").")
+        }
+        if !duplicates.isEmpty {
+            parts.append("\(duplicates.count) already in the list.")
+        }
+        for rejection in rejected.prefix(3) {
+            parts.append("Skipped \(rejection.name) (\(rejection.issue.detail)).")
+        }
+        if rejected.count > 3 {
+            parts.append("And \(rejected.count - 3) more skipped.")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " ")
+    }
+}
+
+/// Shared intake rules for Finder drops and `--open-images` paths: same order,
+/// same validation, and never a conversion.
+enum ImageIntake {
+    static var fileURLType: String { UTType.fileURL.identifier }
+
+    static func issue(for url: URL) -> IntakeIssue? {
+        guard url.isFileURL else { return .notAFile }
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+           isDirectory.boolValue {
+            return .notAFile
+        }
+        guard Formats.images.contains(url.pathExtension.lowercased()) else {
+            return .unsupported(url.pathExtension.lowercased())
+        }
+        return nil
+    }
+
+    /// Adds in incoming order, skipping duplicates and unsupported files.
+    static func merge(_ urls: [URL], into existing: [URL]) -> IntakeReport {
+        var report = IntakeReport()
+        var seen = Set(existing.map { $0.standardizedFileURL.path })
+        for url in urls {
+            let candidate = url.standardizedFileURL
+            if let issue = issue(for: candidate) {
+                report.rejected.append(IntakeRejection(name: candidate.lastPathComponent, issue: issue))
+                continue
+            }
+            guard seen.insert(candidate.path).inserted else {
+                report.duplicates.append(candidate)
+                continue
+            }
+            report.accepted.append(candidate)
+        }
+        return report
+    }
+
+    /// Decodes file URLs from drop providers, keeping provider order.
+    /// Completion runs on a background queue.
+    static func decodeFileURLs(
+        from providers: [NSItemProvider],
+        completion: @escaping ([URL]) -> Void
+    ) {
+        let conforming = providers.filter { $0.hasItemConformingToTypeIdentifier(fileURLType) }
+        guard !conforming.isEmpty else {
+            completion([])
+            return
+        }
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var decoded = [URL?](repeating: nil, count: conforming.count)
+        for (index, provider) in conforming.enumerated() {
+            group.enter()
+            _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                lock.lock()
+                decoded[index] = url
+                lock.unlock()
+                group.leave()
+            }
+        }
+        group.notify(queue: .global()) {
+            completion(decoded.compactMap { $0 })
+        }
+    }
+}
+
 enum AppPaths {
     /// Tool root (tools/mesh-studio). The launcher sets the cwd and MESH_STUDIO_ROOT.
     static var root: String {
@@ -242,6 +357,9 @@ final class StudioModel: ObservableObject {
     }
     @Published var outputParent: URL?
     @Published var outputName: String = AppInfo.defaultOutputName
+    /// Feedback for the last intake (Finder drop or `--open-images`).
+    @Published var intakeMessage: String?
+    @Published var intakeIsWarning = false
 
     // Options
     @Published var quality: MeshQuality = .standard
@@ -278,7 +396,10 @@ final class StudioModel: ObservableObject {
 
     private static let logLimit = 20_000
 
-    init() {
+    init(initialImages: [URL] = [], initialReport: IntakeReport = IntakeReport()) {
+        imageURLs = initialImages
+        intakeMessage = initialReport.message
+        intakeIsWarning = initialReport.isWarning
         // Normal app lifecycle: quitting the app stops the direct child process.
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -300,8 +421,23 @@ final class StudioModel: ObservableObject {
     /// In `clean` retopology is always active; in `images` it needs --reduce.
     var retopoOptionsVisible: Bool { mode == .clean || reduce }
 
+    /// The folder chosen by the user, or the one holding the first input.
+    var automaticOutputParent: URL? {
+        switch mode {
+        case .images: return imageURLs.first?.deletingLastPathComponent()
+        case .clean: return meshURL?.deletingLastPathComponent()
+        }
+    }
+
+    var effectiveOutputParent: URL? { outputParent ?? automaticOutputParent }
+
+    /// True when the output folder follows the input because none was chosen.
+    var usesAutomaticOutputParent: Bool {
+        outputParent == nil && automaticOutputParent != nil
+    }
+
     var outputURL: URL? {
-        guard let parent = outputParent else { return nil }
+        guard let parent = effectiveOutputParent else { return nil }
         let name = outputName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !name.contains("/") else { return nil }
         return parent.appendingPathComponent(name, isDirectory: true)
@@ -379,7 +515,11 @@ final class StudioModel: ObservableObject {
             }
         }
         if outputURL == nil {
-            errors.append("Choose the output folder and a valid name.")
+            errors.append(
+                effectiveOutputParent == nil
+                    ? "Add a photo or choose the output folder."
+                    : "Choose a valid output name."
+            )
         } else if outputExists {
             errors.append("The output folder already exists: choose a new name.")
         }
@@ -412,9 +552,46 @@ final class StudioModel: ObservableObject {
         if let webp = UTType(filenameExtension: "webp") { types.append(webp) }
         panel.allowedContentTypes = types
         guard panel.runModal() == .OK else { return }
-        for url in panel.urls where !imageURLs.contains(url) {
-            imageURLs.append(url)
+        addImageURLs(panel.urls)
+    }
+
+    /// Shared intake for the file panel, Finder drops and launch arguments.
+    /// It only fills the list: it never starts a conversion.
+    func addImageURLs(_ urls: [URL]) {
+        let report = ImageIntake.merge(urls, into: imageURLs)
+        imageURLs.append(contentsOf: report.accepted)
+        intakeMessage = report.message
+        intakeIsWarning = report.isWarning
+    }
+
+    /// Finder drop: decode native file URLs and keep their order.
+    @discardableResult
+    func acceptDrop(_ providers: [NSItemProvider]) -> Bool {
+        guard providers.contains(where: {
+            $0.hasItemConformingToTypeIdentifier(ImageIntake.fileURLType)
+        }) else {
+            intakeMessage = "No image files in the drop."
+            intakeIsWarning = true
+            return false
         }
+        ImageIntake.decodeFileURLs(from: providers) { [weak self] urls in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if urls.isEmpty {
+                    self.intakeMessage = "No image files in the drop."
+                    self.intakeIsWarning = true
+                } else {
+                    self.addImageURLs(urls)
+                }
+            }
+        }
+        return true
+    }
+
+    func clearImages() {
+        imageURLs = []
+        intakeMessage = nil
+        intakeIsWarning = false
     }
 
     func removeImage(_ url: URL) {
@@ -453,6 +630,8 @@ final class StudioModel: ObservableObject {
         finishedAt = nil
         log = ""
         errorMessage = nil
+        intakeMessage = nil
+        intakeIsWarning = false
         // Invalidate callbacks still queued by the previous run.
         runID = UUID()
         tailRun = nil
@@ -619,7 +798,21 @@ final class StudioModel: ObservableObject {
 // MARK: - Interface
 
 struct ContentView: View {
-    @StateObject private var model = StudioModel()
+    /// Drop highlight: an ObservableObject because plain `swiftc` has no
+    /// SwiftUI macro plugins, so `@State` is not available.
+    final class DropTarget: ObservableObject {
+        @Published var isTargeted = false
+    }
+
+    @StateObject private var model: StudioModel
+    @StateObject private var dropTarget = DropTarget()
+
+    init() {
+        _model = StateObject(wrappedValue: StudioModel(
+            initialImages: LaunchOptions.openImages,
+            initialReport: LaunchOptions.openImagesReport
+        ))
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -782,8 +975,20 @@ struct ContentView: View {
             }
             HStack {
                 Button("Add photos…") { model.addImages() }
-                Button("Clear") { model.imageURLs = [] }
+                Button("Clear") { model.clearImages() }
                     .disabled(model.imageURLs.isEmpty)
+            }
+            dropZone
+            if let message = model.intakeMessage {
+                Label(
+                    message,
+                    systemImage: model.intakeIsWarning
+                        ? "exclamationmark.triangle.fill"
+                        : "checkmark.circle.fill"
+                )
+                .font(.caption)
+                .foregroundStyle(model.intakeIsWarning ? Color.orange : Color.green)
+                .fixedSize(horizontal: false, vertical: true)
             }
             Divider()
             HStack {
@@ -811,6 +1016,41 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private var dropZone: some View {
+        HStack(spacing: 8) {
+            Image(systemName: dropTarget.isTargeted ? "arrow.down.circle.fill" : "photo.badge.arrow.down")
+                .foregroundStyle(dropTarget.isTargeted ? Color.accentColor : Color.secondary)
+            Text(
+                dropTarget.isTargeted
+                    ? "Release to add the photos"
+                    : "Drag photos here from Finder (PNG, JPG, WEBP)"
+            )
+            .font(.callout)
+            .foregroundStyle(dropTarget.isTargeted ? Color.primary : Color.secondary)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 8)
+                .fill(dropTarget.isTargeted ? Color.accentColor.opacity(0.12) : Color(nsColor: .textBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(
+                    dropTarget.isTargeted ? Color.accentColor : Color(nsColor: .separatorColor),
+                    style: StrokeStyle(lineWidth: 1.5, dash: [6, 4])
+                )
+        )
+        .onDrop(of: [UTType.fileURL], isTargeted: $dropTarget.isTargeted) { providers in
+            model.acceptDrop(providers)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Photos drop area")
+        .accessibilityHint("Drop PNG, JPG or WEBP files from Finder")
     }
 
     private var cleanSection: some View {
@@ -896,12 +1136,30 @@ struct ContentView: View {
         section("Output", icon: "folder") {
             HStack(spacing: 6) {
                 Text("Folder").frame(width: 140, alignment: .leading)
-                Text(model.outputParent?.path ?? "No folder chosen")
+                Text(model.effectiveOutputParent?.path ?? "No folder chosen")
                     .lineLimit(1)
                     .truncationMode(.middle)
-                    .foregroundStyle(model.outputParent == nil ? .secondary : .primary)
+                    .foregroundStyle(model.effectiveOutputParent == nil ? .secondary : .primary)
+                if model.usesAutomaticOutputParent {
+                    Text("automatic")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 Spacer()
+                if model.outputParent != nil {
+                    Button("Use input folder") { model.outputParent = nil }
+                        .help("Go back to the folder of the first photo")
+                }
                 Button("Choose…") { model.chooseOutputParent() }
+            }
+            if model.usesAutomaticOutputParent {
+                Text(
+                    model.mode == .images
+                        ? "No folder chosen: the output is created beside the first photo."
+                        : "No folder chosen: the output is created beside the source mesh."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             HStack(spacing: 6) {
                 Text("Name").frame(width: 140, alignment: .leading)
@@ -1019,6 +1277,37 @@ struct ContentView: View {
 
 enum LaunchOptions {
     static var uiCheck = false
+    static var openImages: [URL] = []
+    static var openImagesReport = IntakeReport()
+
+    struct Selection {
+        var images: [URL] = []
+        var report = IntakeReport()
+    }
+
+    /// `--open-images` takes every argument after it: absolute paths of image
+    /// files, in the order given. Any other position keeps the old behaviour.
+    static func parse(_ arguments: [String]) -> Selection {
+        var selection = Selection()
+        guard let flag = arguments.firstIndex(of: "--open-images") else { return selection }
+        for value in arguments[(flag + 1)...] {
+            guard value.hasPrefix("/") else {
+                selection.report.rejected.append(
+                    IntakeRejection(name: value, issue: .notAbsolute)
+                )
+                continue
+            }
+            let report = ImageIntake.merge(
+                [URL(fileURLWithPath: value)],
+                into: selection.images
+            )
+            selection.images += report.accepted
+            selection.report.accepted += report.accepted
+            selection.report.duplicates += report.duplicates
+            selection.report.rejected += report.rejected
+        }
+        return selection
+    }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -1054,6 +1343,9 @@ let launchArguments = CommandLine.arguments
 if launchArguments.contains("--self-test") {
     SelfTest.run()
 }
+let launchSelection = LaunchOptions.parse(launchArguments)
+LaunchOptions.openImages = launchSelection.images
+LaunchOptions.openImagesReport = launchSelection.report
 LaunchOptions.uiCheck = launchArguments.contains("--ui-check")
 MeshStudioApp.main()
 
@@ -1075,6 +1367,17 @@ enum SelfTest {
         func checkArgs(_ name: String, _ request: ConversionRequest, _ expected: [String]) {
             let actual = request.meshStudioArguments
             check(name, actual == expected, "expected \(expected), got \(actual)")
+        }
+
+        func decodeProviders(_ providers: [NSItemProvider]) -> [URL] {
+            let semaphore = DispatchSemaphore(value: 0)
+            var decoded: [URL] = []
+            ImageIntake.decodeFileURLs(from: providers) { urls in
+                decoded = urls
+                semaphore.signal()
+            }
+            _ = semaphore.wait(timeout: .now() + 10)
+            return decoded
         }
 
         let output = URL(fileURLWithPath: "/tmp/output test")
@@ -1155,6 +1458,119 @@ enum SelfTest {
         let idleModel = StudioModel()
         check("initial phase", idleModel.phase == .idle)
         check("initial status line", idleModel.statusLine(at: Date()) == "Ready")
+
+        // Intake rules shared by Finder drops and --open-images.
+        let notes = URL(fileURLWithPath: "/tmp/notes.txt")
+        let mergeReport = ImageIntake.merge([imageTwo, imageOne, imageTwo, notes], into: [imageOne])
+        check("intake keeps order", mergeReport.accepted == [imageTwo], "got \(mergeReport.accepted)")
+        check("intake skips duplicates", mergeReport.duplicates == [imageOne, imageTwo], "got \(mergeReport.duplicates)")
+        check("intake rejects unsupported", mergeReport.rejected.map(\.name) == ["notes.txt"])
+        check(
+            "intake message",
+            mergeReport.message == "Added 1 photo. 2 already in the list. Skipped notes.txt (unsupported format .txt).",
+            mergeReport.message ?? "nil"
+        )
+        check("intake accepts uppercase extension", ImageIntake.issue(for: URL(fileURLWithPath: "/tmp/photo.PNG")) == nil)
+        check("intake rejects folders", ImageIntake.issue(for: URL(fileURLWithPath: "/tmp")) == .notAFile)
+
+        let launchTwo = LaunchOptions.parse(["app", "--open-images", "/tmp/two.jpg", "/tmp/one.png"])
+        check(
+            "launch keeps order",
+            launchTwo.images == [URL(fileURLWithPath: "/tmp/two.jpg"), URL(fileURLWithPath: "/tmp/one.png")],
+            "got \(launchTwo.images)"
+        )
+        let launchMixed = LaunchOptions.parse(
+            ["app", "--open-images", "/tmp/a.png", "/tmp/a.png", "relative.png", "/tmp/x.txt"]
+        )
+        check("launch dedupes", launchMixed.images.count == 1)
+        check("launch rejects relative and unsupported", launchMixed.report.rejected.count == 2, "got \(launchMixed.report.rejected)")
+        check("launch without flag", LaunchOptions.parse(["app"]).report.isEmpty)
+        check("launch flag without paths", LaunchOptions.parse(["app", "--open-images"]).report.isEmpty)
+
+        idleModel.addImageURLs([imageOne, imageOne, notes])
+        check("intake adds images once", idleModel.imageURLs == [imageOne], "got \(idleModel.imageURLs)")
+        check("intake does not start a run", idleModel.phase == .idle && idleModel.startedAt == nil)
+        check("intake shows feedback", idleModel.intakeMessage != nil && idleModel.intakeIsWarning)
+        idleModel.addImageURLs([imageTwo])
+        check("intake appends in order", idleModel.imageURLs == [imageOne, imageTwo], "got \(idleModel.imageURLs)")
+
+        let preselected = StudioModel(
+            initialImages: [imageTwo, imageOne],
+            initialReport: IntakeReport(accepted: [imageTwo, imageOne])
+        )
+        check("preselected order", preselected.imageURLs == [imageTwo, imageOne])
+        check("preselected feedback", preselected.intakeMessage == "Added 2 photos.")
+
+        // Output location: beside the first input unless the folder is chosen.
+        let shots = URL(fileURLWithPath: "/Users/example/Shots/a.png")
+        let outputModel = StudioModel(initialImages: [shots, imageOne])
+        check(
+            "output defaults beside first image",
+            outputModel.outputURL?.path == "/Users/example/Shots/\(AppInfo.defaultOutputName)",
+            "got \(outputModel.outputURL?.path ?? "nil")"
+        )
+        check("output automatic is exposed", outputModel.usesAutomaticOutputParent)
+        let explicitFolder = URL(fileURLWithPath: "/Users/example/Exports")
+        outputModel.outputParent = explicitFolder
+        check(
+            "output override wins",
+            outputModel.outputURL?.path
+                == explicitFolder.appendingPathComponent(AppInfo.defaultOutputName).path
+        )
+        check("output override is not automatic", !outputModel.usesAutomaticOutputParent)
+        outputModel.outputParent = nil
+        outputModel.removeImage(shots)
+        check("output follows the first remaining image", outputModel.outputURL?.deletingLastPathComponent().path == "/tmp")
+
+        let cleanModel = StudioModel()
+        cleanModel.mode = .clean
+        cleanModel.meshURL = obj
+        check(
+            "output defaults beside the source mesh",
+            cleanModel.outputURL?.path == "/tmp/\(AppInfo.defaultOutputName)",
+            "got \(cleanModel.outputURL?.path ?? "nil")"
+        )
+        check("output without input", StudioModel().outputURL == nil)
+
+        let existingParent = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meshstudio-output-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(
+            at: existingParent.appendingPathComponent(AppInfo.defaultOutputName),
+            withIntermediateDirectories: true
+        )
+        let overwriteModel = StudioModel(initialImages: [imageOne])
+        overwriteModel.outputParent = existingParent
+        check("output existing folder detected", overwriteModel.outputExists)
+        check(
+            "output never overwrites",
+            overwriteModel.validationErrors.contains { $0.contains("already exists") },
+            "got \(overwriteModel.validationErrors)"
+        )
+        try? FileManager.default.removeItem(at: existingParent)
+
+        // Finder drop providers: native file URLs, decoded in provider order.
+        let scratch = FileManager.default.temporaryDirectory
+            .appendingPathComponent("meshstudio-selftest-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+        let dropOne = scratch.appendingPathComponent("one.png")
+        let dropTwo = scratch.appendingPathComponent("two.jpg")
+        let dropText = scratch.appendingPathComponent("notes.txt")
+        for file in [dropOne, dropTwo, dropText] {
+            FileManager.default.createFile(atPath: file.path, contents: Data([0x00]))
+        }
+        let providers = [dropTwo, dropOne, dropText].compactMap { NSItemProvider(contentsOf: $0) }
+        check("drop providers created", providers.count == 3, "got \(providers.count)")
+        let decoded = decodeProviders(providers)
+        check("drop decodes every file", decoded.count == 3, "got \(decoded.map(\.lastPathComponent))")
+        check(
+            "drop keeps provider order",
+            decoded.map(\.lastPathComponent) == ["two.jpg", "one.png", "notes.txt"],
+            "got \(decoded.map(\.lastPathComponent))"
+        )
+        let dropReport = ImageIntake.merge(decoded, into: [])
+        check("drop accepts only images", dropReport.accepted.map(\.lastPathComponent) == ["two.jpg", "one.png"])
+        check("drop rejects text", dropReport.rejected.map(\.name) == ["notes.txt"])
+        try? FileManager.default.removeItem(at: scratch)
 
         if failures.isEmpty {
             print("SELF-TEST OK (\(total) checks)")

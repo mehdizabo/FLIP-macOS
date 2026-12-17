@@ -10,7 +10,9 @@
 //!   `scripts/setup_<component>.sh` scripts with `/bin/bash`, in the runtime
 //!   root, on a blocking thread. Only one install can run at a time.
 //! * [`open_mesh_studio`] starts the `Mesh Studio.command` launcher without
-//!   waiting for its window to close.
+//!   waiting for its window to close. A supported image selection is handed
+//!   over as separate argv entries (`--open-images <absolute paths>` at the
+//!   end), never through a shell string.
 //!
 //! Nothing here installs globally: the setup scripts derive their project root
 //! from their own location and write only under the runtime root's `.local/`.
@@ -22,6 +24,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use tauri::{AppHandle, State};
+
+/// Tools-face token that opens the selection in Mesh Studio instead of converting it.
+pub const OPEN_MESH_STUDIO_TOKEN: &str = "OPEN_MESH_STUDIO";
+
+/// Image formats the Mesh Studio interface accepts (`Formats.images` in
+/// `macos/MeshStudio.swift`). Anything else is rejected before launch.
+pub const SUPPORTED_IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
 /// Blender executable the mesh pipeline bakes with (see `pipeline.py`).
 const BLENDER_EXECUTABLE: &str = "/Applications/Blender.app/Contents/MacOS/Blender";
@@ -195,10 +204,16 @@ pub async fn install_mesh_studio_component(
 }
 
 /// Open the Mesh Studio window without blocking until the UI quits.
+///
+/// `images` carries the wheel selection, already absolute paths. They are
+/// validated here (absolute, existing, a format the interface accepts) and
+/// forwarded as separate argv entries, so a path can never be interpreted as
+/// an option or a shell word.
 #[tauri::command]
-pub async fn open_mesh_studio(app: AppHandle) -> Result<(), String> {
+pub async fn open_mesh_studio(app: AppHandle, images: Option<Vec<String>>) -> Result<(), String> {
     let root = crate::mesh_studio_runtime::prepare(&app)?;
-    launch_mesh_studio(&root)
+    let images = validate_open_images(images.unwrap_or_default())?;
+    launch_mesh_studio(&root, &images)
 }
 
 // ---------------------------------------------------------------------------
@@ -414,23 +429,81 @@ pub fn bounded_tail(text: &str, max_chars: usize) -> String {
 // ---------------------------------------------------------------------------
 // Launch
 
-/// Starts `Mesh Studio.command` from the runtime root and returns at once.
-fn launch_mesh_studio(root: &Path) -> Result<(), String> {
-    let launcher = Path::new("Mesh Studio.command");
-    if !root.join(launcher).is_file() {
-        return Err("Mesh Studio launcher is missing from the runtime".to_string());
-    }
+/// True when `path` is an image the Mesh Studio interface can open.
+pub fn supports_image_path(path: &Path) -> bool {
+    let ext = crate::core::policy::ext_lower(path);
+    SUPPORTED_IMAGE_EXTS.contains(&ext.as_str())
+}
 
+/// True when the selection is non-empty and every file is a supported image.
+/// Used to offer the Mesh Studio action on the wheel's Tools face.
+pub fn supports_image_paths(paths: &[PathBuf]) -> bool {
+    !paths.is_empty() && paths.iter().all(|path| supports_image_path(path))
+}
+
+/// Rejects anything Mesh Studio could not open, before spawning it: relative
+/// paths, missing files and unsupported formats. The returned paths keep the
+/// caller's order and are never rewritten.
+fn validate_open_images(images: Vec<String>) -> Result<Vec<PathBuf>, String> {
+    let mut validated = Vec::with_capacity(images.len());
+    for raw in images {
+        let path = PathBuf::from(&raw);
+        if !path.is_absolute() {
+            return Err(format!("Mesh Studio needs an absolute path: {raw}"));
+        }
+        if !path.is_file() {
+            return Err(format!("Mesh Studio cannot open a missing file: {raw}"));
+        }
+        if !supports_image_path(&path) {
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| raw.clone());
+            return Err(format!(
+                "Mesh Studio cannot open {name}: supported formats are {}",
+                SUPPORTED_IMAGE_EXTS.join(", ").to_uppercase()
+            ));
+        }
+        validated.push(path);
+    }
+    Ok(validated)
+}
+
+/// The exact argv forwarded to the launcher: `--open-images` and one separate
+/// argument per path, at the end. No images means no extra argument at all.
+fn open_images_args(images: &[PathBuf]) -> Vec<OsString> {
+    if images.is_empty() {
+        return Vec::new();
+    }
+    let mut args = Vec::with_capacity(images.len() + 1);
+    args.push(OsString::from("--open-images"));
+    args.extend(images.iter().map(|path| path.as_os_str().to_os_string()));
+    args
+}
+
+/// Builds the launcher invocation. Arguments are separate argv entries and the
+/// launcher forwards them unchanged (`exec "$BIN" "$@"`), so nothing is ever
+/// interpolated into a shell string.
+fn launch_command(root: &Path, images: &[PathBuf]) -> Command {
     let mut command = Command::new("/bin/bash");
     command
-        .arg(launcher)
+        .arg("Mesh Studio.command")
+        .args(open_images_args(images))
         .current_dir(root)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     crate::mesh_studio_runtime::configure(&mut command);
+    command
+}
 
-    let mut child = command
+/// Starts `Mesh Studio.command` from the runtime root and returns at once.
+fn launch_mesh_studio(root: &Path, images: &[PathBuf]) -> Result<(), String> {
+    if !root.join("Mesh Studio.command").is_file() {
+        return Err("Mesh Studio launcher is missing from the runtime".to_string());
+    }
+
+    let mut child = launch_command(root, images)
         .spawn()
         .map_err(|error| format!("Could not launch Mesh Studio: {error}"))?;
     // Reap the UI process when it exits without blocking this command.
@@ -769,7 +842,117 @@ mod tests {
     #[test]
     fn launch_requires_the_launcher() {
         let root = tempdir().unwrap();
-        let error = launch_mesh_studio(root.path()).unwrap_err();
+        let error = launch_mesh_studio(root.path(), &[]).unwrap_err();
         assert!(error.contains("launcher is missing"), "{error}");
+    }
+
+    #[test]
+    fn mesh_studio_accepts_exactly_the_formats_of_the_swift_interface() {
+        for ext in SUPPORTED_IMAGE_EXTS {
+            assert!(supports_image_path(Path::new(&format!("photo.{ext}"))));
+            assert!(supports_image_path(Path::new(&format!(
+                "photo.{}",
+                ext.to_uppercase()
+            ))));
+        }
+        for ext in ["heic", "gif", "svg", "pdf", "obj", ""] {
+            assert!(
+                !supports_image_path(Path::new(&format!("photo.{ext}"))),
+                "{ext} must not be offered"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_image_formats_match_the_swift_interface() {
+        // The interface is the authority on what it can open: keep this gate in
+        // step with `Formats.images` instead of trusting a second hand-kept list.
+        let swift = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../tools/mesh-studio/macos/MeshStudio.swift");
+        let source = fs::read_to_string(&swift).unwrap();
+        let line = source
+            .lines()
+            .find(|line| line.contains("static let images ="))
+            .unwrap_or_else(|| panic!("Formats.images not found in {}", swift.display()));
+        let listed: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
+        assert_eq!(listed, SUPPORTED_IMAGE_EXTS);
+    }
+
+    #[test]
+    fn every_selected_file_must_be_a_supported_image() {
+        let paths = |names: &[&str]| -> Vec<PathBuf> {
+            names
+                .iter()
+                .map(|name| PathBuf::from(format!("/tmp/{name}")))
+                .collect()
+        };
+        assert!(supports_image_paths(&paths(&[
+            "a.png", "b.JPG", "c.jpeg", "d.webp"
+        ])));
+        assert!(!supports_image_paths(&[]));
+        assert!(!supports_image_paths(&paths(&["a.png", "b.heic"])));
+        assert!(!supports_image_paths(&paths(&["a.png", "b.pdf"])));
+    }
+
+    #[test]
+    fn open_images_are_separate_arguments_at_the_end_of_the_launcher_argv() {
+        let root = tempdir().unwrap();
+        let images = vec![
+            PathBuf::from("/tmp/photo one.png"),
+            PathBuf::from("/tmp/photo-two.jpg"),
+        ];
+        let command = launch_command(root.path(), &images);
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                OsStr::new("Mesh Studio.command"),
+                OsStr::new("--open-images"),
+                OsStr::new("/tmp/photo one.png"),
+                OsStr::new("/tmp/photo-two.jpg"),
+            ]
+        );
+    }
+
+    #[test]
+    fn opening_without_images_forwards_no_extra_argument() {
+        let root = tempdir().unwrap();
+        let command = launch_command(root.path(), &[]);
+        let args: Vec<&OsStr> = command.get_args().collect();
+        assert_eq!(args, [OsStr::new("Mesh Studio.command")]);
+    }
+
+    #[test]
+    fn open_images_are_validated_before_launch() {
+        let root = tempdir().unwrap();
+        let photo = root.path().join("photo.png");
+        write_file(&photo, "png");
+
+        assert_eq!(
+            validate_open_images(vec![photo.to_string_lossy().into_owned()]).unwrap(),
+            std::slice::from_ref(&photo)
+        );
+
+        let relative = validate_open_images(vec!["photo.png".to_string()]).unwrap_err();
+        assert!(relative.contains("absolute"), "{relative}");
+
+        let missing = validate_open_images(vec![root
+            .path()
+            .join("gone.png")
+            .to_string_lossy()
+            .into_owned()])
+        .unwrap_err();
+        assert!(missing.contains("missing file"), "{missing}");
+
+        let unsupported_path = root.path().join("model.obj");
+        write_file(&unsupported_path, "obj");
+        let unsupported =
+            validate_open_images(vec![unsupported_path.to_string_lossy().into_owned()])
+                .unwrap_err();
+        assert!(unsupported.contains("model.obj"), "{unsupported}");
+        assert!(
+            unsupported.contains("PNG, JPG, JPEG, WEBP"),
+            "{unsupported}"
+        );
     }
 }

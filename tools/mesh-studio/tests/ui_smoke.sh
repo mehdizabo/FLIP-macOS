@@ -35,28 +35,44 @@ case "$OUTPUT" in
     *) fail "unexpected self-test output" ;;
 esac
 
+run_gui() {
+    local label="$1"
+    shift
+    local log
+    log="$(mktemp -t meshstudio-gui)"
+    "$BIN" "$@" >"$log" 2>&1 &
+    local app_pid=$!
+    # Watchdog: if the window does not close by itself within 10 seconds, terminate it.
+    ( sleep 10; kill -TERM "$app_pid" 2>/dev/null ) &
+    local watchdog_pid=$!
+    local status=0
+    wait "$app_pid" 2>/dev/null || status=$?
+    kill "$watchdog_pid" 2>/dev/null || true
+    wait "$watchdog_pid" 2>/dev/null || true
+    local text
+    text="$(cat "$log")"
+    rm -f "$log"
+    [[ "$status" == "0" ]] || fail "$label: code $status (crash or timeout): $text"
+    case "$text" in
+        *"UI OK"*) ;;
+        *) fail "$label without UI OK confirmation: $text" ;;
+    esac
+    echo "• $label OK."
+}
+
 if [[ "${NO_GUI:-0}" == "1" || -n "${SSH_CONNECTION:-}" || -n "${CI:-}" ]]; then
     echo "• GUI launch skipped (headless environment)."
 else
     echo "• Starting the window…"
-    GUI_LOG="$(mktemp -t meshstudio-gui)"
-    "$BIN" --ui-check >"$GUI_LOG" 2>&1 &
-    APP_PID=$!
-    # Watchdog: if the window does not close by itself within 10 seconds, terminate it.
-    ( sleep 10; kill -TERM "$APP_PID" 2>/dev/null ) &
-    WATCHDOG_PID=$!
-    STATUS=0
-    wait "$APP_PID" 2>/dev/null || STATUS=$?
-    kill "$WATCHDOG_PID" 2>/dev/null || true
-    wait "$WATCHDOG_PID" 2>/dev/null || true
-    GUI_TEXT="$(cat "$GUI_LOG")"
-    rm -f "$GUI_LOG"
-    [[ "$STATUS" == "0" ]] || fail "GUI launch: code $STATUS (crash or timeout): $GUI_TEXT"
-    case "$GUI_TEXT" in
-        *"UI OK"*) ;;
-        *) fail "GUI launch without UI OK confirmation: $GUI_TEXT" ;;
-    esac
-    echo "• GUI launch OK."
+    run_gui "GUI launch" --ui-check
+
+    echo "• Starting the window with preselected images…"
+    IMAGES_DIR="$(mktemp -d -t meshstudio-images)"
+    printf 'x' >"$IMAGES_DIR/first.png"
+    printf 'x' >"$IMAGES_DIR/second.jpg"
+    run_gui "GUI launch with --open-images" \
+        --ui-check --open-images "$IMAGES_DIR/first.png" "$IMAGES_DIR/second.jpg"
+    rm -rf "$IMAGES_DIR"
 fi
 
 echo "SMOKE OK"

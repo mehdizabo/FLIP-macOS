@@ -117,8 +117,16 @@ export async function installMeshStudioComponent(
   );
 }
 
-/** Opens the Mesh Studio window. */
-export async function openMeshStudio(): Promise<void> {
+/**
+ * Opens the Mesh Studio window. When `images` is given, the selected files
+ * (absolute paths the host validates again) are handed to Mesh Studio as
+ * separate argv entries; the host never builds a shell string from them.
+ */
+export async function openMeshStudio(images?: readonly string[]): Promise<void> {
   if (!isTauriRuntime()) return;
+  if (images && images.length > 0) {
+    await invoke<void>("open_mesh_studio", { images: [...images] });
+    return;
+  }
   await invoke<void>("open_mesh_studio");
 }

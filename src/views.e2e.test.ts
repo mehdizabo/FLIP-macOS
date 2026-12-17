@@ -21,6 +21,7 @@ import {
   computeContainedImageRect,
   isTextPreviewPath,
   mountWheelView,
+  OPEN_MESH_STUDIO_TOKEN,
   WAVEFORM_PNG_TOKEN,
 } from "./views/WheelView";
 
@@ -2152,6 +2153,115 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     win.dispatchEvent(new KeyboardEvent("keydown", { key: "t" }));
     await flushMicrotasks();
     expect(labels()).not.toContain("Redact");
+    });
+  });
+
+  test("WheelView: Mesh Studio tool opens the selected images and never converts", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      const files = ["/tmp/photo one.png", "/tmp/photo-two.jpg"];
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files,
+        isDrag: false,
+        compatibleFormats: ["JPG", "WEBP"],
+        batchActions: [],
+        toolActions: [...IMAGE_TOOL_TOKENS, OPEN_MESH_STUDIO_TOKEN],
+        availabilityMessage: "",
+        family: "image",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+
+      const labels = () =>
+        Array.from(root.querySelectorAll(".wheel-sector-group")).map(
+          (el) => el.querySelector(".wheel-sector-label")?.textContent ?? "",
+        );
+      const click = async (index: number) => {
+        const sector = root.querySelector(
+          `.wheel-sector-group[data-slot-index="${index}"]`,
+        ) as unknown as ShimElement;
+        sector.dispatchEvent(
+          new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }),
+        );
+        await flushMicrotasks();
+      };
+
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "t" }));
+      await flushMicrotasks();
+      const meshIndex = labels().indexOf(t("en", "wheel.tool.mesh_studio_short"));
+      expect(meshIndex).toBeGreaterThanOrEqual(0);
+
+      await click(meshIndex);
+      // No conversion: the selection is only handed over, as separate paths.
+      expect(harness.calls.some((c) => c.cmd === "execute_conversion")).toBe(false);
+      expect(harness.calls.filter((c) => c.cmd === "open_mesh_studio")).toEqual([
+        { cmd: "open_mesh_studio", args: { images: files } },
+      ]);
+      expect(root.querySelector("#wheel-shell")?.classList.contains("is-closing")).toBe(true);
+      await new Promise<void>((r) => globalThis.setTimeout(r, 130));
+      await flushMicrotasks();
+      expect(
+        harness.calls.some(
+          (c) => c.cmd === "dismiss_wheel" && c.args.reason === "open-mesh-studio",
+        ),
+      ).toBe(true);
+    });
+  });
+
+  test("WheelView: a failed Mesh Studio launch shows the wheel error hub", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      harness.setCommandOverride("open_mesh_studio", () => {
+        throw new Error("Mesh Studio launcher is missing from the runtime");
+      });
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/photo.png"],
+        isDrag: false,
+        compatibleFormats: ["JPG", "WEBP"],
+        batchActions: [],
+        toolActions: [...IMAGE_TOOL_TOKENS, OPEN_MESH_STUDIO_TOKEN],
+        availabilityMessage: "",
+        family: "image",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "t" }));
+      await flushMicrotasks();
+      const labels = Array.from(root.querySelectorAll(".wheel-sector-group")).map(
+        (el) => el.querySelector(".wheel-sector-label")?.textContent ?? "",
+      );
+      const meshIndex = labels.indexOf(t("en", "wheel.tool.mesh_studio_short"));
+      expect(meshIndex).toBeGreaterThanOrEqual(0);
+
+      const sector = root.querySelector(
+        `.wheel-sector-group[data-slot-index="${meshIndex}"]`,
+      ) as unknown as ShimElement;
+      sector.dispatchEvent(
+        new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }),
+      );
+      await flushMicrotasks();
+
+      expect(root.querySelector("#wheel-shell")?.classList.contains("is-error-shake")).toBe(true);
+      expect(root.querySelector(".wheel-hub-subtitle.is-error")?.textContent).toContain(
+        "Mesh Studio launcher is missing from the runtime",
+      );
+      // The wheel stays open so the user can read the error.
+      expect(harness.calls.some((c) => c.cmd === "dismiss_wheel")).toBe(false);
     });
   });
 

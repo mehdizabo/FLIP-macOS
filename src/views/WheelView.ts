@@ -51,6 +51,7 @@ import {
   dirname,
   extLower,
 } from "../ipc";
+import { openMeshStudio } from "../meshStudioIpc";
 import type {
   AppPreferences,
   ConversionCompletePayload,
@@ -134,6 +135,8 @@ const TOOLS_UP_ITEM_ID = "__tools-up__";
 const TYPE_GROUP_UP_ITEM_ID = "__type-group-up__";
 /** `WAVEFORM_PNG`: the audio-selection tool token exported by the Rust engine/host. */
 export const WAVEFORM_PNG_TOKEN = "WAVEFORM_PNG";
+/** `OPEN_MESH_STUDIO`: host token for a selection Mesh Studio can open (PNG/JPG/JPEG/WEBP). */
+export const OPEN_MESH_STUDIO_TOKEN = "OPEN_MESH_STUDIO";
 const OUTER_ARC_RADIUS = 184;
 const OUTER_ARC_STEP_DEG = 22;
 const OUTER_ARC_INNER_R = 162;
@@ -731,6 +734,16 @@ export function mountWheelView(root: HTMLElement): () => void {
           enabled: true,
         };
       }
+      if (token === OPEN_MESH_STUDIO_TOKEN) {
+        return {
+          id: OPEN_MESH_STUDIO_TOKEN,
+          label: t(l, "wheel.tool.mesh_studio_short" as Parameters<typeof t>[1]),
+          subtitle: t(l, "wheel.tool.mesh_studio"),
+          accent: "#AF52DE",
+          iconSvg: UI_ICONS.mesh,
+          enabled: true,
+        };
+      }
       const meta = getFormatMeta(token, l);
       return {
         id: token,
@@ -743,12 +756,16 @@ export function mountWheelView(root: HTMLElement): () => void {
     };
 
     const entries = buildToolEntries(state.toolActions, state.compatibleFormats, state.batchActions);
-    const waveformEntry = { kind: "leaf" as const, token: WAVEFORM_PNG_TOKEN };
-    const withWaveform = (state.toolActions ?? []).includes(WAVEFORM_PNG_TOKEN)
-      ? [...entries, waveformEntry]
-      : entries;
+    const extras: Array<{ kind: "leaf"; token: string }> = [];
+    if ((state.toolActions ?? []).includes(WAVEFORM_PNG_TOKEN)) {
+      extras.push({ kind: "leaf", token: WAVEFORM_PNG_TOKEN });
+    }
+    if ((state.toolActions ?? []).includes(OPEN_MESH_STUDIO_TOKEN)) {
+      extras.push({ kind: "leaf", token: OPEN_MESH_STUDIO_TOKEN });
+    }
+    const withExtras = [...entries, ...extras];
     const open = toolGroup
-      ? withWaveform.find((entry) => entry.kind === "group" && entry.id === toolGroup)
+      ? withExtras.find((entry) => entry.kind === "group" && entry.id === toolGroup)
       : undefined;
     if (open && open.kind === "group") {
       return [
@@ -765,7 +782,7 @@ export function mountWheelView(root: HTMLElement): () => void {
       ];
     }
 
-    return withWaveform.map((entry): WheelActionItem => {
+    return withExtras.map((entry): WheelActionItem => {
       if (entry.kind === "leaf") return leaf(entry.token);
       const meta = getToolGroupMeta(entry.id, l);
       return {
@@ -2958,6 +2975,38 @@ export function mountWheelView(root: HTMLElement): () => void {
     }
   }
 
+  /**
+   * Tools face: hands the selected images to Mesh Studio. Nothing is converted;
+   * on success the wheel closes, on failure it shows its usual error hub.
+   */
+  async function commitOpenMeshStudio(): Promise<void> {
+    if (phase !== "idle" || state.files.length === 0) return;
+    const filesSnapshot = [...state.files];
+    try {
+      await openMeshStudio(filesSnapshot);
+      if (disposed) return;
+      void playWheelFeedback("success");
+      requestDismiss("open-mesh-studio");
+    } catch (err) {
+      if (disposed) return;
+      phase = "error";
+      lastErrorMsg = formatError(err);
+      void playWheelFeedback("error");
+      shellEl.classList.remove("is-error-shake");
+      void shellEl.offsetWidth;
+      shellEl.classList.add("is-error-shake");
+      renderHub();
+      announce(
+        formatCompletionAnnouncement({
+          ok: false,
+          errorMessage: lastErrorMsg,
+          lang: lang(),
+        }),
+        { force: true },
+      );
+    }
+  }
+
   async function commitCreateNew(kind: WheelActionItem): Promise<void> {
     if (phase !== "idle" || !kind.enabled) return;
     closeSpacePreview();
@@ -3123,6 +3172,8 @@ export function mountWheelView(root: HTMLElement): () => void {
 
     if (state.mode === "new") {
       void commitCreateNew(slot.item);
+    } else if (slot.item.id === OPEN_MESH_STUDIO_TOKEN) {
+      void commitOpenMeshStudio();
     } else {
       void commitFormatConversion(slot.item.id, Boolean(options.forceRaw), slot.item.groupTargets);
     }

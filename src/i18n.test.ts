@@ -82,6 +82,8 @@ describe("EN/IT i18n dictionary and formatter", () => {
   test("localizes built-in new-file kinds, disabled reasons, clipboard types, and availability messages", () => {
     expect(t("en", "wheel.tool.waveform")).toBe("Export waveform as PNG");
     expect(t("it", "wheel.tool.waveform")).toBe("Esporta la forma d'onda come PNG");
+    expect(t("en", "wheel.tool.mesh_studio")).toBe("Open in Mesh Studio");
+    expect(t("it", "wheel.tool.mesh_studio")).toBe("Apri in Mesh Studio");
     expect(t("en", "wheel.lastTarget", { fmt: "PNG" })).toBe("Last used: PNG");
     expect(t("it", "wheel.lastTarget", { fmt: "PNG" })).toBe("Usato di recente: PNG");
     expect(
