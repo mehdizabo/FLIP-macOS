@@ -497,8 +497,18 @@ enum MediaAndDocs {
         let transform = page.transform(for: box)
         let displayBox = mediaBox.applying(transform)
 
-        let width = max(1, Int((displayBox.width * scale).rounded()))
-        let height = max(1, Int((displayBox.height * scale).rounded()))
+        let pixelWidth = (displayBox.width * scale).rounded()
+        let pixelHeight = (displayBox.height * scale).rounded()
+        // Bound the bitmap before converting dimensions to Int or allocating it.
+        // Match the image engine's 40-megapixel ceiling.
+        let maxPixels: CGFloat = 40_000_000
+        guard pixelWidth.isFinite, pixelHeight.isFinite,
+              pixelWidth > 0, pixelHeight > 0,
+              pixelWidth <= maxPixels / pixelHeight else {
+            throw BridgeError.operationFailed("PDF page raster exceeds the 40-megapixel limit or has invalid dimensions")
+        }
+        let width = Int(pixelWidth)
+        let height = Int(pixelHeight)
 
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(

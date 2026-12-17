@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- **Parallel PDF to GIF.** Up to two single-page PDF chains can run in the same batch. PDF page rasterisation rejects bitmaps larger than 40 megapixels before allocating them.
 - **Batch conversions.** Run up to two independent conversions at once for supported data, geographic and SVG/DXF formats.
 - **Conversion chains.** Reach additional formats in up to three steps using available engines. FLIP publishes only the final output and keeps the original file intact.
 - **Mesh Studio job status.** A fixed status bar shows elapsed time and the final result. Cancel stops the active conversion and cleans up its backend processes.

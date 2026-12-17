@@ -10,8 +10,10 @@
 //!
 //! What is *not* safe to share is an engine that talks to a process-wide
 //! resource. The audit below is deliberately conservative: a unit only runs in
-//! parallel when its whole route is in-process Rust with no external tool, no
-//! native bridge (ImageIO/PDFKit/OCR/Vision) and no AppleScript app:
+//! parallel when its whole route is in-process Rust with no external tool and no
+//! AppleScript app, or when every hop of a multi-hop route is an explicitly
+//! audited bridge hop that runs as its own short-lived process with per-unit
+//! paths and no shared automation:
 //!
 //! | family | parallel? | why |
 //! | --- | --- | --- |
@@ -23,10 +25,13 @@
 //! | media, subtitles, transcription | no | FFmpeg/whisper external tools, one at a time by design |
 //! | pdf, pdfa, document, comic, mesh, archive | no | native bridge, Ghostscript, Pandoc, Pages/Numbers/Keynote or `unrar`/`unar` |
 //!
-//! Multi-hop planned chains are excluded too: [`run_chain`](super::route_exec::run_chain)
-//! runs its hops sequentially, and a chain is not a single engine. Batch-wide
-//! actions (COMBINE_PDF, MERGE_PDF, ANIMATE_GIF, ZIP) stay on the caller's
-//! exclusive sequential path and never share the pool.
+//! Multi-hop planned chains are excluded as a category, with one explicit
+//! exception: a chain joins the pool only when every one of its hops is listed
+//! in the per-hop audit inside [`is_parallel_safe_unit`] (today the
+//! PDF → BMP → GIF chain). Each hop still runs sequentially inside its unit;
+//! only independent units overlap. Batch-wide actions (COMBINE_PDF, MERGE_PDF,
+//! ANIMATE_GIF, ZIP) stay on the caller's exclusive sequential path and never
+//! share the pool.
 //!
 //! Concurrency is bounded by [`MAX_PARALLEL_UNITS`] (and by the machine's CPU
 //! count), never unbounded. Cancellation is the batch's single
@@ -36,7 +41,9 @@
 //! from the calling thread through [`AggregateProgress`], which never emits a
 //! percentage lower than one already emitted.
 
-use crate::core::policy::{direct_outputs, EngineCapabilities, DATA_EXTS, GEO_EXTS};
+use crate::core::policy::{
+    direct_outputs, planned_conversion_hops, EngineCapabilities, DATA_EXTS, GEO_EXTS,
+};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc;
 
@@ -57,17 +64,33 @@ pub fn default_parallelism(total: usize) -> usize {
 
 /// Whether one `(source extension, target format)` unit is audited as safe to
 /// run next to another unit. See the module table for the reasoning per family.
-pub fn is_parallel_safe_unit(ext: &str, format: &str, caps: &EngineCapabilities) -> bool {
+///
+/// A multi-hop target is judged hop by hop, never by category: `raw_mode`
+/// bypasses planned chains, so it can only be parallel when the direct audit
+/// already covers the route.
+pub fn is_parallel_safe_unit(
+    ext: &str,
+    format: &str,
+    caps: &EngineCapabilities,
+    raw_mode: bool,
+) -> bool {
     if super::image_tools::ImageTool::parse(format).is_some() || format == "WAVEFORM_PNG" {
         return false;
     }
     let source = format!("probe.{ext}");
-    if !direct_outputs(&[source.as_str()], caps)
+    if direct_outputs(&[source.as_str()], caps)
         .iter()
         .any(|target| target == format)
     {
-        return false;
+        return is_parallel_safe_direct_unit(ext, format);
     }
+    // Raw mode never runs a planned chain, so a chain audit would not describe
+    // the route that actually executes.
+    !raw_mode && is_parallel_safe_chain(ext, format, caps)
+}
+
+/// The historical per-family audit for direct `(source, target)` routes.
+fn is_parallel_safe_direct_unit(ext: &str, format: &str) -> bool {
     if DATA_EXTS.contains(&ext) {
         return matches!(
             format,
@@ -89,6 +112,50 @@ pub fn is_parallel_safe_unit(ext: &str, format: &str, caps: &EngineCapabilities)
         return matches!(format, "GPX" | "KML" | "GEOJSON");
     }
     matches!((ext, format), ("svg", "DXF") | ("dxf", "SVG"))
+}
+
+/// Whether a planned multi-hop route may share the pool: every hop must be in
+/// the explicit [`AUDITED_CHAIN_HOPS`] table. One unaudited hop keeps the whole
+/// chain sequential.
+fn is_parallel_safe_chain(ext: &str, format: &str, caps: &EngineCapabilities) -> bool {
+    // Cheap gate first: only a source that starts an audited hop can ever be
+    // admitted, so unrelated multi-hop targets never pay for a plan.
+    if !AUDITED_CHAIN_HOPS.iter().any(|(from, _)| *from == ext) {
+        return false;
+    }
+    let Some(hops) = planned_conversion_hops(ext, format, caps) else {
+        return false;
+    };
+    if hops.len() < 2 {
+        return false;
+    }
+    let mut from = ext.to_ascii_lowercase();
+    for hop in &hops {
+        if !is_audited_chain_hop(&from, hop) {
+            return false;
+        }
+        from = hop.to_ascii_lowercase();
+    }
+    true
+}
+
+/// Explicit per-hop audit for multi-hop routes. Each entry is one
+/// `(from extension, to format)` hop proven safe to run beside another unit:
+///
+/// - `pdf → BMP`: `pdf::convert` renders pages through the bridge, a fresh
+///   subprocess per call (PDFKit only, no AppleScript/Finder automation) that
+///   writes into this hop's private staging directory, then encodes BMP with the
+///   in-process Rust image crate;
+/// - `bmp → GIF`: `image::convert` encodes through the same kind of short-lived
+///   bridge subprocess (ImageIO only) with per-unit paths, falling back to the
+///   Rust image crate with a UUID-named file inside the hop staging directory.
+///
+/// Nothing else is listed: a bridge hop that is not here keeps its chain
+/// sequential, and direct units are still judged by the family table.
+const AUDITED_CHAIN_HOPS: &[(&str, &str)] = &[("pdf", "BMP"), ("bmp", "GIF")];
+
+fn is_audited_chain_hop(from_ext: &str, to_format: &str) -> bool {
+    AUDITED_CHAIN_HOPS.contains(&(from_ext, to_format))
 }
 
 /// One observable step of a unit, delivered to the caller's thread.
@@ -417,16 +484,122 @@ mod tests {
     #[test]
     fn audit_keeps_bridge_backed_routes_sequential() {
         let caps = EngineCapabilities::all();
-        assert!(is_parallel_safe_unit("csv", "JSON", &caps));
-        assert!(!is_parallel_safe_unit("csv", "PDF", &caps));
-        assert!(is_parallel_safe_unit("geojson", "KML", &caps));
-        assert!(is_parallel_safe_unit("svg", "DXF", &caps));
-        assert!(!is_parallel_safe_unit("svg", "PNG", &caps));
-        assert!(!is_parallel_safe_unit("png", "WEBP", &caps));
-        assert!(!is_parallel_safe_unit("pdf", "PNG", &caps));
-        assert!(!is_parallel_safe_unit("dxf", "PNG", &caps));
-        assert!(!is_parallel_safe_unit("dxf", "PDF", &caps));
-        assert!(!is_parallel_safe_unit("csv", "ZIP", &caps));
-        assert!(!is_parallel_safe_unit("csv", "WAVEFORM_PNG", &caps));
+        assert!(is_parallel_safe_unit("csv", "JSON", &caps, false));
+        assert!(!is_parallel_safe_unit("csv", "PDF", &caps, false));
+        assert!(is_parallel_safe_unit("geojson", "KML", &caps, false));
+        assert!(is_parallel_safe_unit("svg", "DXF", &caps, false));
+        assert!(!is_parallel_safe_unit("svg", "PNG", &caps, false));
+        assert!(!is_parallel_safe_unit("png", "WEBP", &caps, false));
+        assert!(!is_parallel_safe_unit("pdf", "PNG", &caps, false));
+        assert!(!is_parallel_safe_unit("dxf", "PNG", &caps, false));
+        assert!(!is_parallel_safe_unit("dxf", "PDF", &caps, false));
+        assert!(!is_parallel_safe_unit("csv", "ZIP", &caps, false));
+        assert!(!is_parallel_safe_unit("csv", "WAVEFORM_PNG", &caps, false));
+    }
+
+    /// Only the chain whose every hop is explicitly audited joins the pool.
+    /// A bridge hop is never admitted by category: the same BMP → ICNS hop
+    /// stays sequential, and so does the direct BMP → GIF unit.
+    #[test]
+    fn only_the_explicitly_audited_chain_reaches_the_pool() {
+        let caps = EngineCapabilities::all();
+        assert_eq!(
+            crate::core::policy::planned_conversion_hops("pdf", "GIF", &caps),
+            Some(vec!["BMP".to_string(), "GIF".to_string()]),
+            "the audited route is PDF → BMP → GIF"
+        );
+        assert!(is_parallel_safe_unit("pdf", "GIF", &caps, false));
+
+        // The audit is per hop, not per bridge: these chains share the same kind
+        // of hops but include one that is not listed.
+        assert_eq!(
+            crate::core::policy::planned_conversion_hops("pdf", "ICO", &caps),
+            Some(vec!["BMP".to_string(), "ICO".to_string()])
+        );
+        assert!(!is_parallel_safe_unit("pdf", "ICO", &caps, false));
+        assert!(!is_parallel_safe_unit("epub", "GIF", &caps, false));
+
+        // A single audited hop is not enough: direct units keep the family audit.
+        assert!(!is_parallel_safe_unit("bmp", "GIF", &caps, false));
+        assert!(!is_parallel_safe_unit("png", "GIF", &caps, false));
+
+        // Raw mode never executes the planned chain, so it must not inherit the
+        // chain audit.
+        assert!(!is_parallel_safe_unit("pdf", "GIF", &caps, true));
+    }
+
+    /// The audited chain units are the ones handed to the bounded pool, and they
+    /// really overlap there. Synchronisation (a condvar) proves the overlap; the
+    /// bounded wait only keeps a sequential implementation failing instead of
+    /// hanging the suite.
+    #[test]
+    fn audited_chain_units_share_the_bounded_pool() {
+        const BOUND: usize = 2;
+        let caps = EngineCapabilities::all();
+        let jobs = [("pdf", "GIF"), ("pdf", "GIF"), ("pdf", "PNG")];
+        let eligible: Vec<usize> = jobs
+            .iter()
+            .enumerate()
+            .filter(|(_, (ext, format))| is_parallel_safe_unit(ext, format, &caps, false))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(eligible, vec![0, 1], "only the audited chain units join");
+        assert!(
+            default_parallelism(eligible.len()) <= BOUND,
+            "the pool keeps its two-unit cap"
+        );
+
+        let state = Arc::new((
+            Mutex::new((0usize, Vec::<bool>::new())),
+            Condvar::new(),
+        ));
+        let worker_state = Arc::clone(&state);
+        let outcomes = run_ordered(
+            &eligible,
+            BOUND,
+            &AtomicBool::new(false),
+            |unit, _progress| {
+                let (lock, cv) = &*worker_state;
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut guard = lock.lock().unwrap();
+                guard.0 += 1;
+                cv.notify_all();
+                // Wait until every unit is in flight at the same time.
+                while guard.0 < BOUND && Instant::now() < deadline {
+                    let (next, timeout) = cv
+                        .wait_timeout(guard, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    guard = next;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                let paired = guard.0 >= BOUND;
+                guard.1.push(paired);
+                cv.notify_all();
+                // Hold the slot until the peer recorded its observation too, so
+                // the first unit can still see the second one in flight.
+                while guard.1.len() < BOUND && Instant::now() < deadline {
+                    let (next, timeout) = cv
+                        .wait_timeout(guard, deadline.saturating_duration_since(Instant::now()))
+                        .unwrap();
+                    guard = next;
+                    if timeout.timed_out() {
+                        break;
+                    }
+                }
+                guard.0 -= 1;
+                cv.notify_all();
+                drop(guard);
+                unit
+            },
+            |_| {},
+        );
+
+        assert_eq!(outcomes, vec![Some(0), Some(1)]);
+        assert!(
+            state.0.lock().unwrap().1.iter().all(|paired| *paired),
+            "every audited chain unit must have observed its peer running"
+        );
     }
 }

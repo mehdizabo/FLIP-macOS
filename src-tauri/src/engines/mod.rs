@@ -1289,7 +1289,7 @@ fn convert_files_inner(
     let mut parallel_units = Vec::new();
     let mut sequential_units = Vec::new();
     for (index, (source, format)) in jobs.iter().enumerate() {
-        if batch_exec::is_parallel_safe_unit(&ext_lower(source), format, &caps) {
+        if batch_exec::is_parallel_safe_unit(&ext_lower(source), format, &caps, raw_mode) {
             parallel_units.push(index);
         } else {
             sequential_units.push(index);

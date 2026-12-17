@@ -31,7 +31,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 /// The chain this Mac can actually run, picked from the real matrix:
-/// a PDF renders to a bitmap, then the bitmap becomes an animated GIF.
+/// a PDF renders to a bitmap, then the bitmap becomes a still GIF.
 const CHAIN_SOURCE: &str = "pdf";
 const CHAIN_TARGET: &str = "gif";
 
@@ -157,6 +157,24 @@ fn make_single_page_pdf(dir: &Path, stem: &str, shade: u8) -> PathBuf {
     make_page_png(&png, shade);
     let pdf = dir.join(format!("{stem}.pdf"));
     bridge::convert_pdf_from_images(&pdf, &[png], None).expect("build fixture pdf");
+    pdf
+}
+
+/// A real multi-page PDF: one bridge page per PNG, so the first hop of a
+/// page-rendering chain produces several artifacts instead of one. The page
+/// images live in their own subdirectory to keep the batch directory readable.
+fn make_multi_page_pdf(dir: &Path, stem: &str, pages: usize) -> PathBuf {
+    let pages_dir = dir.join(format!("{stem}-pages"));
+    fs::create_dir_all(&pages_dir).unwrap();
+    let images: Vec<PathBuf> = (0..pages)
+        .map(|page| {
+            let png = pages_dir.join(format!("page-{:03}.png", page + 1));
+            make_page_png(&png, (40 + page * 60) as u8);
+            png
+        })
+        .collect();
+    let pdf = dir.join(format!("{stem}.pdf"));
+    bridge::convert_pdf_from_images(&pdf, &images, None).expect("build multi-page fixture pdf");
     pdf
 }
 
@@ -321,5 +339,172 @@ fn wave_a_batch_runs_each_independent_chain_and_keeps_every_original() {
     }
 
     // Every per-source staging job cleaned up after itself.
+    assert_no_residual_staging(dir.path());
+}
+
+/// Batch failure boundary: one source's chain fails on a refused intermediate
+/// while its peers in the same batch still finish and commit.
+///
+/// A multi-page PDF renders to several artifacts at the first hop, and a chain
+/// must never guess which page to feed forward, so that unit errors out. The
+/// dispatcher is source-major and failures are per unit, not per batch: the
+/// valid sources before and after it must still produce their GIFs, the failed
+/// source must publish nothing, and every original must survive byte for byte.
+#[test]
+fn wave_a_batch_rejects_a_multi_page_intermediate_and_finishes_valid_peers() {
+    let dir = tempdir().unwrap();
+    let prefs = AppPreferences::default();
+    let caps = capabilities();
+
+    let chain = planned_conversion_hops(CHAIN_SOURCE, CHAIN_TARGET, &caps)
+        .expect("a planned chain must exist on this Mac");
+    assert!(chain.len() >= 2, "not a chain: {chain:?}");
+    // Premise: the pdf → GIF plan starts by rendering pages. Any other first
+    // hop would make a multi-page source single-artifact and this test moot.
+    assert!(
+        matches!(
+            chain[0].as_str(),
+            "BMP" | "PNG" | "JPG" | "WEBP" | "HEIC" | "TIFF"
+        ),
+        "the pdf → GIF chain must start with a page renderer: {chain:?}"
+    );
+
+    let first = make_single_page_pdf(dir.path(), "first", 30);
+    let multi = make_multi_page_pdf(dir.path(), "multi", 2);
+    let last = make_single_page_pdf(dir.path(), "last", 150);
+    let sources = vec![first, multi, last];
+    let originals: Vec<Vec<u8>> = sources.iter().map(|p| fs::read(p).unwrap()).collect();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let results = convert_files(
+        &sources,
+        &[CHAIN_TARGET.to_ascii_uppercase()],
+        &prefs,
+        &cancel,
+        None,
+    )
+    .expect("a failed unit must not abort the batch");
+
+    assert_eq!(results.len(), sources.len(), "batch results: {results:?}");
+    for (index, result) in results.iter().enumerate() {
+        assert_eq!(result.source, sources[index].to_string_lossy());
+        assert_eq!(result.format, "GIF");
+    }
+
+    // The middle source is the multi-page one: refused at its first hop, with
+    // the hop and the reason named, and nothing published.
+    let failed = &results[1];
+    let error = failed
+        .error
+        .as_deref()
+        .expect("a multi-page intermediate must be refused");
+    assert!(
+        error.contains("Route hop 1/"),
+        "error must name the hop: {error}"
+    );
+    assert!(
+        error.contains("multi-artifact intermediate"),
+        "error must name the refusal: {error}"
+    );
+    assert!(
+        failed.outputs.is_empty(),
+        "nothing may be published: {:?}",
+        failed.outputs
+    );
+
+    // Both peers finish with exactly one real GIF each, in input order.
+    for index in [0, 2] {
+        let result = &results[index];
+        assert!(
+            result.error.is_none(),
+            "source {index} failed: {:?}",
+            result.error
+        );
+        assert_eq!(
+            result.outputs.len(),
+            1,
+            "one page in, one GIF out: {:?}",
+            result.outputs
+        );
+        assert_result_header("GIF", Path::new(&result.outputs[0]));
+    }
+
+    // Exactly the peers' GIFs exist: the failed chain committed nothing.
+    let mut published: Vec<String> = fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".gif"))
+        .collect();
+    published.sort();
+    assert_eq!(published, vec!["first.gif", "last.gif"]);
+
+    // A failure never touches an input, and no staging job outlives it.
+    for (index, source) in sources.iter().enumerate() {
+        assert_eq!(
+            fs::read(source).unwrap(),
+            originals[index],
+            "{} must be untouched",
+            source.display()
+        );
+    }
+    assert_no_residual_staging(dir.path());
+}
+
+/// Batch naming boundary: an existing output is never overwritten.
+///
+/// A file already sitting at `<stem>.gif` pushes the commit onto Finder-style
+/// collision naming (`<stem> 2.gif`), for a chained target too, while a peer
+/// without a collision keeps the plain name. The pre-existing file and both
+/// originals keep their bytes.
+#[test]
+fn wave_a_batch_never_overwrites_an_existing_output() {
+    let dir = tempdir().unwrap();
+    let prefs = AppPreferences::default();
+
+    let alpha = make_single_page_pdf(dir.path(), "alpha", 30);
+    let beta = make_single_page_pdf(dir.path(), "beta", 150);
+    let originals: Vec<Vec<u8>> = [&alpha, &beta]
+        .iter()
+        .map(|p| fs::read(p).unwrap())
+        .collect();
+
+    let sentinel = dir.path().join("alpha.gif");
+    let sentinel_bytes = b"sentinel: not a real gif".to_vec();
+    fs::write(&sentinel, &sentinel_bytes).unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let results = convert_files(
+        &[alpha.clone(), beta.clone()],
+        &[CHAIN_TARGET.to_ascii_uppercase()],
+        &prefs,
+        &cancel,
+        None,
+    )
+    .expect("batch dispatch");
+
+    assert_eq!(results.len(), 2, "batch results: {results:?}");
+    for result in &results {
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.outputs.len(), 1, "{:?}", result.outputs);
+    }
+
+    let collided = PathBuf::from(&results[0].outputs[0]);
+    let plain = PathBuf::from(&results[1].outputs[0]);
+    assert_eq!(collided, dir.path().join("alpha 2.gif"));
+    assert_eq!(plain, dir.path().join("beta.gif"));
+    assert_result_header("GIF", &collided);
+    assert_result_header("GIF", &plain);
+
+    // The pre-existing file and both inputs survive untouched.
+    assert_eq!(fs::read(&sentinel).unwrap(), sentinel_bytes);
+    for (index, source) in [&alpha, &beta].iter().enumerate() {
+        assert_eq!(
+            fs::read(source).unwrap(),
+            originals[index],
+            "{} must be untouched",
+            source.display()
+        );
+    }
     assert_no_residual_staging(dir.path());
 }
