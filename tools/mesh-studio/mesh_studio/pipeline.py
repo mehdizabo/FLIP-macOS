@@ -13,13 +13,14 @@ import importlib
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Sequence
+
+from . import lifecycle
 
 VERSION = "0.1.0"
 
@@ -184,13 +185,11 @@ def subprocess_runner(command: Sequence[str], cwd: Path) -> None:
 
     argv = [str(part) for part in command]
     try:
-        process = subprocess.run(
+        process = lifecycle.run(
             argv,
-            cwd=str(cwd),
+            cwd=cwd,
             capture_output=True,
             text=True,
-            errors="replace",
-            check=False,
         )
     except OSError as exc:
         raise StageError(f"cannot start process {argv[0]}: {exc}") from exc

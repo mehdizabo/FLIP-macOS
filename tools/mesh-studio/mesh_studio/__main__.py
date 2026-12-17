@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from . import lifecycle
 from .pipeline import (
     MODES,
     QUALITY_GRIDS,
@@ -99,12 +100,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         high_detail=args.high_detail,
     )
     try:
-        manifest = Pipeline().run(
-            args.mode,
-            [Path(item) for item in args.inputs],
-            Path(args.output),
-            options,
-        )
+        with lifecycle.shutdown_guard():
+            manifest = Pipeline().run(
+                args.mode,
+                [Path(item) for item in args.inputs],
+                Path(args.output),
+                options,
+            )
     except UsageError as exc:
         print(f"mesh-studio: {exc}", file=sys.stderr)
         return 2

@@ -22,6 +22,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from . import lifecycle
+
 BINARY_ENV_VAR = "CURIOMESH_BIN"
 BINARY_NAME = "curiomesh"
 
@@ -165,7 +167,7 @@ def retopo(
             command.append("--triangulate")
 
         try:
-            completed = subprocess.run(
+            completed = lifecycle.run(
                 command,
                 capture_output=True,
                 text=True,

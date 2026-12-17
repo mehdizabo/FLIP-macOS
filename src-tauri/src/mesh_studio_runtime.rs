@@ -65,6 +65,7 @@ pub(crate) const BUNDLED_FILES: &[&str] = &[
     "mesh_studio/__init__.py",
     "mesh_studio/__main__.py",
     "mesh_studio/curio.py",
+    "mesh_studio/lifecycle.py",
     "mesh_studio/parts.py",
     "mesh_studio/pipeline.py",
     "scripts/setup_curio.sh",

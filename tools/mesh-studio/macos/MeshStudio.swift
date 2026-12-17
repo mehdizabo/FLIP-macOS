@@ -193,19 +193,42 @@ struct ConversionRequest {
 enum Phase: Equatable {
     case idle
     case running
+    case cancelling
     case success
     case failure
+    case cancelled
 
     var label: String {
         switch self {
         case .idle: return "Ready"
         case .running: return "Converting…"
+        case .cancelling: return "Cancelling…"
         case .success: return "Completed"
         case .failure: return "Error"
+        case .cancelled: return "Cancelled"
         }
     }
 
     var isRunning: Bool { self == .running }
+
+    /// A job is active, or stopping, so a new one cannot start yet.
+    var isBusy: Bool { self == .running || self == .cancelling }
+}
+
+/// Compact durations for the status surface: 42s, 3m 07s, 1h 04m.
+enum Elapsed {
+    static func short(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded(.down)))
+        if total < 60 { return "\(total)s" }
+        let minutes = total / 60
+        let remainder = total % 60
+        if minutes < 60 {
+            return remainder == 0 ? "\(minutes)m" : "\(minutes)m \(String(format: "%02d", remainder))s"
+        }
+        let hours = minutes / 60
+        let rest = minutes % 60
+        return rest == 0 ? "\(hours)h" : "\(hours)h \(String(format: "%02d", rest))m"
+    }
 }
 
 final class StudioModel: ObservableObject {
@@ -239,12 +262,38 @@ final class StudioModel: ObservableObject {
 
     // Execution
     @Published var phase: Phase = .idle
+    @Published private(set) var startedAt: Date?
+    @Published private(set) var finishedAt: Date?
     @Published var log = ""
     @Published var errorMessage: String?
 
     private var process: Process?
     private var outputPipe: Pipe?
     private var cancelled = false
+    /// Identifies the current run so late pipe callbacks cannot touch a newer one.
+    private var runID = UUID()
+    /// Allows only the final pipe drain of the run that just finished.
+    private var tailRun: UUID?
+    private var terminationObserver: NSObjectProtocol?
+
+    private static let logLimit = 20_000
+
+    init() {
+        // Normal app lifecycle: quitting the app stops the direct child process.
+        terminationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.stopForAppTermination()
+        }
+    }
+
+    deinit {
+        if let terminationObserver {
+            NotificationCenter.default.removeObserver(terminationObserver)
+        }
+    }
 
     // MARK: Derived state
 
@@ -340,7 +389,14 @@ final class StudioModel: ObservableObject {
         return errors
     }
 
-    var canRun: Bool { !phase.isRunning && validationErrors.isEmpty }
+    var canRun: Bool { !phase.isBusy && validationErrors.isEmpty }
+
+    /// Phase plus real elapsed time for the fixed status surface. No percentages.
+    func statusLine(at now: Date) -> String {
+        guard let startedAt else { return phase.label }
+        let end = finishedAt ?? now
+        return "\(phase.label) · \(Elapsed.short(end.timeIntervalSince(startedAt)))"
+    }
 
     // MARK: Actions
 
@@ -391,25 +447,42 @@ final class StudioModel: ObservableObject {
     }
 
     func resetRun() {
-        guard !phase.isRunning else { return }
+        guard !phase.isBusy else { return }
         phase = .idle
+        startedAt = nil
+        finishedAt = nil
         log = ""
         errorMessage = nil
+        // Invalidate callbacks still queued by the previous run.
+        runID = UUID()
+        tailRun = nil
     }
 
     func run() {
         guard canRun else { return }
+
+        let run = UUID()
+        runID = run
+        tailRun = nil
+        cancelled = false
+        log = ""
+        errorMessage = nil
+        startedAt = Date()
+        finishedAt = nil
+        phase = .running
+
         guard let uv = Self.findUV() else {
+            finishedAt = Date()
             phase = .failure
             errorMessage = "uv not found. Install uv or add it to your PATH."
             return
         }
-        guard let output = outputURL else { return }
-
-        cancelled = false
-        log = ""
-        errorMessage = nil
-        phase = .running
+        guard let output = outputURL else {
+            finishedAt = Date()
+            phase = .failure
+            errorMessage = "Choose the output folder and a valid name."
+            return
+        }
 
         let process = Process()
         process.executableURL = URL(fileURLWithPath: uv)
@@ -420,6 +493,7 @@ final class StudioModel: ObservableObject {
         let extraPaths = "/opt/homebrew/bin:/usr/local/bin:\(NSHomeDirectory())/.local/bin"
         environment["PATH"] = (environment["PATH"] ?? "/usr/bin:/bin") + ":" + extraPaths
         environment["PYTHONUNBUFFERED"] = "1"
+        environment["MESH_STUDIO_OWNER_PID"] = String(ProcessInfo.processInfo.processIdentifier)
         environment["MESH_STUDIO_ROOT"] = AppPaths.root
         process.environment = environment
 
@@ -431,29 +505,37 @@ final class StudioModel: ObservableObject {
             let data = handle.availableData
             guard !data.isEmpty else { return }
             let text = String(decoding: data, as: UTF8.self)
-            DispatchQueue.main.async { self?.appendLog(text) }
+            DispatchQueue.main.async { self?.appendLog(text, run: run) }
         }
 
         process.terminationHandler = { [weak self] finished in
             pipe.fileHandleForReading.readabilityHandler = nil
-            let rest = pipe.fileHandleForReading.readDataToEndOfFile()
-            if !rest.isEmpty, let text = String(data: rest, encoding: .utf8) {
-                DispatchQueue.main.async { self?.appendLog(text) }
-            }
+            // Publish the terminal state first: draining the pipe can wait on
+            // descendants that keep it open and must not hide the result.
             DispatchQueue.main.async {
-                self?.process = nil
-                self?.outputPipe = nil
-                if self?.cancelled == true {
-                    self?.phase = .idle
-                    self?.appendLog("\n■ Cancelled.\n")
+                guard let self else { return }
+                self.process = nil
+                self.outputPipe = nil
+                self.finishedAt = Date()
+                if self.cancelled {
+                    self.phase = .cancelled
+                    self.appendLog("\n■ Cancelled.\n", run: run)
                 } else if finished.terminationStatus == 0 {
-                    self?.phase = .success
-                    self?.appendLog("\n✔ Conversion completed: \(output.path)\n")
+                    self.phase = .success
+                    self.appendLog("\n✔ Conversion completed: \(output.path)\n", run: run)
                 } else {
-                    self?.phase = .failure
-                    self?.errorMessage = "mesh_studio exited with code \(finished.terminationStatus)."
-                    self?.appendLog("\n✖ Error: code \(finished.terminationStatus).\n")
+                    self.phase = .failure
+                    self.errorMessage = "mesh_studio exited with code \(finished.terminationStatus)."
+                    self.appendLog("\n✖ Error: code \(finished.terminationStatus).\n", run: run)
                 }
+                // Drop pipe callbacks still queued for this finished run.
+                self.runID = UUID()
+                self.tailRun = run
+            }
+            let rest = pipe.fileHandleForReading.readDataToEndOfFile()
+            if !rest.isEmpty {
+                let text = String(decoding: rest, as: UTF8.self)
+                DispatchQueue.main.async { self?.appendTail(text, run: run) }
             }
         }
 
@@ -462,15 +544,19 @@ final class StudioModel: ObservableObject {
             self.process = process
             self.outputPipe = pipe
         } catch {
+            pipe.fileHandleForReading.readabilityHandler = nil
+            finishedAt = Date()
             phase = .failure
             errorMessage = "Failed to start: \(error.localizedDescription)"
         }
     }
 
     func cancel() {
-        guard phase.isRunning else { return }
+        guard phase == .running, let process, process.isRunning else { return }
         cancelled = true
-        process?.terminate()
+        phase = .cancelling
+        appendLog("\n■ Cancelling…\n", run: runID)
+        process.terminate()
     }
 
     func revealOutput() {
@@ -481,11 +567,32 @@ final class StudioModel: ObservableObject {
 
     // MARK: Support
 
-    private func appendLog(_ text: String) {
+    /// Main thread only. Ignores output queued by an older or finished run.
+    private func appendLog(_ text: String, run: UUID) {
+        guard run == runID else { return }
+        appendToLog(text)
+    }
+
+    /// Last bytes drained after termination, kept apart from live callbacks.
+    private func appendTail(_ text: String, run: UUID) {
+        guard run == tailRun else { return }
+        tailRun = nil
+        appendToLog(text)
+    }
+
+    private func appendToLog(_ text: String) {
         log += text
-        if log.count > 200_000 {
-            log = String(log.suffix(200_000))
+        if log.count > Self.logLimit {
+            log = String(log.suffix(Self.logLimit))
         }
+    }
+
+    /// Quitting the app stops the direct child process. Descendants belong to
+    /// process-tree handling, not to this interface.
+    private func stopForAppTermination() {
+        guard let process, process.isRunning else { return }
+        cancelled = true
+        process.terminate()
     }
 
     private static func findUV() -> String? {
@@ -532,6 +639,7 @@ struct ContentView: View {
                 .padding(20)
             }
             Divider()
+            jobStatusBar
             footer
         }
         .frame(minWidth: 780, minHeight: 780)
@@ -549,29 +657,81 @@ struct ContentView: View {
                 Text(AppInfo.tagline).font(.subheadline).foregroundStyle(.secondary)
             }
             Spacer()
-            statusBadge
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
     }
 
+    // MARK: Job status
+
+    /// Fixed, compact surface: phase, real elapsed time and the Cancel control.
+    private var jobStatusBar: some View {
+        HStack(spacing: 8) {
+            statusBadge
+            Spacer(minLength: 12)
+            cancelControl
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 6)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+    }
+
     private var statusBadge: some View {
         HStack(spacing: 6) {
-            if model.phase.isRunning {
-                ProgressView().controlSize(.small)
-            } else {
-                Circle().fill(statusColor).frame(width: 8, height: 8)
+            Group {
+                if model.phase.isBusy {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Circle().fill(statusColor).frame(width: 7, height: 7)
+                }
             }
-            Text(model.phase.label).font(.caption.weight(.medium))
+            .frame(width: 12, height: 12)
+            statusText
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private var statusText: some View {
+        Group {
+            if model.phase.isBusy {
+                // Stable anchor: the timeline keeps ticking even when the log re-renders.
+                TimelineView(.periodic(from: model.startedAt ?? .now, by: 0.5)) { context in
+                    Text(model.statusLine(at: context.date))
+                }
+            } else {
+                Text(model.statusLine(at: Date()))
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+        .lineLimit(1)
+    }
+
+    @ViewBuilder private var cancelControl: some View {
+        switch model.phase {
+        case .running:
+            Button("Cancel") { model.cancel() }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .help("Stop the current conversion")
+        case .cancelling:
+            Text("Stopping…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        default:
+            EmptyView()
         }
     }
 
     private var statusColor: Color {
         switch model.phase {
         case .idle: return .secondary
-        case .running: return .accentColor
+        case .running, .cancelling: return .accentColor
         case .success: return .green
         case .failure: return .red
+        case .cancelled: return .orange
         }
     }
 
@@ -586,7 +746,7 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .disabled(model.phase.isRunning)
+            .disabled(model.phase.isBusy)
             Text(
                 model.mode == .images
                     ? "One photo (TripoSR) or several photos of the same object (photogrammetry)."
@@ -796,20 +956,24 @@ struct ContentView: View {
             }
             logView
             HStack(spacing: 12) {
-                statusBadge
                 Spacer()
                 Button("Reveal output") { model.revealOutput() }
                     .disabled(!model.outputExists)
-                if model.phase.isRunning {
-                    Button("Cancel") { model.cancel() }
-                }
-                Button(model.phase.isRunning ? "Running…" : "Start conversion") { model.run() }
+                Button(startButtonLabel) { model.run() }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: [.command])
                     .disabled(!model.canRun)
             }
         }
         .padding(14)
+    }
+
+    private var startButtonLabel: String {
+        switch model.phase {
+        case .running: return "Running…"
+        case .cancelling: return "Cancelling…"
+        default: return "Start conversion"
+        }
     }
 
     private var logView: some View {
@@ -831,9 +995,7 @@ struct ContentView: View {
                     .stroke(Color(nsColor: .separatorColor))
             )
             .onReceive(model.$log.dropFirst()) { _ in
-                withAnimation(.linear(duration: 0.1)) {
-                    proxy.scrollTo("log-end", anchor: .bottom)
-                }
+                proxy.scrollTo("log-end", anchor: .bottom)
             }
         }
     }
@@ -978,6 +1140,21 @@ enum SelfTest {
         check("high detail limit", Limits.rangeError(250000, highDetail: true) == nil)
         check("above high detail limit", Limits.rangeError(250001, highDetail: true) != nil)
         check("below the minimum", Limits.rangeError(23, highDetail: false) != nil)
+
+        check("cancelled phase is terminal", !Phase.cancelled.isBusy && !Phase.cancelled.isRunning)
+        check("cancelling phase is busy", Phase.cancelling.isBusy && !Phase.cancelling.isRunning)
+        check("cancelled label", Phase.cancelled.label == "Cancelled")
+        check("cancelling label", Phase.cancelling.label == "Cancelling…")
+        check("elapsed zero", Elapsed.short(0) == "0s")
+        check("elapsed seconds", Elapsed.short(59.9) == "59s")
+        check("elapsed minute", Elapsed.short(60) == "1m")
+        check("elapsed minute seconds", Elapsed.short(67) == "1m 07s")
+        check("elapsed hour", Elapsed.short(3600) == "1h")
+        check("elapsed hour minute", Elapsed.short(3900) == "1h 05m")
+
+        let idleModel = StudioModel()
+        check("initial phase", idleModel.phase == .idle)
+        check("initial status line", idleModel.statusLine(at: Date()) == "Ready")
 
         if failures.isEmpty {
             print("SELF-TEST OK (\(total) checks)")

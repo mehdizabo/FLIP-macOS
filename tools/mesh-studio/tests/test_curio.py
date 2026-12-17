@@ -198,7 +198,7 @@ class TestReduceBudget(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with mock.patch.object(curio, "binary_path", return_value=Path("/fake/curiomesh")):
-            with mock.patch.object(curio.subprocess, "run", side_effect=fake_run):
+            with mock.patch.object(curio.lifecycle, "run", side_effect=fake_run):
                 return curio.retopo(self.source, self.output, target, topology, False)
 
     def test_tri_budget_is_halved(self):
