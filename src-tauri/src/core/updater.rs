@@ -105,7 +105,8 @@ pub fn is_remote_newer(current_raw: &str, remote_tag_raw: &str) -> bool {
         None => (r_full, None),
     };
 
-    let (Some(v_cur), Some(v_rem)) = (parse_core_version(c_core), parse_core_version(r_core)) else {
+    let (Some(v_cur), Some(v_rem)) = (parse_core_version(c_core), parse_core_version(r_core))
+    else {
         return false;
     };
 
@@ -283,8 +284,8 @@ pub fn parse_github_tags_json(
     current_ver: &str,
     releases_page_base: &str,
 ) -> Result<UpdateCheckResult, String> {
-    let val: Value = serde_json::from_str(raw_json)
-        .map_err(|e| format!("Invalid GitHub tags response: {e}"))?;
+    let val: Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("Invalid GitHub tags response: {e}"))?;
     let arr = val
         .as_array()
         .ok_or_else(|| "Unexpected GitHub tags response format.".to_string())?;
@@ -299,7 +300,10 @@ pub fn parse_github_tags_json(
         .ok_or_else(|| "GitHub tag entry is missing `name`.".to_string())?
         .to_string();
 
-    let candidate_url = format!("{}/tag/{tag_name}", releases_page_base.trim_end_matches('/'));
+    let candidate_url = format!(
+        "{}/tag/{tag_name}",
+        releases_page_base.trim_end_matches('/')
+    );
     let html_url = sanitize_release_html_url(Some(&candidate_url), DEFAULT_RELEASES_PAGE_URL);
     let update_available = is_remote_newer(current_ver, &tag_name);
 
@@ -346,10 +350,7 @@ pub fn select_macos_assets(release_json: &Value) -> Result<UpdateAssets, String>
     let mut checksums_url: Option<String> = None;
 
     for asset in assets {
-        let name = asset
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
         let url = asset
             .get("browser_download_url")
             .and_then(Value::as_str)
@@ -381,9 +382,9 @@ pub fn select_macos_assets(release_json: &Value) -> Result<UpdateAssets, String>
         }
     }
 
-    let (package_name, package_url) = macos_dmg
-        .or(macos_zip)
-        .ok_or_else(|| "No macOS asset (.dmg or .zip with 'mac'/'macos'/'universal') found.".to_string())?;
+    let (package_name, package_url) = macos_dmg.or(macos_zip).ok_or_else(|| {
+        "No macOS asset (.dmg or .zip with 'mac'/'macos'/'universal') found.".to_string()
+    })?;
 
     Ok(UpdateAssets {
         package_url,
@@ -575,7 +576,12 @@ pub fn check_github_updates(repo_url: Option<&str>) -> Result<UpdateCheckResult,
     let effective_raw = repo_url
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| env_override.as_deref().map(str::trim).filter(|s| !s.is_empty()));
+        .or_else(|| {
+            env_override
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
 
     let api_url = match effective_raw {
         Some(raw) => normalize_github_releases_api_url(raw)?,
@@ -596,7 +602,9 @@ pub fn check_github_updates(repo_url: Option<&str>) -> Result<UpdateCheckResult,
             );
             Ok(parsed)
         }
-        Err((code, stderr)) if is_curl_http_404(code, &stderr) && api_url.ends_with("/releases/latest") => {
+        Err((code, stderr))
+            if is_curl_http_404(code, &stderr) && api_url.ends_with("/releases/latest") =>
+        {
             // Fallback to tags?per_page=1 if repository has tags without formal GitHub Release objects
             let tags_url = format!(
                 "{}/tags?per_page=1",
@@ -720,7 +728,10 @@ mod tests {
             DEFAULT_RELEASES_PAGE_URL
         );
         assert_eq!(
-            sanitize_release_html_url(Some("https://evil.example/payload"), DEFAULT_RELEASES_PAGE_URL),
+            sanitize_release_html_url(
+                Some("https://evil.example/payload"),
+                DEFAULT_RELEASES_PAGE_URL
+            ),
             DEFAULT_RELEASES_PAGE_URL
         );
     }
@@ -742,10 +753,7 @@ mod tests {
             parsed.html_url,
             "https://github.com/thetinyfoundry/FLIP/releases/tag/v0.5.1"
         );
-        assert_eq!(
-            parsed.published_at.as_deref(),
-            Some("2026-10-24T12:00:00Z")
-        );
+        assert_eq!(parsed.published_at.as_deref(), Some("2026-10-24T12:00:00Z"));
         assert_eq!(parsed.body, "Bug fixes and improvements.");
         assert!(parsed.update_available);
 
@@ -772,21 +780,36 @@ mod tests {
 
     #[test]
     fn curl_error_messages_are_clean_and_user_friendly() {
-        let offline = format_curl_error(Some(6), "curl: (6) Could not resolve host: api.github.com");
+        let offline =
+            format_curl_error(Some(6), "curl: (6) Could not resolve host: api.github.com");
         assert!(offline.contains("offline"));
-        let recv_drop = format_curl_error(Some(56), "curl: (56) LibreSSL SSL_read: Connection reset by peer");
+        let recv_drop = format_curl_error(
+            Some(56),
+            "curl: (56) LibreSSL SSL_read: Connection reset by peer",
+        );
         assert!(recv_drop.contains("offline"));
         let timeout = format_curl_error(Some(28), "Operation timed out after 8000 milliseconds");
         assert!(timeout.contains("timed out"));
         let rate = format_curl_error(Some(22), "The requested URL returned error: 403");
         assert!(rate.contains("rate limit"));
-        let rate_h2 = format_curl_error(Some(56), "curl: (56) The requested URL returned error: 429");
+        let rate_h2 =
+            format_curl_error(Some(56), "curl: (56) The requested URL returned error: 429");
         assert!(rate_h2.contains("rate limit"));
-        let not_found_h2 = format_curl_error(Some(56), "curl: (56) The requested URL returned error: 404");
+        let not_found_h2 =
+            format_curl_error(Some(56), "curl: (56) The requested URL returned error: 404");
         assert!(not_found_h2.contains("No published GitHub release"));
-        assert!(is_curl_http_404(Some(56), "curl: (56) The requested URL returned error: 404"));
-        assert!(is_curl_http_404(Some(22), "curl: (22) The requested URL returned error: 404"));
-        assert!(!is_curl_http_404(Some(56), "curl: (56) Connection reset by peer"));
+        assert!(is_curl_http_404(
+            Some(56),
+            "curl: (56) The requested URL returned error: 404"
+        ));
+        assert!(is_curl_http_404(
+            Some(22),
+            "curl: (22) The requested URL returned error: 404"
+        ));
+        assert!(!is_curl_http_404(
+            Some(56),
+            "curl: (56) Connection reset by peer"
+        ));
     }
 
     #[test]
@@ -883,35 +906,51 @@ mod tests {
 
     #[test]
     fn parse_sha256sums_handles_two_space_format() {
-        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  test.txt\n";
+        let content =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  test.txt\n";
         let hash = parse_sha256sums(content, "test.txt").unwrap();
-        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
     fn parse_sha256sums_handles_star_format() {
-        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *test.txt\n";
+        let content =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *test.txt\n";
         let hash = parse_sha256sums(content, "test.txt").unwrap();
-        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
     fn parse_sha256sums_case_insensitive_match() {
-        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  TEST.TXT\n";
+        let content =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  TEST.TXT\n";
         let hash = parse_sha256sums(content, "test.txt").unwrap();
-        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
     fn parse_sha256sums_ignores_comments_and_blanks() {
         let content = "# SHA256 checksums\n\nba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  app.dmg\n";
         let hash = parse_sha256sums(content, "app.dmg").unwrap();
-        assert_eq!(hash, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            hash,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
     }
 
     #[test]
     fn parse_sha256sums_errors_when_hash_not_found() {
-        let content = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  other.txt\n";
+        let content =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  other.txt\n";
         let err = parse_sha256sums(content, "notfound.txt").unwrap_err();
         assert!(err.contains("No SHA256 hash found"));
     }
@@ -972,10 +1011,17 @@ mod tests {
     fn download_asset_error_reports_clearly() {
         // Verify that download_asset errors are reported with meaningful messages
         // A missing command will fail and report a readable error
-        let result = download_asset(Path::new("/nonexistent/curl"), "http://example.com/bad.zip", Path::new("/tmp/test.bin"));
+        let result = download_asset(
+            Path::new("/nonexistent/curl"),
+            "http://example.com/bad.zip",
+            Path::new("/tmp/test.bin"),
+        );
         assert!(result.is_err(), "download should fail when curl is missing");
         let err = result.unwrap_err();
-        assert!(err.contains("Failed to invoke") || err.contains("Download failed"), "error should be clear");
+        assert!(
+            err.contains("Failed to invoke") || err.contains("Download failed"),
+            "error should be clear"
+        );
     }
 
     #[test]
@@ -1006,10 +1052,7 @@ mod tests {
         let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
         assert_ne!(computed, expected);
-        let error_msg = format!(
-            "Checksum mismatch: expected {}, got {}",
-            expected, computed
-        );
+        let error_msg = format!("Checksum mismatch: expected {}, got {}", expected, computed);
         assert!(error_msg.contains("Checksum mismatch"));
         assert!(error_msg.contains(expected));
 

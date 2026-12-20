@@ -181,6 +181,31 @@ enum StudioMode: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+/// Single-photo generator. TRELLIS is slower, experimental and mesh only;
+/// TripoSR is the default and keeps texture, upscale and mesh quality.
+enum MeshGenerator: String, CaseIterable, Identifiable, Hashable {
+    case tripo
+    case trellis
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .tripo: return "TripoSR"
+        case .trellis: return "TRELLIS"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .tripo:
+            return "Default. Texture, upscale and the mesh quality choice are available."
+        case .trellis:
+            return "Slower, experimental and mesh only: it uses its own fixed grid, without texture or upscale."
+        }
+    }
+}
+
 enum MeshQuality: String, CaseIterable, Identifiable, Hashable {
     case standard
     case twoK = "2k"
@@ -251,6 +276,15 @@ struct ConversionRequest {
     var highDetail: Bool = false
     var split: Bool = false
     var removeFragments: Bool = false
+    var generator: MeshGenerator = .tripo
+
+    /// The generator choice only applies to a single photo: several photos
+    /// always use multi-view reconstruction.
+    private var generatorApplies: Bool {
+        mode == .images && inputs.count == 1
+    }
+
+    private var usesTrellis: Bool { generatorApplies && generator == .trellis }
 
     /// Fragment removal applies to generated meshes and to OBJ cleanup.
     private var fragmentsSupported: Bool {
@@ -263,11 +297,17 @@ struct ConversionRequest {
         arguments += ["--output", output.path]
 
         if mode == .images {
-            arguments += ["--quality", quality.rawValue]
-            if let texture {
-                arguments += ["--texture", String(texture)]
-                if upscale {
-                    arguments += ["--upscale"]
+            // TRELLIS has a fixed grid and no texture stage: never send
+            // --quality, --texture or --upscale for it.
+            if usesTrellis {
+                arguments += ["--generator", MeshGenerator.trellis.rawValue]
+            } else {
+                arguments += ["--quality", quality.rawValue]
+                if let texture {
+                    arguments += ["--texture", String(texture)]
+                    if upscale {
+                        arguments += ["--upscale"]
+                    }
                 }
             }
         }
@@ -280,15 +320,18 @@ struct ConversionRequest {
             arguments += ["--remove-fragments"]
         }
 
-        if mode == .images {
-            if reduce {
-                arguments += ["--reduce"]
-                arguments += retopoArguments
-            }
-        } else {
+        if mode == .images && reduce {
+            arguments += ["--reduce"]
+        }
+        // Retopology flags go out once: always for cleanup, only with
+        // reduction for image generation.
+        if mode == .clean || reduce {
             arguments += retopoArguments
         }
 
+        // Machine-readable stage progress on stderr; the CLI ignores it
+        // gracefully when it has no per-stage signal.
+        arguments += ["--progress"]
         return arguments
     }
 
@@ -356,6 +399,169 @@ enum Elapsed {
     }
 }
 
+// MARK: - Stage progress
+
+/// One measured stage from `MESH_STUDIO_PROGRESS {"completed":0,"total":3,"stage":"Generating mesh"}`.
+/// Percentages come only from completed/total and the optional measured
+/// substeps: never interpolated inside a stage and never estimated from a clock.
+struct StageProgress: Equatable {
+    let completed: Int
+    let total: Int
+    let stage: String?
+    /// Measured substeps inside the current stage. Both stay nil when the
+    /// worker reports no finer telemetry, so the stage count is all there is.
+    let stepCompleted: Int?
+    let stepTotal: Int?
+
+    init(
+        completed: Int,
+        total: Int,
+        stage: String?,
+        stepCompleted: Int? = nil,
+        stepTotal: Int? = nil
+    ) {
+        self.completed = completed
+        self.total = total
+        self.stage = stage
+        // Steps are usable only as a pair with a positive total: anything
+        // else keeps the stage-only behavior instead of inventing a fraction.
+        if let stepTotal, stepTotal > 0, let stepCompleted {
+            self.stepTotal = stepTotal
+            self.stepCompleted = min(max(0, stepCompleted), stepTotal)
+        } else {
+            self.stepTotal = nil
+            self.stepCompleted = nil
+        }
+    }
+
+    /// Validated substep pair: both fields present with a positive total.
+    private var validSteps: (completed: Int, total: Int)? {
+        guard let stepCompleted, let stepTotal, stepTotal > 0 else { return nil }
+        return (stepCompleted, stepTotal)
+    }
+
+    /// Fraction of the current stage measured by the worker, or nil.
+    var stepFraction: Double? {
+        guard let steps = validSteps else { return nil }
+        return Double(steps.completed) / Double(steps.total)
+    }
+
+    /// Work in stage units: finished stages plus the measured fraction of the
+    /// current one. Without substep telemetry it is the plain completed count.
+    var workDone: Double {
+        Double(max(0, completed)) + (stepFraction ?? 0)
+    }
+
+    /// 0–100, clamped; nil when the stage count is unusable.
+    var percent: Int? {
+        guard total > 0 else { return nil }
+        let raw = min(100, max(0, workDone * 100 / Double(total)))
+        return Int(raw.rounded(.down))
+    }
+
+    /// "step 2 of 4" when the stage reports measured substeps, else nil.
+    var stepsLabel: String? {
+        guard let steps = validSteps else { return nil }
+        return "step \(steps.completed) of \(steps.total)"
+    }
+
+    /// True when this line really reports the last measured stage.
+    var isMeasuredEnd: Bool { total > 0 && completed >= total }
+
+    /// English phase for the dialog, or nil when the line carries no stage name.
+    var phaseLabel: String? {
+        guard let stage else { return nil }
+        let trimmed = stage.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
+/// Incremental parser for the progress lines merged into stdout+stderr.
+///
+/// Bytes arrive in arbitrary chunks, so lines are cut on "\n" and the last
+/// partial line is kept until the next chunk (or `flush`). Only lines that
+/// start with the marker are consumed: every other line (diagnostics) is
+/// returned untouched so the log keeps it. A malformed marker line is dropped
+/// without inventing progress, and `flush` drops a final unterminated fragment
+/// instead of parsing half a line.
+struct ProgressLine {
+    static let marker = "MESH_STUDIO_PROGRESS "
+
+    private var pending = ""
+
+    /// Appends a chunk; returns the diagnostics text (with marker lines removed)
+    /// and every complete progress line found.
+    mutating func consume(_ chunk: String) -> (diagnostics: String, events: [StageProgress]) {
+        pending += chunk
+        var diagnostics = ""
+        var events: [StageProgress] = []
+        // Swift strings are grapheme clusters: "\r\n" is one Character and
+        // never equals "\n", so both terminators have to be matched.
+        while let newline = pending.firstIndex(where: { $0 == "\n" || $0 == "\r\n" }) {
+            var line = String(pending[..<newline])
+            pending = String(pending[pending.index(after: newline)...])
+            if line.hasSuffix("\r") { line.removeLast() }
+            if line.hasPrefix(Self.marker) {
+                if let event = Self.parse(line) {
+                    events.append(event)
+                }
+            } else {
+                diagnostics += line + "\n"
+            }
+        }
+        return (diagnostics, events)
+    }
+
+    /// End of stream: drops any unterminated fragment, with what it yielded.
+    mutating func flush() -> (diagnostics: String, events: [StageProgress]) {
+        guard !pending.isEmpty else { return ("", []) }
+        let rest = pending
+        pending = ""
+        // A fragment without its newline is never a complete progress line;
+        // a non-marker fragment is still real output and stays in the log.
+        if rest.hasPrefix(Self.marker) {
+            return ("", [])
+        }
+        return (rest, [])
+    }
+
+    /// Parses one complete marker line; nil when malformed.
+    static func parse(_ line: String) -> StageProgress? {
+        guard line.hasPrefix(marker) else { return nil }
+        let payload = line.dropFirst(marker.count)
+        guard let data = payload.data(using: .utf8),
+              let object = try? JSONSerialization.jsonObject(with: data),
+              let fields = object as? [String: Any],
+              let total = Self.int(fields["total"]),
+              let completed = Self.int(fields["completed"]),
+              total > 0
+        else { return nil }
+        let stage = fields["stage"] as? String
+        // StageProgress.init owns the substep validation: a partial pair, a
+        // non-integer or a zero total is dropped there, so the line keeps
+        // working with the stage count alone.
+        return StageProgress(
+            completed: completed,
+            total: total,
+            stage: stage,
+            stepCompleted: Self.int(fields["step_completed"]),
+            stepTotal: Self.int(fields["step_total"])
+        )
+    }
+
+    /// JSON numbers arrive as NSNumber (also for a bool or a float): accept
+    /// only a finite whole value.
+    private static func int(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber else { return nil }
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        let double = number.doubleValue
+        guard double.isFinite, double >= 0, double.rounded() == double,
+              double <= Double(Int.max)
+        else { return nil }
+        return Int(double)
+    }
+}
+
 final class StudioModel: ObservableObject {
     // Input
     @Published var mode: StudioMode = .images {
@@ -365,7 +571,15 @@ final class StudioModel: ObservableObject {
             resetRun()
         }
     }
-    @Published var imageURLs: [URL] = []
+    @Published var imageURLs: [URL] = [] {
+        didSet {
+            // The generator choice is valid only with exactly one photo:
+            // a second photo (or clearing the list) goes back to the default.
+            if imageURLs.count != 1 && generator == .trellis {
+                generator = .tripo
+            }
+        }
+    }
     @Published var meshURL: URL? {
         didSet {
             if meshURL?.pathExtension.lowercased() != "obj" {
@@ -381,6 +595,16 @@ final class StudioModel: ObservableObject {
     @Published var intakeIsWarning = false
 
     // Options
+    @Published var generator: MeshGenerator = .tripo {
+        didSet {
+            guard generator != oldValue else { return }
+            if generator == .trellis {
+                // TRELLIS is mesh only: drop texture and upscale right away.
+                textureEnabled = false
+                upscale = false
+            }
+        }
+    }
     @Published var quality: MeshQuality = .standard
     @Published var textureEnabled = false {
         didSet { if !textureEnabled { upscale = false } }
@@ -404,6 +628,10 @@ final class StudioModel: ObservableObject {
     @Published private(set) var finishedAt: Date?
     @Published var log = ""
     @Published var errorMessage: String?
+    /// Last measured stage from the CLI progress lines, kept for the dialog.
+    @Published private(set) var progress: StageProgress?
+    /// True while the modal progress dialog owns the session.
+    @Published private(set) var progressSheetShown = false
 
     private var process: Process?
     private var outputPipe: Pipe?
@@ -412,14 +640,35 @@ final class StudioModel: ObservableObject {
     private var runID = UUID()
     /// Allows only the final pipe drain of the run that just finished.
     private var tailRun: UUID?
+    /// Per-run line parser: progress markers never leak into the log.
+    private var progressReader = ProgressLine()
+    /// Highest confirmed percentage below 100: a measured end is not a
+    /// success, so 100 is never shown for a failed, cancelled or running job.
+    private var lastConfirmedPercent: Int?
     private var terminationObserver: NSObjectProtocol?
+    private var dialogDismissWork: DispatchWorkItem?
 
     private static let logLimit = 20_000
 
-    init(initialImages: [URL] = [], initialReport: IntakeReport = IntakeReport()) {
+    init(
+        initialImages: [URL] = [],
+        initialReport: IntakeReport = IntakeReport(),
+        progressFixture: StageProgress? = nil
+    ) {
         imageURLs = initialImages
         intakeMessage = initialReport.message
         intakeIsWarning = initialReport.isWarning
+        if let progressFixture {
+            // Test-only fixture (--progress-fixture): shows the dialog with a
+            // measured stage; no process is started.
+            phase = .running
+            startedAt = Date().addingTimeInterval(-42)
+            progress = progressFixture
+            if let percent = progressFixture.percent, percent < 100 {
+                lastConfirmedPercent = percent
+            }
+            progressSheetShown = true
+        }
         // Normal app lifecycle: quitting the app stops the direct child process.
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -440,6 +689,21 @@ final class StudioModel: ObservableObject {
 
     /// In `clean` retopology is always active; in `images` it needs --reduce.
     var retopoOptionsVisible: Bool { mode == .clean || reduce }
+
+    /// The generator picker applies to exactly one photo; several photos
+    /// always use multi-view reconstruction.
+    var generatorAvailable: Bool { mode == .images && imageURLs.count == 1 }
+
+    /// TRELLIS is active: fixed grid, no texture, no upscale.
+    var trellisSelected: Bool { generatorAvailable && generator == .trellis }
+
+    var generatorHint: String {
+        if imageURLs.isEmpty { return "Add a photo to choose a generator." }
+        if imageURLs.count > 1 {
+            return "Several photos: multi-view reconstruction is used, so the generator choice does not apply."
+        }
+        return generator.summary
+    }
 
     /// The folder chosen by the user, or the one holding the first input.
     var automaticOutputParent: URL? {
@@ -510,14 +774,15 @@ final class StudioModel: ObservableObject {
             inputs: inputs,
             output: output,
             quality: quality,
-            texture: (mode == .images && textureEnabled) ? textureSize : nil,
-            upscale: textureEnabled && upscale,
+            texture: (mode == .images && textureEnabled && !trellisSelected) ? textureSize : nil,
+            upscale: textureEnabled && upscale && !trellisSelected,
             reduce: (mode == .images && reduce),
             target: usesRetopo ? targetValue : nil,
             topology: (usesRetopo && !highDetail) ? topology : nil,
             highDetail: usesRetopo && highDetail,
             split: canSplit && split,
-            removeFragments: canRemoveFragments && removeFragments
+            removeFragments: canRemoveFragments && removeFragments,
+            generator: generator
         )
     }
 
@@ -563,11 +828,63 @@ final class StudioModel: ObservableObject {
 
     var canRun: Bool { !phase.isBusy && validationErrors.isEmpty }
 
-    /// Phase plus real elapsed time for the fixed status surface. No percentages.
+    /// Phase plus real elapsed time for the fixed status surface.
     func statusLine(at now: Date) -> String {
         guard let startedAt else { return phase.label }
         let end = finishedAt ?? now
         return "\(phase.label) · \(Elapsed.short(end.timeIntervalSince(startedAt)))"
+    }
+
+    // MARK: Progress dialog state
+
+    /// Measured percentage only: 100 comes from a successful job, never from
+    /// a stage line, so a failure or cancel cannot land on 100.
+    var progressPercent: Int? {
+        if phase == .success { return 100 }
+        return lastConfirmedPercent
+    }
+
+    /// 0…1 for the bar; nil keeps it indeterminate.
+    var progressFraction: Double? {
+        guard let percent = progressPercent else { return nil }
+        return Double(percent) / 100
+    }
+
+    /// "42%" or a plain activity placeholder when nothing was measured yet.
+    var progressPercentText: String {
+        guard let percent = progressPercent else { return "Working…" }
+        return "\(percent)%"
+    }
+
+    /// "2 of 5 stages done", plus "· step 2 of 4" when the current stage
+    /// reports measured substeps. Nil before the first progress line.
+    var progressDetailText: String? {
+        guard let progress, progress.total > 0 else { return nil }
+        let stages = "\(min(max(0, progress.completed), progress.total)) of \(progress.total) stages done"
+        guard let steps = progress.stepsLabel else { return stages }
+        return stages + " · " + steps
+    }
+
+    /// English phase: the measured stage, else the app phase. A finished or
+    /// stopped run keeps "Completed", "Error" or "Cancelled" as its outcome.
+    var progressPhaseLabel: String {
+        if phase == .running {
+            return progress?.phaseLabel ?? phase.label
+        }
+        return phase.label
+    }
+
+    var progressElapsed: String? {
+        guard let startedAt else { return nil }
+        return Elapsed.short((finishedAt ?? Date()).timeIntervalSince(startedAt))
+    }
+
+    /// Closes the dialog and leaves the final result (log, Reveal output) in
+    /// the main window. Only a successful run lingers, so 100% is visible.
+    func dismissProgress() {
+        dialogDismissWork?.cancel()
+        dialogDismissWork = nil
+        progressSheetShown = false
     }
 
     // MARK: Actions
@@ -664,13 +981,18 @@ final class StudioModel: ObservableObject {
         errorMessage = nil
         intakeMessage = nil
         intakeIsWarning = false
+        progress = nil
+        lastConfirmedPercent = nil
+        dismissProgress()
+        progressReader = ProgressLine()
         // Invalidate callbacks still queued by the previous run.
         runID = UUID()
         tailRun = nil
     }
 
     func run() {
-        guard canRun else { return }
+        // One job at a time: the modal dialog also owns the session.
+        guard canRun, !progressSheetShown else { return }
 
         let run = UUID()
         runID = run
@@ -678,20 +1000,20 @@ final class StudioModel: ObservableObject {
         cancelled = false
         log = ""
         errorMessage = nil
+        progress = nil
+        lastConfirmedPercent = nil
+        progressReader = ProgressLine()
         startedAt = Date()
         finishedAt = nil
         phase = .running
+        progressSheetShown = true
 
         guard let uv = Self.findUV() else {
-            finishedAt = Date()
-            phase = .failure
-            errorMessage = "uv not found. Install uv or add it to your PATH."
+            failRun("uv not found. Install uv or add it to your PATH.")
             return
         }
         guard let output = outputURL else {
-            finishedAt = Date()
-            phase = .failure
-            errorMessage = "Choose the output folder and a valid name."
+            failRun("Choose the output folder and a valid name.")
             return
         }
 
@@ -716,7 +1038,7 @@ final class StudioModel: ObservableObject {
             let data = handle.availableData
             guard !data.isEmpty else { return }
             let text = String(decoding: data, as: UTF8.self)
-            DispatchQueue.main.async { self?.appendLog(text, run: run) }
+            DispatchQueue.main.async { self?.consumeOutput(text, run: run) }
         }
 
         process.terminationHandler = { [weak self] finished in
@@ -742,6 +1064,7 @@ final class StudioModel: ObservableObject {
                 // Drop pipe callbacks still queued for this finished run.
                 self.runID = UUID()
                 self.tailRun = run
+                self.finishDialog(success: self.phase == .success)
             }
             let rest = pipe.fileHandleForReading.readDataToEndOfFile()
             if !rest.isEmpty {
@@ -756,9 +1079,7 @@ final class StudioModel: ObservableObject {
             self.outputPipe = pipe
         } catch {
             pipe.fileHandleForReading.readabilityHandler = nil
-            finishedAt = Date()
-            phase = .failure
-            errorMessage = "Failed to start: \(error.localizedDescription)"
+            failRun("Failed to start: \(error.localizedDescription)")
         }
     }
 
@@ -778,17 +1099,78 @@ final class StudioModel: ObservableObject {
 
     // MARK: Support
 
+    /// Terminal failure outside the process pipe (missing uv, no output URL,
+    /// launch error): records the outcome and closes the dialog exactly like a
+    /// non-zero exit does from the termination handler.
+    private func failRun(_ message: String) {
+        finishedAt = Date()
+        phase = .failure
+        errorMessage = message
+        dismissProgress()
+    }
+
     /// Main thread only. Ignores output queued by an older or finished run.
     private func appendLog(_ text: String, run: UUID) {
         guard run == runID else { return }
         appendToLog(text)
     }
 
+    /// Main thread only. Feeds one chunk through the line parser: progress
+    /// markers update the dialog, every other byte keeps going to the log.
+    private func consumeOutput(_ text: String, run: UUID) {
+        guard run == runID else { return }
+        ingest(text)
+    }
+
+    /// Keeps only measured stages: a completed line is not a success, so the
+    /// dialog's 100 comes from the terminal state alone. The percentage never
+    /// moves backward, and events arriving after the run ended are ignored.
+    /// Main thread only; the self-test calls it directly.
+    func applyProgress(_ event: StageProgress) {
+        guard phase.isBusy else { return }
+        if let current = progress,
+           event.completed < current.completed || event.workDone < current.workDone {
+            return
+        }
+        progress = event
+        if let percent = event.percent, percent < 100 {
+            lastConfirmedPercent = max(lastConfirmedPercent ?? 0, percent)
+        }
+    }
+
     /// Last bytes drained after termination, kept apart from live callbacks.
+    /// The tail can end a line the live callbacks left half written.
     private func appendTail(_ text: String, run: UUID) {
         guard run == tailRun else { return }
         tailRun = nil
-        appendToLog(text)
+        ingest(text, flush: true)
+    }
+
+    /// One chunk through the per-run parser, shared by live output and the
+    /// final tail. `flush` ends the stream: an unterminated fragment is
+    /// dropped instead of parsed as half a progress line.
+    private func ingest(_ text: String, flush: Bool = false) {
+        let result = progressReader.consume(text)
+        var diagnostics = result.diagnostics
+        var events = result.events
+        if flush {
+            let flushed = progressReader.flush()
+            diagnostics += flushed.diagnostics
+            events += flushed.events
+        }
+        if !diagnostics.isEmpty { appendToLog(diagnostics) }
+        for event in events { applyProgress(event) }
+    }
+
+    /// A successful run keeps the dialog (and its 100%) until Close; a failed
+    /// or cancelled one closes by itself, leaving the result in the window.
+    private func finishDialog(success: Bool) {
+        dialogDismissWork?.cancel()
+        dialogDismissWork = nil
+        guard !success else { return }
+        let work = DispatchWorkItem { [weak self] in self?.dismissProgress() }
+        dialogDismissWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
     }
 
     private func appendToLog(_ text: String) {
@@ -840,9 +1222,20 @@ struct ContentView: View {
     @StateObject private var dropTarget = DropTarget()
 
     init() {
+        let progressFixture: StageProgress?
+        if LaunchOptions.progressFixtureSteps {
+            progressFixture = StageProgress(
+                completed: 2, total: 5, stage: "Baking texture", stepCompleted: 1, stepTotal: 4
+            )
+        } else if LaunchOptions.progressFixture {
+            progressFixture = StageProgress(completed: 2, total: 5, stage: "Baking texture")
+        } else {
+            progressFixture = nil
+        }
         _model = StateObject(wrappedValue: StudioModel(
             initialImages: LaunchOptions.openImages,
-            initialReport: LaunchOptions.openImagesReport
+            initialReport: LaunchOptions.openImagesReport,
+            progressFixture: progressFixture
         ))
     }
 
@@ -868,6 +1261,15 @@ struct ContentView: View {
             footer
         }
         .frame(minWidth: 780, minHeight: 780)
+        .sheet(
+            isPresented: Binding(
+                get: { model.progressSheetShown },
+                set: { shown in if !shown { model.dismissProgress() } }
+            ),
+            onDismiss: { model.dismissProgress() }
+        ) {
+            progressDialog
+        }
     }
 
     // MARK: Header
@@ -960,6 +1362,80 @@ struct ContentView: View {
         }
     }
 
+    // MARK: Progress dialog
+
+    /// Native modal sheet shown while a job owns the session. It shows only
+    /// measured stages: phase, percent, elapsed and the existing Cancel.
+    private var progressDialog: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: dialogIcon)
+                    .font(.system(size: 22, weight: .light))
+                    .foregroundStyle(statusColor)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.progressPhaseLabel)
+                        .font(.headline)
+                    HStack(spacing: 6) {
+                        Text(model.progressPercentText)
+                            .monospacedDigit()
+                        if let elapsed = model.progressElapsed {
+                            Text("·")
+                            Text(elapsed).monospacedDigit()
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            if let fraction = model.progressFraction {
+                ProgressView(value: fraction)
+                    .accessibilityLabel("Stage progress")
+                    .accessibilityValue(model.progressPercentText)
+            } else {
+                ProgressView()
+                    .accessibilityLabel("Working")
+            }
+            if let detail = model.progressDetailText {
+                Text(detail)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            HStack {
+                Spacer()
+                dialogControls
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+        .interactiveDismissDisabled(model.phase.isBusy)
+    }
+
+    private var dialogIcon: String {
+        switch model.phase {
+        case .success: return "checkmark.seal.fill"
+        case .failure: return "exclamationmark.octagon.fill"
+        case .cancelled: return "xmark.octagon.fill"
+        default: return "cube.transparent"
+        }
+    }
+
+    @ViewBuilder private var dialogControls: some View {
+        switch model.phase {
+        case .running:
+            Button("Cancel") { model.cancel() }
+                .keyboardShortcut(.cancelAction)
+        case .cancelling:
+            Text("Stopping…")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        default:
+            Button("Close") { model.dismissProgress() }
+                .keyboardShortcut(.defaultAction)
+        }
+    }
+
     // MARK: Sections
 
     private var modeSection: some View {
@@ -974,7 +1450,7 @@ struct ContentView: View {
             .disabled(model.phase.isBusy)
             Text(
                 model.mode == .images
-                    ? "One photo (TripoSR) or several photos of the same object (photogrammetry)."
+                    ? "One photo (TripoSR or TRELLIS) or several photos of the same object (photogrammetry)."
                     : "Clean an existing mesh. Pose selection is not supported."
             )
             .font(.caption)
@@ -1037,6 +1513,22 @@ struct ContentView: View {
             }
             Divider()
             HStack {
+                Text("Generator").frame(width: 140, alignment: .leading)
+                Picker("Generator", selection: $model.generator) {
+                    ForEach(MeshGenerator.allCases) { generator in
+                        Text(generator.label).tag(generator)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(maxWidth: 320)
+                .disabled(!model.generatorAvailable)
+            }
+            Text(model.generatorHint)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
                 Text("Mesh quality").frame(width: 140, alignment: .leading)
                 Picker("Mesh quality", selection: $model.quality) {
                     ForEach(MeshQuality.allCases) { quality in
@@ -1045,8 +1537,15 @@ struct ContentView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .disabled(model.trellisSelected)
+            }
+            if model.trellisSelected {
+                Text("TRELLIS uses its own fixed native grid: the mesh quality choice does not apply.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Toggle("Texture", isOn: $model.textureEnabled)
+                .disabled(model.trellisSelected)
             if model.textureEnabled {
                 HStack {
                     Text("Texture size").frame(width: 140, alignment: .leading)
@@ -1337,6 +1836,10 @@ enum LaunchOptions {
     static var uiCheck = false
     static var openImages: [URL] = []
     static var openImagesReport = IntakeReport()
+    /// Test-only: opens the window with the progress dialog on a fake stage.
+    static var progressFixture = false
+    /// Test-only: the same dialog, with measured substeps in the stage.
+    static var progressFixtureSteps = false
 
     struct Selection {
         var images: [URL] = []
@@ -1405,6 +1908,8 @@ let launchSelection = LaunchOptions.parse(launchArguments)
 LaunchOptions.openImages = launchSelection.images
 LaunchOptions.openImagesReport = launchSelection.report
 LaunchOptions.uiCheck = launchArguments.contains("--ui-check")
+LaunchOptions.progressFixture = launchArguments.contains("--progress-fixture")
+LaunchOptions.progressFixtureSteps = launchArguments.contains("--progress-fixture-steps")
 MeshStudioApp.main()
 
 // MARK: - Self-test (used by tests/ui_smoke.sh)
@@ -1424,7 +1929,9 @@ enum SelfTest {
 
         func checkArgs(_ name: String, _ request: ConversionRequest, _ expected: [String]) {
             let actual = request.meshStudioArguments
-            check(name, actual == expected, "expected \(expected), got \(actual)")
+            // Every request carries the progress flag; expected lists omit it.
+            let withProgress = expected + ["--progress"]
+            check(name, actual == withProgress, "expected \(withProgress), got \(actual)")
         }
 
         func decodeProviders(_ providers: [NSItemProvider]) -> [URL] {
@@ -1464,6 +1971,39 @@ enum SelfTest {
                 target: 5000, topology: .quad, highDetail: true, split: false
             ),
             ["images", imageOne.path, "--output", output.path, "--quality", "standard"]
+        )
+
+        // Generator: TRELLIS only for one photo, with no grid, texture or upscale.
+        checkArgs(
+            "trellis single photo",
+            ConversionRequest(
+                mode: .images, inputs: [imageOne], output: output,
+                quality: .fourK, texture: nil, upscale: false,
+                generator: .trellis
+            ),
+            ["images", imageOne.path, "--output", output.path, "--generator", "trellis"]
+        )
+        checkArgs(
+            "trellis never sends texture or upscale",
+            ConversionRequest(
+                mode: .images, inputs: [imageOne], output: output,
+                quality: .fourK, texture: 4096, upscale: true,
+                generator: .trellis
+            ),
+            ["images", imageOne.path, "--output", output.path, "--generator", "trellis"]
+        )
+        checkArgs(
+            "tripo is the default and omitted",
+            ConversionRequest(mode: .images, inputs: [imageOne], output: output),
+            ["images", imageOne.path, "--output", output.path, "--quality", "standard"]
+        )
+        checkArgs(
+            "trellis is not sent for several photos",
+            ConversionRequest(
+                mode: .images, inputs: [imageOne, imageTwo], output: output,
+                generator: .trellis
+            ),
+            ["images", imageOne.path, imageTwo.path, "--output", output.path, "--quality", "standard"]
         )
 
         checkArgs(
@@ -1544,6 +2084,223 @@ enum SelfTest {
         check("elapsed hour", Elapsed.short(3600) == "1h")
         check("elapsed hour minute", Elapsed.short(3900) == "1h 05m")
 
+        // Progress lines: arbitrary chunk boundaries, no fabricated values.
+        let marker = ProgressLine.marker
+        let firstLine = marker + "{\"completed\":0,\"total\":3,\"stage\":\"Generating mesh\"}\n"
+        var splitParser = ProgressLine()
+        let early = splitParser.consume(String(firstLine.prefix(10)))
+        check("progress waits for a full line", early.events.isEmpty && early.diagnostics.isEmpty)
+        let late = splitParser.consume(String(firstLine.dropFirst(10)))
+        check(
+            "progress parses across chunks",
+            late.events == [StageProgress(completed: 0, total: 3, stage: "Generating mesh")],
+            "got \(late.events)"
+        )
+        check("progress marker leaves the log", late.diagnostics.isEmpty)
+
+        // Optional substeps: measured fraction inside the current stage.
+        var stepParser = ProgressLine()
+        let stepLine = marker
+            + "{\"completed\":3,\"total\":7,\"stage\":\"Retopologizing parts\",\"step_completed\":2,\"step_total\":8}\n"
+        let stepResult = stepParser.consume(stepLine)
+        check(
+            "progress parses measured steps",
+            stepResult.events == [
+                StageProgress(
+                    completed: 3, total: 7, stage: "Retopologizing parts",
+                    stepCompleted: 2, stepTotal: 8
+                )
+            ],
+            "got \(stepResult.events)"
+        )
+        check("measured steps refine the percent", stepResult.events.first?.percent == 46)
+        check("measured steps have a label", stepResult.events.first?.stepsLabel == "step 2 of 8")
+
+        var badStepParser = ProgressLine()
+        let badSteps = marker + "{\"completed\":1,\"total\":4,\"step_completed\":3}\n"
+            + marker + "{\"completed\":1,\"total\":4,\"step_completed\":1.5,\"step_total\":3}\n"
+            + marker + "{\"completed\":1,\"total\":4,\"step_completed\":true,\"step_total\":3}\n"
+            + marker + "{\"completed\":1,\"total\":4,\"step_completed\":2,\"step_total\":0}\n"
+        let badStepResult = badStepParser.consume(badSteps)
+        check(
+            "incomplete steps keep the stage behavior",
+            badStepResult.events.count == 4 && badStepResult.events.allSatisfy { $0.stepsLabel == nil },
+            "got \(badStepResult.events)"
+        )
+        check("incomplete steps keep the stage percent", badStepResult.events.first?.percent == 25)
+
+        let mixed = "hello\n"
+            + marker + "{\"completed\":1,\"total\":3,\"stage\":\"Cleaning\"}\r\n"
+            + marker + "{\"completed\":2,\"total\":3,\"stage\":\"Retopology\"}\n"
+            + "world\n"
+        var mixedParser = ProgressLine()
+        let mixedResult = mixedParser.consume(mixed)
+        check(
+            "progress keeps stage order",
+            mixedResult.events.map(\.stage) == ["Cleaning", "Retopology"],
+            "got \(mixedResult.events.map(\.stage))"
+        )
+        check(
+            "progress percentages are measured",
+            mixedResult.events.compactMap(\.percent) == [33, 66],
+            "got \(mixedResult.events.compactMap(\.percent))"
+        )
+        check("diagnostics survive progress", mixedResult.diagnostics == "hello\nworld\n")
+
+        // CRLF can be split across two chunks: "\r" then "\n" is one line end.
+        var crlfParser = ProgressLine()
+        let crlfHead = crlfParser.consume(marker + "{\"completed\":1,\"total\":2}\r")
+        check("CRLF head waits", crlfHead.events.isEmpty)
+        let crlfTail = crlfParser.consume("\n")
+        check("CRLF split across chunks", crlfTail.events.count == 1, "got \(crlfTail.events)")
+
+        var badParser = ProgressLine()
+        let bad = marker + "not json\n"
+            + marker + "{\"completed\":0}\n"
+            + marker + "{\"completed\":1,\"total\":0}\n"
+            + marker + "{\"completed\":true,\"total\":3}\n"
+            + marker + "{\"completed\":1.5,\"total\":3}\n"
+            + "plain diagnostic\n"
+        let badResult = badParser.consume(bad)
+        check("malformed progress is ignored", badResult.events.isEmpty, "got \(badResult.events)")
+        check("diagnostics survive malformed progress", badResult.diagnostics == "plain diagnostic\n")
+
+        var plainFlush = ProgressLine()
+        _ = plainFlush.consume("tail without newline")
+        check("flush keeps a plain fragment", plainFlush.flush().diagnostics == "tail without newline")
+        var markerFlush = ProgressLine()
+        _ = markerFlush.consume(marker + "{\"completed\":1,\"total\":2}")
+        let halfLine = markerFlush.flush()
+        check(
+            "flush drops half a progress line",
+            halfLine.events.isEmpty && halfLine.diagnostics.isEmpty
+        )
+
+        // A parser is per job: copying it must not share buffered bytes.
+        var oldJob = ProgressLine()
+        _ = oldJob.consume(marker)
+        var newJob = oldJob
+        let newJobResult = newJob.consume("{\"completed\":1,\"total\":2}\n")
+        check("the new job parses its own line", newJobResult.events.count == 1)
+        let oldJobFlush = oldJob.flush()
+        check(
+            "the old job keeps its own buffer",
+            oldJobFlush.events.isEmpty && oldJobFlush.diagnostics.isEmpty
+        )
+
+        check("progress percent", StageProgress(completed: 2, total: 5, stage: nil).percent == 40)
+        check("progress percent clamps", StageProgress(completed: 7, total: 5, stage: nil).percent == 100)
+        check("progress percent needs a total", StageProgress(completed: 1, total: 0, stage: nil).percent == nil)
+        check("measured end", StageProgress(completed: 3, total: 3, stage: nil).isMeasuredEnd)
+        check("blank stage is not a phase", StageProgress(completed: 1, total: 2, stage: "  ").phaseLabel == nil)
+
+        // Measured substeps refine the percentage; they never invent progress.
+        let stepped = StageProgress(
+            completed: 2, total: 5, stage: "Baking texture", stepCompleted: 1, stepTotal: 4
+        )
+        check("step percent is fractional", stepped.percent == 45, "got \(String(describing: stepped.percent))")
+        check("step work is fractional", stepped.workDone == 2.25)
+        check("step label", stepped.stepsLabel == "step 1 of 4")
+        check(
+            "step pair is required",
+            StageProgress(completed: 2, total: 5, stage: nil, stepCompleted: 1).stepsLabel == nil
+        )
+        check(
+            "step total must be positive",
+            StageProgress(completed: 2, total: 5, stage: nil, stepCompleted: 1, stepTotal: 0).stepsLabel == nil
+        )
+        check(
+            "steps clamp to their total",
+            StageProgress(completed: 1, total: 2, stage: nil, stepCompleted: 9, stepTotal: 4).stepsLabel == "step 4 of 4"
+        )
+        check(
+            "a full last step measures the end",
+            StageProgress(completed: 4, total: 5, stage: "Publishing output", stepCompleted: 4, stepTotal: 4).percent == 100
+        )
+        check(
+            "stage-only progress is unchanged",
+            StageProgress(completed: 2, total: 5, stage: nil).workDone == 2
+        )
+
+        // Dialog state: a measured end is never shown as 100 without success.
+        let fixture = StudioModel(
+            progressFixture: StageProgress(completed: 2, total: 5, stage: "Baking texture")
+        )
+        check("fixture dialog is shown", fixture.progressSheetShown)
+        check("fixture percent is measured", fixture.progressPercent == 40)
+        check("fixture phase is the stage", fixture.progressPhaseLabel == "Baking texture")
+        check("fixture elapsed is real", fixture.progressElapsed != nil)
+        fixture.dismissProgress()
+        check("dialog dismisses", !fixture.progressSheetShown)
+        let endFixture = StudioModel(
+            progressFixture: StageProgress(completed: 5, total: 5, stage: "Post-processing")
+        )
+        check("a measured end is not 100 while running", endFixture.progressPercent == nil)
+        endFixture.phase = .failure
+        check("a failure is never 100", endFixture.progressPercent == nil)
+        check("a failure shows its outcome", endFixture.progressPhaseLabel == "Error")
+        endFixture.phase = .cancelled
+        check("a cancel is never 100", endFixture.progressPercent == nil)
+        endFixture.phase = .success
+        check("success is 100", endFixture.progressPercent == 100)
+        check("success shows its outcome", endFixture.progressPhaseLabel == "Completed")
+
+        // Substep telemetry in the dialog: measured percent and steps text.
+        let stepFixture = StudioModel(
+            progressFixture: StageProgress(
+                completed: 2, total: 5, stage: "Baking texture", stepCompleted: 1, stepTotal: 4
+            )
+        )
+        check("fixture step percent", stepFixture.progressPercent == 45)
+        check(
+            "fixture details show the steps",
+            stepFixture.progressDetailText == "2 of 5 stages done · step 1 of 4",
+            stepFixture.progressDetailText ?? "nil"
+        )
+        let stepEndFixture = StudioModel(
+            progressFixture: StageProgress(
+                completed: 4, total: 5, stage: "Publishing output", stepCompleted: 4, stepTotal: 4
+            )
+        )
+        check("a full step is not 100 while running", stepEndFixture.progressPercent == nil)
+        stepEndFixture.phase = .success
+        check("a successful step end is 100", stepEndFixture.progressPercent == 100)
+
+        // No backward movement and no late callbacks after the outcome.
+        let movingModel = StudioModel(
+            progressFixture: StageProgress(
+                completed: 2, total: 5, stage: "Baking texture", stepCompleted: 3, stepTotal: 4
+            )
+        )
+        check("moving fixture percent", movingModel.progressPercent == 55)
+        movingModel.applyProgress(StageProgress(completed: 1, total: 5, stage: "Older stage"))
+        check(
+            "progress never moves backward",
+            movingModel.progressPercent == 55 && movingModel.progress?.stage == "Baking texture",
+            "got \(movingModel.progressPercent.map(String.init) ?? "nil") \(movingModel.progress?.stage ?? "nil")"
+        )
+        movingModel.applyProgress(StageProgress(completed: 3, total: 5, stage: "Next stage"))
+        check(
+            "progress moves forward",
+            movingModel.progressPercent == 60 && movingModel.progress?.stage == "Next stage"
+        )
+        movingModel.applyProgress(
+            StageProgress(completed: 2, total: 5, stage: "Stale stage", stepCompleted: 5, stepTotal: 5)
+        )
+        check(
+            "a stale stage never replaces a newer one",
+            movingModel.progress?.stage == "Next stage",
+            movingModel.progress?.stage ?? "nil"
+        )
+        movingModel.phase = .success
+        movingModel.applyProgress(
+            StageProgress(completed: 5, total: 5, stage: "Late callback", stepCompleted: 9, stepTotal: 9)
+        )
+        check(
+            "late progress after the outcome is ignored",
+            movingModel.progressPercent == 100 && movingModel.progress?.stage == "Next stage"
+        )
+
         let idleModel = StudioModel()
         check("initial phase", idleModel.phase == .idle)
         check("initial status line", idleModel.statusLine(at: Date()) == "Ready")
@@ -1582,6 +2339,27 @@ enum SelfTest {
         check("intake shows feedback", idleModel.intakeMessage != nil && idleModel.intakeIsWarning)
         idleModel.addImageURLs([imageTwo])
         check("intake appends in order", idleModel.imageURLs == [imageOne, imageTwo], "got \(idleModel.imageURLs)")
+
+        // Generator: one photo only; leaving that state resets it safely.
+        let generatorModel = StudioModel(initialImages: [imageOne])
+        generatorModel.textureEnabled = true
+        generatorModel.upscale = true
+        generatorModel.generator = .trellis
+        check("trellis clears texture and upscale", !generatorModel.textureEnabled && !generatorModel.upscale)
+        generatorModel.textureEnabled = true
+        check(
+            "trellis request never sends texture",
+            !generatorModel.request.meshStudioArguments.contains("--texture")
+                && !generatorModel.request.meshStudioArguments.contains("--upscale")
+        )
+        generatorModel.addImageURLs([imageTwo])
+        check("a second photo resets the generator", generatorModel.generator == .tripo)
+        check("generator is disabled with several photos", !generatorModel.generatorAvailable)
+        generatorModel.removeImage(imageTwo)
+        generatorModel.generator = .trellis
+        generatorModel.clearImages()
+        check("clearing photos resets the generator", generatorModel.generator == .tripo)
+        check("generator is disabled without photos", !generatorModel.generatorAvailable)
 
         let preselected = StudioModel(
             initialImages: [imageTwo, imageOne],

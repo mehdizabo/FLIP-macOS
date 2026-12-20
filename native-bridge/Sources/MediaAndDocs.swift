@@ -2495,6 +2495,13 @@ enum MediaAndDocs {
             from: handler
         )
 
+        let width = uprightImage.width
+        let height = uprightImage.height
+        guard width > 0, height > 0, let srgb = CGColorSpace(name: CGColorSpace.sRGB) else {
+            throw BridgeError.operationFailed("Invalid image dimensions for background removal")
+        }
+
+        // Mask canopy aligned to the source extent, then rasterized once to 8-bit.
         let inputCI = CIImage(cgImage: uprightImage)
         var maskCI = CIImage(cvPixelBuffer: maskPixelBuffer)
         if maskCI.extent.size != inputCI.extent.size || maskCI.extent.origin != inputCI.extent.origin {
@@ -2506,21 +2513,65 @@ enum MediaAndDocs {
                 .transformed(by: CGAffineTransform(translationX: inputCI.extent.origin.x, y: inputCI.extent.origin.y))
         }
 
-        let transparentBg = CIImage(color: .clear).cropped(to: inputCI.extent)
-        guard let blendFilter = CIFilter(name: "CIBlendWithMask", parameters: [
-            kCIInputImageKey: inputCI,
-            kCIInputBackgroundImageKey: transparentBg,
-            kCIInputMaskImageKey: maskCI
-        ]), let outputCI = blendFilter.outputImage else {
-            throw BridgeError.operationFailed("CoreImage CIBlendWithMask failed to composite foreground")
+        let ciCtx = CIContext(options: [.workingColorSpace: srgb])
+        var maskBytes = [UInt8](repeating: 0, count: width * height * 4)
+        ciCtx.render(
+            maskCI,
+            toBitmap: &maskBytes,
+            rowBytes: width * 4,
+            bounds: inputCI.extent,
+            format: .RGBA8,
+            colorSpace: srgb
+        )
+
+        // Source pixels, premultiplied sRGB (unpremultiplied when consumed).
+        var srcBytes = [UInt8](repeating: 0, count: width * height * 4)
+        let drewSource = srcBytes.withUnsafeMutableBytes { raw -> Bool in
+            guard let ctx = CGContext(
+                data: raw.baseAddress,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: srgb,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return false }
+            ctx.draw(uprightImage, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard drewSource else {
+            throw BridgeError.operationFailed("Failed to rasterize source image for background removal")
         }
 
-        guard let srgb = CGColorSpace(name: CGColorSpace.sRGB) else {
-            throw BridgeError.operationFailed("Failed to allocate sRGB color space")
-        }
-        let ciCtx = CIContext(options: [.workingColorSpace: srgb])
-        guard let outCG = ciCtx.createCGImage(outputCI, from: inputCI.extent, format: .RGBA8, colorSpace: srgb) else {
-            throw BridgeError.operationFailed("CoreImage failed to render cutout PNG")
+        // Edge-aware alpha refinement followed by edge color decontamination.
+        let refinedAlpha = refineCutoutAlpha(
+            maskBytes: maskBytes,
+            srcBytes: srcBytes,
+            width: width,
+            height: height
+        )
+        let outBytes = decontaminateCutoutEdges(
+            alpha: refinedAlpha,
+            srcBytes: srcBytes,
+            width: width,
+            height: height
+        )
+
+        guard let provider = CGDataProvider(data: Data(outBytes) as CFData),
+              let outCG = CGImage(
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bitsPerPixel: 32,
+                bytesPerRow: width * 4,
+                space: srgb,
+                bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider,
+                decode: nil,
+                shouldInterpolate: false,
+                intent: .defaultIntent
+              ) else {
+            throw BridgeError.operationFailed("Failed to build cutout CGImage")
         }
 
         let outURL = URL(fileURLWithPath: outputPath)
@@ -2540,6 +2591,262 @@ enum MediaAndDocs {
             "height": outCG.height,
             "instances": observation.allInstances.count
         ]
+    }
+
+    // MARK: - Background removal: mask refinement + edge decontamination
+
+    /// Separable box blur using clamped borders; O(pixels) regardless of radius.
+    private static func boxBlurFloat(_ src: [Float], width: Int, height: Int, radius: Int) -> [Float] {
+        let r = max(0, radius)
+        if r == 0 { return src }
+        let win = Float(2 * r + 1)
+        var tmp = [Float](repeating: 0, count: width * height)
+        var out = [Float](repeating: 0, count: width * height)
+
+        for y in 0..<height {
+            let row = y * width
+            var sum: Float = 0
+            for x in -r...r { sum += src[row + min(max(x, 0), width - 1)] }
+            for x in 0..<width {
+                tmp[row + x] = sum / win
+                sum += src[row + min(x + r + 1, width - 1)] - src[row + max(x - r, 0)]
+            }
+        }
+        for x in 0..<width {
+            var sum: Float = 0
+            for y in -r...r { sum += tmp[min(max(y, 0), height - 1) * width + x] }
+            for y in 0..<height {
+                out[y * width + x] = sum / win
+                sum += tmp[min(y + r + 1, height - 1) * width + x] - tmp[max(y - r, 0) * width + x]
+            }
+        }
+        return out
+    }
+
+    /// Exact squared Euclidean distance transform, 1D pass (Felzenszwalb & Huttenlocher).
+    private static func edt1D(_ f: [Float]) -> [Float] {
+        let n = f.count
+        var d = [Float](repeating: 0, count: n)
+        var v = [Int](repeating: 0, count: n)
+        var z = [Float](repeating: 0, count: n + 1)
+        var k = 0
+        v[0] = 0
+        z[0] = -.infinity
+        z[1] = .infinity
+        if n > 1 {
+            for q in 1..<n {
+                var s = ((f[q] + Float(q * q)) - (f[v[k]] + Float(v[k] * v[k]))) / Float(2 * q - 2 * v[k])
+                while s <= z[k] {
+                    k -= 1
+                    s = ((f[q] + Float(q * q)) - (f[v[k]] + Float(v[k] * v[k]))) / Float(2 * q - 2 * v[k])
+                }
+                k += 1
+                v[k] = q
+                z[k] = s
+                z[k + 1] = .infinity
+            }
+        }
+        k = 0
+        for q in 0..<n {
+            while z[k + 1] < Float(q) { k += 1 }
+            d[q] = Float((q - v[k]) * (q - v[k])) + f[v[k]]
+        }
+        return d
+    }
+
+    /// Euclidean distance (in pixels) to the nearest seed pixel.
+    private static func euclideanDistance(_ seeds: [Bool], width: Int, height: Int) -> [Float] {
+        let n = width * height
+        var grid = [Float](repeating: .infinity, count: n)
+        for i in 0..<n where seeds[i] { grid[i] = 0 }
+        var row = [Float](repeating: 0, count: width)
+        for y in 0..<height {
+            for x in 0..<width { row[x] = grid[y * width + x] }
+            let d = edt1D(row)
+            for x in 0..<width { grid[y * width + x] = d[x] }
+        }
+        var col = [Float](repeating: 0, count: height)
+        for x in 0..<width {
+            for y in 0..<height { col[y] = grid[y * width + x] }
+            let d = edt1D(col)
+            for y in 0..<height { grid[y * width + x] = d[y] }
+        }
+        for i in 0..<n { grid[i] = grid[i].squareRoot() }
+        return grid
+    }
+
+    /// Narrows Vision's soft mask onto a crisp edge at the 0.5 level set while
+    /// keeping fractional alpha and thin structures (which a plain threshold
+    /// would erase).
+    private static func refineCutoutAlpha(
+        maskBytes: [UInt8],
+        srcBytes: [UInt8],
+        width: Int,
+        height: Int
+    ) -> [Float] {
+        let n = width * height
+        var mask = [Float](repeating: 0, count: n)
+        var luma = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let p = i * 4
+            mask[i] = Float(maskBytes[p]) / 255.0
+            let a = Float(srcBytes[p + 3]) / 255.0
+            if a > 0 {
+                let r = Float(srcBytes[p]) / 255.0 / a
+                let g = Float(srcBytes[p + 1]) / 255.0 / a
+                let b = Float(srcBytes[p + 2]) / 255.0 / a
+                luma[i] = 0.299 * r + 0.587 * g + 0.114 * b
+            }
+        }
+
+        // Signed distance to the silhouette boundary, rebuilt from the mask core.
+        var inside = [Bool](repeating: false, count: n)
+        var outside = [Bool](repeating: true, count: n)
+        for i in 0..<n {
+            inside[i] = mask[i] >= 0.5
+            outside[i] = !inside[i]
+        }
+        let distIn = euclideanDistance(outside, width: width, height: height)  // distance of foreground px to background
+        let distOut = euclideanDistance(inside, width: width, height: height)  // distance of background px to foreground
+
+        // Anti-aliased edge: the 0.5 isocontour sits halfway between the last
+        // foreground and first background pixel, so shrink distances by 0.5 px.
+        // A ~2 px ramp keeps fractional alpha instead of a hard binary edge.
+        let edgeWidth: Float = 2.0
+        var alpha = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let signed = inside[i] ? (distIn[i] - 0.5) : -(distOut[i] - 0.5)
+            alpha[i] = min(1, max(0, 0.5 + signed / edgeWidth))
+        }
+
+        // Only narrow ramps that are genuinely too wide: Vision's mask is already
+        // tight on clean edges but can span tens of pixels on textured ones. The
+        // mask ramp width is compared against the source image's own edge width,
+        // so legitimately soft (defocused) edges are left soft.
+        var maskGrad = [Float](repeating: 0, count: n)
+        var lumaGrad = [Float](repeating: 0, count: n)
+        if width > 2 && height > 2 {
+            for y in 1..<(height - 1) {
+                for x in 1..<(width - 1) {
+                    let i = y * width + x
+                    let mgx = mask[i + 1] - mask[i - 1]
+                    let mgy = mask[i + width] - mask[i - width]
+                    maskGrad[i] = (mgx * mgx + mgy * mgy).squareRoot()
+                    let lgx = luma[i + 1] - luma[i - 1]
+                    let lgy = luma[i + width] - luma[i - width]
+                    lumaGrad[i] = (lgx * lgx + lgy * lgy).squareRoot()
+                }
+            }
+        }
+        let maskPeak = maxFilter(maskGrad, width: width, height: height, radius: 4)
+        let lumaPeak = maxFilter(lumaGrad, width: width, height: height, radius: 4)
+        for i in 0..<n {
+            // Central difference spans 2 px, so |grad| ~= 2 / rampWidth.
+            let maskWidth = maskPeak[i] > 0.004 ? 2.0 / maskPeak[i] : 999
+            let imageWidth = lumaPeak[i] > 0.01 ? 2.0 / lumaPeak[i] : 999
+            let target = max(3.0, imageWidth)
+            let t = min(1, max(0, (maskWidth - target) / 5.0))
+            alpha[i] = (1 - t) * mask[i] + t * alpha[i]
+        }
+
+        // Thin-structure protection: where the raw mask peaks low (wires, struts,
+        // antenna-like details) keep the raw mask instead of the reconstructed edge.
+        let peak = maxFilter(mask, width: width, height: height, radius: 3)
+        for i in 0..<n {
+            let thin = min(1, max(0, (0.6 - peak[i]) / 0.4))
+            var a = max(alpha[i], mask[i] * thin)
+            if a < 0.02 { a = 0 }  // remove sub-2% haze far from the subject
+            alpha[i] = a
+        }
+        return alpha
+    }
+
+    /// Separable window maximum (thin-structure detector).
+    private static func maxFilter(_ src: [Float], width: Int, height: Int, radius: Int) -> [Float] {
+        let r = max(0, radius)
+        if r == 0 { return src }
+        var tmp = [Float](repeating: 0, count: width * height)
+        var out = [Float](repeating: 0, count: width * height)
+        for y in 0..<height {
+            let row = y * width
+            for x in 0..<width {
+                var m: Float = 0
+                for dx in -r...r { m = max(m, src[row + min(max(x + dx, 0), width - 1)]) }
+                tmp[row + x] = m
+            }
+        }
+        for x in 0..<width {
+            for y in 0..<height {
+                var m: Float = 0
+                for dy in -r...r { m = max(m, tmp[min(max(y + dy, 0), height - 1) * width + x]) }
+                out[y * width + x] = m
+            }
+        }
+        return out
+    }
+
+    /// Removes background color spilled into partially transparent edge pixels:
+    /// F = (C - (1 - a) * B) / a, with B estimated from the transparent side.
+    private static func decontaminateCutoutEdges(
+        alpha: [Float],
+        srcBytes: [UInt8],
+        width: Int,
+        height: Int
+    ) -> [UInt8] {
+        let n = width * height
+        var wR = [Float](repeating: 0, count: n)
+        var wG = wR
+        var wB = wR
+        var wW = wR
+        for i in 0..<n {
+            let p = i * 4
+            let a = alpha[i]
+            let sa = Float(srcBytes[p + 3]) / 255.0
+            let wgt = 1 - a
+            if sa > 0, wgt > 0 {
+                wR[i] = Float(srcBytes[p]) / 255.0 / sa * wgt
+                wG[i] = Float(srcBytes[p + 1]) / 255.0 / sa * wgt
+                wB[i] = Float(srcBytes[p + 2]) / 255.0 / sa * wgt
+            }
+            wW[i] = wgt
+        }
+        let blurR = boxBlurFloat(wR, width: width, height: height, radius: 24)
+        let blurG = boxBlurFloat(wG, width: width, height: height, radius: 24)
+        let blurB = boxBlurFloat(wB, width: width, height: height, radius: 24)
+        let blurW = boxBlurFloat(wW, width: width, height: height, radius: 24)
+
+        var out = [UInt8](repeating: 0, count: n * 4)
+        for i in 0..<n {
+            let a = alpha[i]
+            if a <= 0.004 { continue }
+            let p = i * 4
+            let sa = Float(srcBytes[p + 3]) / 255.0
+            if sa <= 0 { continue }
+            var r = Float(srcBytes[p]) / 255.0 / sa
+            var g = Float(srcBytes[p + 1]) / 255.0 / sa
+            var b = Float(srcBytes[p + 2]) / 255.0 / sa
+
+            if a < 0.999 && blurW[i] > 0.02 {
+                // Full unmix from a=0.4 up; below that the 1/a amplification is
+                // mostly quantization noise and the pixel is barely visible.
+                let strength = min(1, a / 0.4)
+                let br = blurR[i] / blurW[i]
+                let bg = blurG[i] / blurW[i]
+                let bb = blurB[i] / blurW[i]
+                r += strength * ((r - (1 - a) * br) / a - r)
+                g += strength * ((g - (1 - a) * bg) / a - g)
+                b += strength * ((b - (1 - a) * bb) / a - b)
+            }
+            r = min(1, max(0, r))
+            g = min(1, max(0, g))
+            b = min(1, max(0, b))
+
+            out[p] = UInt8(min(255, max(0, (r * a * 255).rounded())))
+            out[p + 1] = UInt8(min(255, max(0, (g * a * 255).rounded())))
+            out[p + 2] = UInt8(min(255, max(0, (b * a * 255).rounded())))
+            out[p + 3] = UInt8(min(255, max(0, (a * 255).rounded())))
+        }
+        return out
     }
 
     // MARK: - AVFoundation Native Media Export

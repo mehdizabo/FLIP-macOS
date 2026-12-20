@@ -4,12 +4,13 @@ use crate::core::route_planner::{
     MAX_ROUTE_HOPS,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use thiserror::Error;
 use zip::ZipArchive;
 
@@ -60,7 +61,7 @@ pub enum FormatFamily {
     Vector,
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EngineCapabilities {
     pub ffmpeg: bool,
     pub pandoc: bool,
@@ -535,6 +536,8 @@ fn engine_for_policy_edge(
 /// [`FormatCatalog`] backed by the policy's own extension tables.
 struct PolicyCatalog;
 
+static POLICY_CATALOG: PolicyCatalog = PolicyCatalog;
+
 impl FormatCatalog for PolicyCatalog {
     fn category(&self, extension: &str) -> Option<Category> {
         let ext = extension.to_ascii_lowercase();
@@ -606,15 +609,29 @@ fn policy_route_edges(caps: &EngineCapabilities) -> Vec<Edge> {
     edges
 }
 
+/// Builds the route graph once per capability set; the planner is then queried per source.
+fn planner_for(caps: &EngineCapabilities) -> Arc<RoutePlanner<'static>> {
+    static CACHE: OnceLock<
+        Mutex<HashMap<EngineCapabilities, Arc<RoutePlanner<'static>>>>,
+    > = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(planner) = guard.get(caps) {
+        return Arc::clone(planner);
+    }
+    let edges = policy_route_edges(caps);
+    let capabilities = Capabilities::from_edges(&edges);
+    let planner = Arc::new(RoutePlanner::new(&edges, &capabilities, &POLICY_CATALOG));
+    guard.insert(*caps, Arc::clone(&planner));
+    planner
+}
+
 /// Plans every route for the given sources from one shared graph.
 fn planned_routes(
     extensions: &[String],
     caps: &EngineCapabilities,
 ) -> BTreeMap<String, BTreeMap<String, Route>> {
-    let edges = policy_route_edges(caps);
-    let capabilities = Capabilities::from_edges(&edges);
-    let catalog = PolicyCatalog;
-    let planner = RoutePlanner::new(&edges, &capabilities, &catalog);
+    let planner = planner_for(caps);
     extensions
         .iter()
         .map(|ext| (ext.clone(), planner.find_routes(ext, MAX_ROUTE_HOPS)))
@@ -714,11 +731,15 @@ pub fn direct_outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) ->
     }
 
     let mut shared: Option<Vec<String>> = None;
+    let mut seen_exts: HashSet<String> = HashSet::new();
     for p in paths {
         if p.as_ref().is_dir() {
             return Vec::new();
         }
         let ext = ext_lower(p.as_ref());
+        if !seen_exts.insert(ext.clone()) {
+            continue;
+        }
         let same = canonical_format_for_ext(&ext);
         let filtered: Vec<String> = targets_for_single_ext(&ext, caps)
             .into_iter()
@@ -763,11 +784,17 @@ pub fn outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<St
     }
 
     let extensions: Vec<String> = paths.iter().map(|p| ext_lower(p.as_ref())).collect();
-    let routes = planned_routes(&extensions, caps);
+    let mut unique_extensions: Vec<String> = Vec::new();
+    for ext in extensions {
+        if !unique_extensions.contains(&ext) {
+            unique_extensions.push(ext);
+        }
+    }
+    let routes = planned_routes(&unique_extensions, caps);
 
     if paths.len() == 1 {
         let mut out = direct;
-        for token in chain_targets(&routes[&extensions[0]]) {
+        for token in chain_targets(&routes[&unique_extensions[0]]) {
             if !out.contains(&token) {
                 out.push(token);
             }
@@ -776,7 +803,7 @@ pub fn outputs<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabilities) -> Vec<St
     }
 
     let mut intersection: Option<Vec<String>> = None;
-    for ext in &extensions {
+    for ext in &unique_extensions {
         let same = canonical_format_for_ext(ext);
         let mut full: Vec<String> = targets_for_single_ext(ext, caps)
             .into_iter()

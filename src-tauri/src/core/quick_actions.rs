@@ -80,7 +80,9 @@ pub fn parse_flip_url(raw: &str) -> Result<FlipUrlAction, String> {
         .ok_or_else(|| format!("Invalid URL (missing scheme): `{raw}`"))?;
     let scheme = &without_fragment[..colon_pos];
     if !scheme.eq_ignore_ascii_case("flip") {
-        return Err(format!("Unsupported URL scheme `{scheme}` (expected `flip://`)"));
+        return Err(format!(
+            "Unsupported URL scheme `{scheme}` (expected `flip://`)"
+        ));
     }
 
     let rest = &without_fragment[colon_pos + 3..];
@@ -727,8 +729,12 @@ fn write_workflow_bundle(
 ) -> Result<PathBuf, String> {
     let bundle_dir = services_dir.join(bundle_name);
     let contents_dir = bundle_dir.join("Contents");
-    fs::create_dir_all(&contents_dir)
-        .map_err(|e| format!("Failed to create workflow directory `{}`: {e}", contents_dir.display()))?;
+    fs::create_dir_all(&contents_dir).map_err(|e| {
+        format!(
+            "Failed to create workflow directory `{}`: {e}",
+            contents_dir.display()
+        )
+    })?;
 
     let info_path = contents_dir.join("Info.plist");
     let wflow_path = contents_dir.join("document.wflow");
@@ -742,10 +748,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path
         .parent()
         .ok_or_else(|| format!("Path has no parent: {}", path.display()))?;
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp = parent.join(format!("{name}.{}.tmp", Uuid::new_v4().simple()));
     if let Err(e) = fs::write(&tmp, bytes) {
         let _ = fs::remove_file(&tmp);
@@ -760,13 +763,9 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 pub fn install_cli_symlink_in(dir: &Path, exe: &Path) -> Result<PathBuf, String> {
     if !exe.is_file() {
-        return Err(format!(
-            "FLIP executable not found at `{}`",
-            exe.display()
-        ));
+        return Err(format!("FLIP executable not found at `{}`", exe.display()));
     }
-    fs::create_dir_all(dir)
-        .map_err(|e| format!("Failed to create `{}`: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("Failed to create `{}`: {e}", dir.display()))?;
     let dest = dir.join("flip");
     if let Ok(meta) = fs::symlink_metadata(&dest) {
         if !meta.file_type().is_symlink() {
@@ -775,8 +774,12 @@ pub fn install_cli_symlink_in(dir: &Path, exe: &Path) -> Result<PathBuf, String>
                 dest.display()
             ));
         }
-        fs::remove_file(&dest)
-            .map_err(|e| format!("Failed to replace existing symlink `{}`: {e}", dest.display()))?;
+        fs::remove_file(&dest).map_err(|e| {
+            format!(
+                "Failed to replace existing symlink `{}`: {e}",
+                dest.display()
+            )
+        })?;
     }
     std::os::unix::fs::symlink(exe, &dest)
         .map_err(|e| format!("Failed to create CLI symlink `{}`: {e}", dest.display()))?;
@@ -879,12 +882,7 @@ pub fn install_quick_actions_in(
         &convert_info,
         &convert_wflow,
     )?;
-    write_workflow_bundle(
-        services_dir,
-        NEW_FILE_WORKFLOW_NAME,
-        &new_info,
-        &new_wflow,
-    )?;
+    write_workflow_bundle(services_dir, NEW_FILE_WORKFLOW_NAME, &new_info, &new_wflow)?;
 
     if let Some(cli_dir) = install_cli_dir {
         let target_exe = cli_exe.ok_or_else(|| {
@@ -944,11 +942,9 @@ fn remove_path_if_exists(path: &Path) -> Result<(), String> {
         return Ok(());
     };
     if meta.is_dir() && !meta.file_type().is_symlink() {
-        fs::remove_dir_all(path)
-            .map_err(|e| format!("Failed to remove `{}`: {e}", path.display()))
+        fs::remove_dir_all(path).map_err(|e| format!("Failed to remove `{}`: {e}", path.display()))
     } else {
-        fs::remove_file(path)
-            .map_err(|e| format!("Failed to remove `{}`: {e}", path.display()))
+        fs::remove_file(path).map_err(|e| format!("Failed to remove `{}`: {e}", path.display()))
     }
 }
 
@@ -968,7 +964,10 @@ pub fn uninstall_quick_actions_with_status_dirs(
             if let Ok(meta) = fs::symlink_metadata(&candidate) {
                 if meta.file_type().is_symlink() {
                     fs::remove_file(&candidate).map_err(|e| {
-                        format!("Failed to remove CLI symlink `{}`: {e}", candidate.display())
+                        format!(
+                            "Failed to remove CLI symlink `{}`: {e}",
+                            candidate.display()
+                        )
                     })?;
                 }
             }
@@ -1250,7 +1249,10 @@ mod tests {
         assert!(!services_dir.join(CONVERT_WORKFLOW_NAME).exists());
         assert!(!services_dir.join(NEW_FILE_WORKFLOW_NAME).exists());
         assert!(fs::symlink_metadata(bin_dir.join("flip")).is_err());
-        assert!(non_symlink_dir.join("flip").is_file(), "must never delete non-symlink binary");
+        assert!(
+            non_symlink_dir.join("flip").is_file(),
+            "must never delete non-symlink binary"
+        );
 
         // Second uninstall when already absent is a clean no-op, and status still detects external CLI links
         let ext_bin_dir = dir.path().join("homebrew_bin");

@@ -55,6 +55,29 @@ const MULTIVIEW_PACKAGES: [&str; 4] = ["numpy", "scipy", "pillow", "pycolmap"];
 /// Distributions the upscaler imports (`torch, numpy, PIL`), plus its weights.
 const UPSCALE_PACKAGES: [&str; 3] = ["torch", "numpy", "pillow"];
 
+/// Distributions the TRELLIS backend imports at runtime (`torch, numpy,
+/// trimesh, PIL`). They mirror the import check in `scripts/setup_trellis.sh`,
+/// so a virtualenv that was only created is never reported as ready.
+const TRELLIS_PACKAGES: [&str; 4] = ["torch", "numpy", "trimesh", "pillow"];
+
+/// Pinned TRELLIS checkout marker: the entry module `setup_trellis.sh` needs.
+/// The checkout lives in the virtualenv root (`trellis-mac-mps`), so its
+/// presence proves the source was fetched at the pinned revision.
+const TRELLIS_PIPELINE: &str = "trellis-mac-mps/trellis/pipelines/trellis_image_to_3d.py";
+
+/// Marker `setup_trellis.sh` should write only after every weight is
+/// prefetched. A partially downloaded cache therefore never counts as ready.
+const TRELLIS_WEIGHTS_MARKER: &str = "weights_ready";
+
+/// TRELLIS snapshot cache filled by `snapshot_download` in
+/// `setup_trellis.sh` (Hugging Face hub layout, one directory per revision).
+const TRELLIS_SNAPSHOT_DIR: &str =
+    "hf-cache/hub/models--microsoft--TRELLIS-image-large/snapshots";
+
+/// DINOv2 conditioning checkpoint saved by `torch.hub.load` during setup,
+/// for the pinned `dinov2_vitl14_reg` model.
+const TRELLIS_DINO_CHECKPOINT: &str = "torch-hub/hub/checkpoints/dinov2_vitl14_reg4_pretrain.pth";
+
 /// The installable Mesh Studio components. The serialized ids are the wire
 /// format used by the UI and match the `scripts/setup_<id>.sh` file names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,15 +87,17 @@ pub enum MeshStudioComponent {
     Curio,
     Multiview,
     Upscale,
+    Trellis,
 }
 
 impl MeshStudioComponent {
     /// Every installable component, in display order.
-    pub const ALL: [MeshStudioComponent; 4] = [
+    pub const ALL: [MeshStudioComponent; 5] = [
         MeshStudioComponent::Tripo,
         MeshStudioComponent::Curio,
         MeshStudioComponent::Multiview,
         MeshStudioComponent::Upscale,
+        MeshStudioComponent::Trellis,
     ];
 
     /// Wire id, also used in the setup script name.
@@ -82,6 +107,7 @@ impl MeshStudioComponent {
             MeshStudioComponent::Curio => "curio",
             MeshStudioComponent::Multiview => "multiview",
             MeshStudioComponent::Upscale => "upscale",
+            MeshStudioComponent::Trellis => "trellis",
         }
     }
 
@@ -92,6 +118,7 @@ impl MeshStudioComponent {
             MeshStudioComponent::Curio => "setup_curio.sh",
             MeshStudioComponent::Multiview => "setup_multiview.sh",
             MeshStudioComponent::Upscale => "setup_upscale.sh",
+            MeshStudioComponent::Trellis => "setup_trellis.sh",
         }
     }
 }
@@ -104,6 +131,7 @@ pub struct MeshStudioStatus {
     pub curio: bool,
     pub multiview: bool,
     pub upscale: bool,
+    pub trellis: bool,
     pub blender: bool,
     /// External tools absent from the GUI `PATH`, limited to [`REQUIRED_TOOLS`].
     pub missing_tools: Vec<String>,
@@ -225,6 +253,7 @@ fn collect_status(root: &Path, installing: Option<MeshStudioComponent>) -> MeshS
         curio: component_ready(root, MeshStudioComponent::Curio),
         multiview: component_ready(root, MeshStudioComponent::Multiview),
         upscale: component_ready(root, MeshStudioComponent::Upscale),
+        trellis: component_ready(root, MeshStudioComponent::Trellis),
         blender: is_executable_file(Path::new(BLENDER_EXECUTABLE)),
         missing_tools: missing_tools(gui_search_path().as_deref()),
         installing,
@@ -259,7 +288,33 @@ pub fn component_ready(root: &Path, component: MeshStudioComponent) -> bool {
                 && venv_has_packages(&upscale, &UPSCALE_PACKAGES)
                 && is_nonempty_file(&upscale.join("weights/RealESRGAN_x2plus.pth"))
         }
+        MeshStudioComponent::Trellis => {
+            let trellis = local.join("trellis");
+            is_executable_file(&trellis.join("bin/python"))
+                && venv_has_packages(&trellis, &TRELLIS_PACKAGES)
+                && is_nonempty_file(&trellis.join(TRELLIS_PIPELINE))
+                && trellis_weights_ready(&trellis)
+        }
     }
+}
+
+/// True when both weight caches `setup_trellis.sh` prefetches are present:
+/// a TRELLIS snapshot with its `pipeline.json` config, and the DINOv2
+/// conditioning checkpoint.
+fn has_trellis_weight_caches(trellis: &Path) -> bool {
+    is_nonempty_file(&trellis.join(TRELLIS_DINO_CHECKPOINT)) && {
+        let Ok(entries) = std::fs::read_dir(trellis.join(TRELLIS_SNAPSHOT_DIR)) else {
+            return false;
+        };
+        entries
+            .flatten()
+            .any(|entry| is_nonempty_file(&entry.path().join("pipeline.json")))
+    }
+}
+
+/// Require both a completed prefetch and the cache files it produced.
+fn trellis_weights_ready(trellis: &Path) -> bool {
+    is_nonempty_file(&trellis.join(TRELLIS_WEIGHTS_MARKER)) && has_trellis_weight_caches(trellis)
 }
 
 /// True when every distribution in `packages` is installed in the virtualenv
@@ -379,6 +434,9 @@ fn run_setup_script_with(
 
     let mut command = Command::new("/bin/bash");
     command.arg(&script).current_dir(root).stdin(Stdio::null());
+    if component == MeshStudioComponent::Trellis {
+        command.arg("--yes");
+    }
     configure(&mut command);
 
     let output = command.output().map_err(|error| {
@@ -554,7 +612,7 @@ mod tests {
     fn component_ids_are_lowercase_and_map_to_setup_scripts() {
         assert_eq!(
             MeshStudioComponent::ALL.map(MeshStudioComponent::id),
-            ["tripo", "curio", "multiview", "upscale"]
+            ["tripo", "curio", "multiview", "upscale", "trellis"]
         );
         for component in MeshStudioComponent::ALL {
             assert_eq!(
@@ -589,6 +647,7 @@ mod tests {
             curio: false,
             multiview: false,
             upscale: true,
+            trellis: false,
             blender: true,
             missing_tools: vec!["uv".to_string()],
             installing: Some(MeshStudioComponent::Curio),
@@ -596,10 +655,11 @@ mod tests {
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["tripo"], true);
         assert_eq!(value["curio"], false);
+        assert_eq!(value["trellis"], false);
         assert_eq!(value["blender"], true);
         assert_eq!(value["missingTools"], serde_json::json!(["uv"]));
         assert_eq!(value["installing"], "curio");
-        assert_eq!(value.as_object().unwrap().len(), 7);
+        assert_eq!(value.as_object().unwrap().len(), 8);
 
         let idle = MeshStudioStatus {
             installing: None,
@@ -641,6 +701,62 @@ mod tests {
         assert!(!component_ready(root, MeshStudioComponent::Upscale));
         write_distributions(&upscale, &UPSCALE_PACKAGES);
         assert!(component_ready(root, MeshStudioComponent::Upscale));
+
+        let trellis = root.join(".local/trellis");
+        write_executable(&trellis.join("bin/python"));
+        assert!(!component_ready(root, MeshStudioComponent::Trellis));
+        write_distributions(&trellis, &TRELLIS_PACKAGES);
+        assert!(!component_ready(root, MeshStudioComponent::Trellis));
+        // A pinned checkout without prefetched weights is not ready.
+        write_file(&trellis.join(TRELLIS_PIPELINE), "pipeline");
+        assert!(!component_ready(root, MeshStudioComponent::Trellis));
+        write_file(&trellis.join(TRELLIS_DINO_CHECKPOINT), "weights");
+        write_file(&trellis.join(TRELLIS_SNAPSHOT_DIR).join("test/pipeline.json"), "{}");
+        write_file(&trellis.join(TRELLIS_WEIGHTS_MARKER), "done");
+        assert!(component_ready(root, MeshStudioComponent::Trellis));
+    }
+
+    #[test]
+    fn trellis_requires_the_pinned_checkout_and_the_weights_marker() {
+        let root = tempdir().unwrap();
+        let trellis = root.path().join(".local/trellis");
+        write_executable(&trellis.join("bin/python"));
+        write_distributions(&trellis, &TRELLIS_PACKAGES);
+
+        // Weights prefetched but the source checkout is missing.
+        write_file(&trellis.join(TRELLIS_WEIGHTS_MARKER), "done");
+        assert!(!component_ready(root.path(), MeshStudioComponent::Trellis));
+
+        // Checkout present, but the marker is an empty file: the setup script
+        // writes it only after a successful prefetch.
+        fs::remove_file(trellis.join(TRELLIS_WEIGHTS_MARKER)).unwrap();
+        write_file(&trellis.join(TRELLIS_PIPELINE), "pipeline");
+        write_file(&trellis.join(TRELLIS_WEIGHTS_MARKER), "");
+        assert!(!component_ready(root.path(), MeshStudioComponent::Trellis));
+
+        write_file(&trellis.join(TRELLIS_DINO_CHECKPOINT), "weights");
+        write_file(&trellis.join(TRELLIS_SNAPSHOT_DIR).join("test/pipeline.json"), "{}");
+        write_file(&trellis.join(TRELLIS_WEIGHTS_MARKER), "done");
+        assert!(component_ready(root.path(), MeshStudioComponent::Trellis));
+    }
+
+    #[test]
+    fn trellis_weight_caches_require_a_completion_marker() {
+        let root = tempdir().unwrap();
+        let trellis = root.path().join(".local/trellis");
+        write_executable(&trellis.join("bin/python"));
+        write_distributions(&trellis, &TRELLIS_PACKAGES);
+        write_file(&trellis.join(TRELLIS_PIPELINE), "pipeline");
+
+        // Only the TRELLIS snapshot: the DINOv2 checkpoint is still missing.
+        let snapshot = trellis.join(TRELLIS_SNAPSHOT_DIR).join("0123abc");
+        write_file(&snapshot.join("pipeline.json"), "{}");
+        assert!(!component_ready(root.path(), MeshStudioComponent::Trellis));
+
+        write_file(&trellis.join(TRELLIS_DINO_CHECKPOINT), "weights");
+        assert!(!component_ready(root.path(), MeshStudioComponent::Trellis));
+        write_file(&trellis.join(TRELLIS_WEIGHTS_MARKER), "done");
+        assert!(component_ready(root.path(), MeshStudioComponent::Trellis));
     }
 
     #[test]

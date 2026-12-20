@@ -52,6 +52,7 @@ import {
   extLower,
 } from "../ipc";
 import { openMeshStudio } from "../meshStudioIpc";
+import { openHeroStudio } from "./HeroStudio";
 import type {
   AppPreferences,
   ConversionCompletePayload,
@@ -137,6 +138,8 @@ const TYPE_GROUP_UP_ITEM_ID = "__type-group-up__";
 export const WAVEFORM_PNG_TOKEN = "WAVEFORM_PNG";
 /** `OPEN_MESH_STUDIO`: host token for a selection Mesh Studio can open (PNG/JPG/JPEG/WEBP). */
 export const OPEN_MESH_STUDIO_TOKEN = "OPEN_MESH_STUDIO";
+/** `HERO_RETARGET`: host token for a 3D selection Hero Studio can retarget (FBX/GLB/GLTF/OBJ). */
+export const HERO_RETARGET_TOKEN = "HERO_RETARGET";
 const OUTER_ARC_RADIUS = 184;
 const OUTER_ARC_STEP_DEG = 22;
 const OUTER_ARC_INNER_R = 162;
@@ -408,6 +411,8 @@ export function mountWheelView(root: HTMLElement): () => void {
   let spacePreviewPaletteRequestId = 0;
   let spacePreviewContrastFlipped = false;
   let cropModalOpen = false;
+  /** Hero Studio's panel owns the screen while open: the wheel must not auto-dismiss. */
+  let heroStudioOpen = false;
   let cropRect = { x: 0.1, y: 0.1, width: 0.8, height: 0.8 };
   let cropPreviewDataUrl: string | null = null;
   let cropDraggingMode: "move" | "nw" | "ne" | "sw" | "se" | null = null;
@@ -744,6 +749,16 @@ export function mountWheelView(root: HTMLElement): () => void {
           enabled: true,
         };
       }
+      if (token === HERO_RETARGET_TOKEN) {
+        return {
+          id: HERO_RETARGET_TOKEN,
+          label: t(l, "wheel.tool.hero_retarget_short" as Parameters<typeof t>[1]),
+          subtitle: t(l, "wheel.tool.hero_retarget"),
+          accent: "#FF9F0A",
+          iconSvg: UI_ICONS.hero,
+          enabled: true,
+        };
+      }
       const meta = getFormatMeta(token, l);
       return {
         id: token,
@@ -762,6 +777,9 @@ export function mountWheelView(root: HTMLElement): () => void {
     }
     if ((state.toolActions ?? []).includes(OPEN_MESH_STUDIO_TOKEN)) {
       extras.push({ kind: "leaf", token: OPEN_MESH_STUDIO_TOKEN });
+    }
+    if ((state.toolActions ?? []).includes(HERO_RETARGET_TOKEN)) {
+      extras.push({ kind: "leaf", token: HERO_RETARGET_TOKEN });
     }
     const withExtras = [...entries, ...extras];
     const open = toolGroup
@@ -2976,6 +2994,29 @@ export function mountWheelView(root: HTMLElement): () => void {
   }
 
   /**
+   * Shared error presentation for tool actions (Mesh Studio, Hero Studio): hub
+   * message, shell shake and the screen-reader announcement, in one place.
+   */
+  function reportToolError(err: unknown): void {
+    if (disposed) return;
+    phase = "error";
+    lastErrorMsg = formatError(err);
+    void playWheelFeedback("error");
+    shellEl.classList.remove("is-error-shake");
+    void shellEl.offsetWidth;
+    shellEl.classList.add("is-error-shake");
+    renderHub();
+    announce(
+      formatCompletionAnnouncement({
+        ok: false,
+        errorMessage: lastErrorMsg,
+        lang: lang(),
+      }),
+      { force: true },
+    );
+  }
+
+  /**
    * Tools face: hands the selected images to Mesh Studio. Nothing is converted;
    * on success the wheel closes, on failure it shows its usual error hub.
    */
@@ -2988,22 +3029,26 @@ export function mountWheelView(root: HTMLElement): () => void {
       void playWheelFeedback("success");
       requestDismiss("open-mesh-studio");
     } catch (err) {
-      if (disposed) return;
-      phase = "error";
-      lastErrorMsg = formatError(err);
-      void playWheelFeedback("error");
-      shellEl.classList.remove("is-error-shake");
-      void shellEl.offsetWidth;
-      shellEl.classList.add("is-error-shake");
-      renderHub();
-      announce(
-        formatCompletionAnnouncement({
-          ok: false,
-          errorMessage: lastErrorMsg,
-          lang: lang(),
-        }),
-        { force: true },
-      );
+      reportToolError(err);
+    }
+  }
+
+  /**
+   * Tools face: opens the Hero Studio panel for the selected 3D files (FBX/GLB/GLTF/OBJ;
+   * OBJ is a static mesh). The panel module owns its own DOM on document.body and reports
+   * back with the `hero-studio-closed` window event; the wheel stays open and inert until then.
+   */
+  function openHeroStudioForSelection(): void {
+    if (phase !== "idle" || state.files.length === 0 || heroStudioOpen || closing) return;
+    const filesSnapshot = [...state.files];
+    heroStudioOpen = true;
+    clearAutoClose();
+    try {
+      openHeroStudio(filesSnapshot);
+      void playWheelFeedback("generic");
+    } catch (err) {
+      heroStudioOpen = false;
+      reportToolError(err);
     }
   }
 
@@ -3174,6 +3219,8 @@ export function mountWheelView(root: HTMLElement): () => void {
       void commitCreateNew(slot.item);
     } else if (slot.item.id === OPEN_MESH_STUDIO_TOKEN) {
       void commitOpenMeshStudio();
+    } else if (slot.item.id === HERO_RETARGET_TOKEN) {
+      openHeroStudioForSelection();
     } else {
       void commitFormatConversion(slot.item.id, Boolean(options.forceRaw), slot.item.groupTargets);
     }
@@ -3783,7 +3830,7 @@ export function mountWheelView(root: HTMLElement): () => void {
   outerArcLayerEl.addEventListener("click", onOuterArcClick);
 
   const onBackdropClick = (ev: MouseEvent) => {
-    if (phase !== "idle" || state.isDrag || closing) return;
+    if (phase !== "idle" || state.isDrag || closing || heroStudioOpen) return;
     const target = ev.target;
     if (
       target instanceof Element &&
@@ -3806,6 +3853,7 @@ export function mountWheelView(root: HTMLElement): () => void {
       isTauriRuntime() &&
       phase === "idle" &&
       !state.isDrag &&
+      !heroStudioOpen &&
       !closing &&
       performance.now() - openedAtMs > 180
     ) {
@@ -3814,9 +3862,23 @@ export function mountWheelView(root: HTMLElement): () => void {
   };
   window.addEventListener("blur", onWindowBlur);
 
+  // Hero Studio's panel signals its own teardown (`hero-studio-closed` from
+  // HeroStudio.close(), the only path that removes the overlay while it is
+  // open); the wheel then accepts input again.
+  const handleHeroStudioClosed = (): void => {
+    if (disposed || !heroStudioOpen) return;
+    heroStudioOpen = false;
+    const focusIdx = slots.findIndex((s) => isSlotActionable(s));
+    const active = document.activeElement;
+    if (focusIdx >= 0 && (active === null || active === document.body)) {
+      sectorGroups[focusIdx]?.focus();
+    }
+  };
+  window.addEventListener("hero-studio-closed", handleHeroStudioClosed);
+
   // Mouse wheel over any open wheel moves the selection to the next/previous sector.
   const onWheel = (ev: WheelEvent) => {
-    if (disposed || closing || cropModalOpen) return;
+    if (disposed || closing || cropModalOpen || heroStudioOpen) return;
     if (ev.ctrlKey) return; // pinch zoom, not a wheel scroll
     if (isTextEditingTarget(ev.target) || isTextEditingTarget(document.activeElement)) return;
     if (
@@ -3847,6 +3909,8 @@ export function mountWheelView(root: HTMLElement): () => void {
 
   // Keyboard Navigation
   const onKeyDown = (ev: KeyboardEvent) => {
+    // The Hero Studio panel owns the keyboard while it is open (Escape included).
+    if (heroStudioOpen) return;
     if (cropModalOpen) {
       if (ev.key === "Escape") {
         ev.preventDefault();
@@ -4149,7 +4213,7 @@ export function mountWheelView(root: HTMLElement): () => void {
         }
       }),
       events.onWheelPointerMove((payload) => {
-        if (disposed || closing || phase !== "idle" || slots.length === 0 || cropModalOpen) return;
+        if (disposed || closing || phase !== "idle" || slots.length === 0 || cropModalOpen || heroStudioOpen) return;
         const isDragging = state.isDrag || isDragHovering;
         const pt = windowLogicalToCanvasPoint(payload.localX, payload.localY);
         if (!isDragging && isHoveringControl) {
@@ -4182,7 +4246,7 @@ export function mountWheelView(root: HTMLElement): () => void {
         handleCanvasPointerMove(pt, isDragging);
       }),
       events.onWheelPointerRelease((payload) => {
-        if (disposed || closing || phase !== "idle" || conversionInFlight || cropModalOpen) return;
+        if (disposed || closing || phase !== "idle" || conversionInFlight || cropModalOpen || heroStudioOpen) return;
         if (lastReleaseHandledAt > 0 && performance.now() - lastReleaseHandledAt < 250) return;
         lastReleaseHandledAt = performance.now();
         isDragHovering = false;
@@ -4444,6 +4508,7 @@ export function mountWheelView(root: HTMLElement): () => void {
     outerArcLayerEl.removeEventListener("click", onOuterArcClick);
     stageEl.removeEventListener("click", onBackdropClick);
     window.removeEventListener("blur", onWindowBlur);
+    window.removeEventListener("hero-studio-closed", handleHeroStudioClosed);
     window.removeEventListener("wheel", onWheel);
     window.removeEventListener("keydown", onKeyDown);
     shellEl.removeEventListener("dragenter", onHtmlDragEnter);

@@ -9,6 +9,7 @@ from typing import Sequence
 
 from . import lifecycle
 from .pipeline import (
+    GENERATORS,
     MODES,
     QUALITY_GRIDS,
     TEXTURE_SIZES,
@@ -45,6 +46,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--quality",
         choices=tuple(QUALITY_GRIDS),
         help="grid resolution (images): standard, 2k, 4k",
+    )
+    parser.add_argument(
+        "--generator",
+        choices=GENERATORS,
+        default="tripo",
+        help="single-photo generator (images): tripo or trellis (default tripo)",
     )
     parser.add_argument(
         "--texture",
@@ -88,6 +95,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="raise the polygon cap and drop the topology choice",
     )
+    parser.add_argument(
+        "--progress",
+        action="store_true",
+        help=(
+            "write MESH_STUDIO_PROGRESS JSON lines to stderr "
+            "(separate from the normal output)"
+        ),
+    )
     return parser
 
 
@@ -104,6 +119,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         topology=args.topology,
         high_detail=args.high_detail,
         remove_fragments=args.remove_fragments,
+        generator=args.generator,
+        progress=args.progress,
     )
     try:
         with lifecycle.shutdown_guard():

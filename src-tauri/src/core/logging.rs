@@ -473,9 +473,21 @@ pub fn format_diagnostics_markdown(input: &DiagnosticsReportInput<'_>) -> String
         fmt_opt_path(input.tools.ffmpeg.as_deref()),
         fmt_opt_path(input.tools.ffprobe.as_deref()),
         fmt_opt_path(input.tools.pandoc.as_deref()),
-        if input.tools.pages { "Installed" } else { "Missing" },
-        if input.tools.numbers { "Installed" } else { "Missing" },
-        if input.tools.keynote { "Installed" } else { "Missing" },
+        if input.tools.pages {
+            "Installed"
+        } else {
+            "Missing"
+        },
+        if input.tools.numbers {
+            "Installed"
+        } else {
+            "Missing"
+        },
+        if input.tools.keynote {
+            "Installed"
+        } else {
+            "Missing"
+        },
         perms_section,
         input.prefs.drag_trigger,
         input.prefs.idle_shortcut,
@@ -564,8 +576,14 @@ mod tests {
             !written.contains(home.to_string_lossy().as_ref()),
             "home directory leaked: {written}"
         );
-        assert!(!written.contains("htd8qbz91714b54kc33lt3b80000gn"), "{written}");
-        assert!(written.contains("~/Documents/secret plan.docx"), "{written}");
+        assert!(
+            !written.contains("htd8qbz91714b54kc33lt3b80000gn"),
+            "{written}"
+        );
+        assert!(
+            written.contains("~/Documents/secret plan.docx"),
+            "{written}"
+        );
         assert!(written.contains("~/Desktop/taxes.pdf"), "{written}");
         // Still one valid JSON object per line with the event name intact.
         let parsed: Value = serde_json::from_str(written.trim()).unwrap();
@@ -680,8 +698,14 @@ mod tests {
         assert!(md.contains("/opt/homebrew/bin/ffmpeg"));
         assert!(md.contains("~/Applications/FLIP.app/Contents/Resources/flip-macos-bridge"));
         assert!(md.contains("~/Inbox"));
-        assert!(!md.contains("secretuser"), "redacted markdown leaked username:\n{md}");
-        assert!(!md.contains("abcxyz"), "redacted markdown leaked var folder hash:\n{md}");
+        assert!(
+            !md.contains("secretuser"),
+            "redacted markdown leaked username:\n{md}"
+        );
+        assert!(
+            !md.contains("abcxyz"),
+            "redacted markdown leaked var folder hash:\n{md}"
+        );
 
         // Encoded /private/var/folders and embedded quadruple backticks in log lines stay safe
         let sneaky = vec![r#"{"msg":"````\n/private/var/folders/99/zz11/T/x"}"#.to_string()];

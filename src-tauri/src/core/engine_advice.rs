@@ -67,7 +67,12 @@ fn media_unlocks(selected: &BTreeSet<String>) -> Vec<String> {
     unlocks
 }
 
-fn push_advice(advice: &mut Vec<EngineAdvice>, engine: &str, available: bool, unlocks: Vec<String>) {
+fn push_advice(
+    advice: &mut Vec<EngineAdvice>,
+    engine: &str,
+    available: bool,
+    unlocks: Vec<String>,
+) {
     if !available && !unlocks.is_empty() {
         advice.push(EngineAdvice {
             engine: engine.to_string(),
@@ -101,7 +106,12 @@ pub fn advice_for(selected_ext: &[String], available: &EngineAvailability) -> Ve
     } else {
         Vec::new()
     };
-    push_advice(&mut advice, "ghostscript", available.ghostscript, ghostscript_unlocks);
+    push_advice(
+        &mut advice,
+        "ghostscript",
+        available.ghostscript,
+        ghostscript_unlocks,
+    );
     push_advice(&mut advice, "whisper", available.whisper, media);
 
     advice.sort_by(|a, b| {
@@ -187,7 +197,11 @@ mod tests {
         let selected = exts(&[".TEX", "tex", " Tex ", "MKV", "mkv"]);
         assert_eq!(
             advice_for(&selected, &EngineAvailability::default()),
-            vec![expected("ffmpeg", &["mkv"]), expected("pandoc", &["tex"]), expected("whisper", &["mkv"])]
+            vec![
+                expected("ffmpeg", &["mkv"]),
+                expected("pandoc", &["tex"]),
+                expected("whisper", &["mkv"])
+            ]
         );
     }
 

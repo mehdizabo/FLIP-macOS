@@ -11,6 +11,7 @@ On Apple Silicon you need the Xcode command line tools, Git, [uv](https://docs.a
 | Feature | Setup |
 | --- | --- |
 | Single photo → dense mesh | `bash scripts/setup_tripo.sh` for TripoSR. The checkpoint takes about 1.7 GB. |
+| Single photo → TRELLIS mesh | `bash scripts/setup_trellis.sh` for TRELLIS-image-large (MIT) and DINOv2 (Apache-2.0). The script asks before downloading about 4.4 GB; `--with-rembg` adds U2Net (Apache-2.0). |
 | Cleanup or reduction | `bash scripts/setup_curio.sh` with Cargo and Rust, or set `CURIOMESH_BIN` to the absolute path of the standalone CLI. |
 | Texture | Install Blender in `/Applications/Blender.app`. Tested version: 5.2.3. |
 | Texture upscaling | `bash scripts/setup_upscale.sh` for Real-ESRGAN x2plus. |
@@ -48,14 +49,45 @@ Run the full multi-view tests in their own environment:
 .local/multiview/bin/python -m unittest discover -s tests -p test_multiview.py
 ```
 
+## TRELLIS single-photo image to 3D
+
+Run `bash scripts/setup_trellis.sh` once. It builds an isolated environment in `.local/trellis`, fetches the pinned `trellis-mac-mps` source, checks the upstream licenses, and downloads the TRELLIS (MIT) and DINOv2 (Apache-2.0) weights after confirmation. The optional `--with-rembg` flag also installs U2Net (Apache-2.0) for opaque photos.
+
+```sh
+uv run --no-project --python 3.11 python -m mesh_studio images photo.png --generator trellis --output .local/trellis-run
+```
+
+TRELLIS is geometry only: it writes an OBJ mesh without texture. `--quality`, `--texture` and `--upscale` are not supported with `--generator trellis`.
+
+Run the offline TRELLIS tests in their own environment:
+
+```sh
+.local/trellis/bin/python -m unittest discover -s tests -p test_trellis.py
+```
+
 ## Controls and limits
 
 - **Single photo:** PNG, JPEG or WebP. Prefer an isolated subject on a real transparent background (a PNG with an alpha channel). A checkerboard that is only drawn into the pixels is not transparency: the mesh will follow the squares. TripoSR estimates hidden surfaces; check the back before using the model.
+- **TRELLIS:** `--generator trellis` is available for a single photo and returns geometry only. It requires the separate setup above; without it the CLI reports that TRELLIS is not installed.
 - **Quality:** `--quality standard`, `2k` or `4k` selects an extraction grid of 256, 384 or 512. These names denote geometric detail profiles, independent of texture pixels.
 - **Texture:** omit `--texture` to export geometry only. With `--texture 2048` or `--texture 4096`, Blender transfers the dense mesh colours onto a UV atlas. `--upscale` doubles the size of this atlas. Upscaling does not recover detail that is absent from the photo.
 - **Fragment removal:** enable **Remove floating fragments** (CLI `--remove-fragments`) to filter small detached pieces before reduction, in image generation or when cleaning an OBJ. The original stays untouched; the manifest reports removals. It does not smooth connected surfaces or fill holes.
 - **Reduction:** add `--reduce` in images mode. In `clean` it is already active. Use `--target` from 24 to 15,000 and `--topology quad` or `--topology tri`. With `--high-detail` the limit rises to 250,000 and topology is forced to quad. CurioMesh may deviate from the target; for OBJ parts under 12 triangles, Mesh Studio automatically uses CurioMesh’s detail mode.
 - **Cleanup:** accepts OBJ, GLB, glTF and PLY. `clean --split` works only on OBJ and also keeps the individual files of each part. It separates components that do not share edges; it does not recognise clothing or limbs merged into the same surface. The pose is not modified. Keep the original for materials and textures.
+
+## Progress protocol
+
+`--progress` writes `MESH_STUDIO_PROGRESS <json>` lines to stderr (the normal log and the final `ok:` line stay separate). The base fields are:
+
+- `completed`, `total`: finished and planned pipeline stages. `completed == total` appears only on the final `Done` line, after the output directory has been published.
+- `stage`: the stage starting now, or a more specific label for work inside it.
+
+A backend may add fine-grained work for its current stage:
+
+- `step_completed`, `step_total`: integers scoped to that stage. They count real work units (TRELLIS sampler steps), never elapsed time, and `step_completed` never exceeds `step_total`.
+- When present, `stage` may be a step label such as `Sampling structure`.
+
+A consumer may use `step_completed / step_total` as a fraction of the current stage (for example `(completed + step_completed / step_total) / total`). It must not treat the fraction as a time estimate, and only the final `Done` line means 100%. The step fields are optional: a line without them keeps exactly the old meaning.
 
 ## Local verification
 

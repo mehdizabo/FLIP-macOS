@@ -1,0 +1,526 @@
+/*
+ * Hero Studio panel.
+ *
+ * Self-contained overlay styling that reuses FLIP's design tokens when the
+ * current route defines them (settings/batch/onboarding) and falls back to the
+ * same palette when it is mounted over the wheel. Sizing custom properties are
+ * set from HERO_STUDIO_LAYOUT in src/views/HeroStudio.ts when the panel opens.
+ */
+
+.hero-studio-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.38);
+  -webkit-backdrop-filter: blur(2px);
+  backdrop-filter: blur(2px);
+}
+
+.hero-studio-panel {
+  /* Local tokens: FLIP route tokens win, otherwise the same palette is used. */
+  --hero-surface: var(--bg-content, #f5f5f7);
+  --hero-group: var(--bg-group, #ffffff);
+  --hero-inset: var(--bg-group-inset, rgba(0, 0, 0, 0.032));
+  --hero-control: var(--bg-control, #ffffff);
+  --hero-control-hover: var(--bg-control-hover, #f7f7f9);
+  --hero-border: var(--group-border, rgba(0, 0, 0, 0.1));
+  --hero-divider: var(--row-divider, rgba(0, 0, 0, 0.065));
+  --hero-control-border: var(--control-border, rgba(0, 0, 0, 0.13));
+  --hero-text: var(--text-primary, rgba(0, 0, 0, 0.88));
+  --hero-text-secondary: var(--text-secondary, rgba(0, 0, 0, 0.58));
+  --hero-text-muted: var(--text-muted, rgba(0, 0, 0, 0.45));
+  --hero-accent: var(--accent, #007aff);
+  --hero-accent-hover: var(--accent-hover, #0068db);
+  --hero-success: var(--success, #1f8a3b);
+  --hero-danger: var(--danger, #d70015);
+  --hero-warning: var(--warning, #b86200);
+  --hero-radius: var(--radius-group, 10px);
+
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: min(var(--hero-panel-max-width, 860px), 100%);
+  min-width: min(var(--hero-panel-min-width, 480px), 100%);
+  max-height: min(var(--hero-panel-max-height, 760px), 100%);
+  min-height: min(var(--hero-panel-min-height, 420px), 100%);
+  overflow: hidden;
+  border: 1px solid var(--hero-border);
+  border-radius: 14px;
+  background: var(--hero-surface);
+  color: var(--hero-text);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+  font-size: 13px;
+}
+
+@media (prefers-color-scheme: dark) {
+  .hero-studio-panel {
+    --hero-surface: var(--bg-content, #1e1e20);
+    --hero-group: var(--bg-group, rgba(255, 255, 255, 0.048));
+    --hero-inset: var(--bg-group-inset, rgba(255, 255, 255, 0.045));
+    --hero-control: var(--bg-control, rgba(255, 255, 255, 0.08));
+    --hero-control-hover: var(--bg-control-hover, rgba(255, 255, 255, 0.12));
+    --hero-border: var(--group-border, rgba(255, 255, 255, 0.085));
+    --hero-divider: var(--row-divider, rgba(255, 255, 255, 0.07));
+    --hero-control-border: var(--control-border, rgba(255, 255, 255, 0.14));
+    --hero-text: var(--text-primary, rgba(255, 255, 255, 0.9));
+    --hero-text-secondary: var(--text-secondary, rgba(255, 255, 255, 0.62));
+    --hero-text-muted: var(--text-muted, rgba(255, 255, 255, 0.45));
+    --hero-accent: var(--accent, #0a84ff);
+    --hero-accent-hover: var(--accent-hover, #409cff);
+    --hero-success: var(--success, #30d158);
+    --hero-danger: var(--danger, #ff453a);
+    --hero-warning: var(--warning, #ff9f0a);
+  }
+}
+
+/* Shared FLIP control classes get their tokens from the route scope; the panel
+ * can open over the wheel, so it supplies the missing values locally. */
+.hero-studio-panel {
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5' fill='none' stroke='rgba(0,0,0,0.52)' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+  --focus-ring: rgba(0, 122, 255, 0.45);
+}
+
+@media (prefers-color-scheme: dark) {
+  .hero-studio-panel {
+    --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12'%3E%3Cpath d='M3.5 4.5L6 2l2.5 2.5M3.5 7.5L6 10l2.5-2.5' fill='none' stroke='rgba(255,255,255,0.62)' stroke-width='1.35' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    --focus-ring: rgba(10, 132, 255, 0.55);
+  }
+}
+
+.hero-studio-panel .btn {
+  border: 1px solid var(--hero-control-border);
+  background: var(--hero-control);
+  color: var(--hero-text);
+  box-shadow: none;
+}
+
+.hero-studio-panel .btn:hover:not(:disabled) {
+  background: var(--hero-control-hover);
+}
+
+.hero-studio-panel .btn-primary {
+  border-color: transparent;
+  background: var(--hero-accent);
+  color: #ffffff;
+}
+
+.hero-studio-panel .btn-primary:hover:not(:disabled) {
+  background: var(--hero-accent-hover);
+}
+
+.hero-studio-panel .mac-input,
+.hero-studio-panel .mac-select {
+  min-width: 0;
+  border: 1px solid var(--hero-control-border);
+  background-color: var(--hero-control);
+  color: var(--hero-text);
+  box-shadow: none;
+}
+
+.hero-studio-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--hero-divider);
+}
+
+.hero-studio-heading {
+  min-width: 0;
+}
+
+.hero-studio-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.2px;
+}
+
+.hero-studio-subtitle {
+  margin: 2px 0 0;
+  font-size: 11.5px;
+  color: var(--hero-text-muted);
+}
+
+.hero-studio-close {
+  flex-shrink: 0;
+  min-width: 24px;
+  padding: 0 6px;
+}
+
+.hero-studio-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(270px, 320px);
+  min-height: 0;
+  flex: 1;
+}
+
+.hero-studio-clips-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 14px 16px;
+  border-right: 1px solid var(--hero-divider);
+}
+
+.hero-studio-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+  overflow: auto;
+  padding: 14px 16px;
+}
+
+.hero-studio-pane-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.hero-studio-pane-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--hero-text-secondary);
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+}
+
+.hero-studio-count {
+  font-size: 11.5px;
+  color: var(--hero-text-muted);
+}
+
+.hero-studio-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+}
+
+.hero-studio-search {
+  flex: 1;
+  min-width: 0;
+}
+
+.hero-studio-clips {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  margin: 0 -6px;
+  padding: 0 6px;
+  border: 1px solid var(--hero-border);
+  border-radius: var(--hero-radius);
+  background: var(--hero-group);
+}
+
+.hero-studio-clip {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--hero-divider);
+  cursor: pointer;
+}
+
+.hero-studio-clip:last-child {
+  border-bottom: 0;
+}
+
+.hero-studio-clip:hover {
+  background: var(--hero-inset);
+}
+
+.hero-studio-clip.is-unsupported {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.hero-studio-clip input[type="checkbox"] {
+  flex-shrink: 0;
+  width: 15px;
+  height: 15px;
+  accent-color: var(--hero-accent);
+}
+
+.hero-studio-clip-copy {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 1;
+}
+
+.hero-studio-clip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.hero-studio-clip-folder {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--hero-text-muted);
+}
+
+.hero-studio-clip-badge {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--hero-inset);
+  color: var(--hero-text-secondary);
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.hero-studio-clip-warn {
+  flex-shrink: 0;
+  max-width: 130px;
+  color: var(--hero-warning);
+  font-size: 10.5px;
+  text-align: right;
+}
+
+.hero-studio-empty {
+  margin: 10px 2px 0;
+  color: var(--hero-text-muted);
+  font-size: 12px;
+}
+
+.hero-studio-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.hero-studio-field-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--hero-text-secondary);
+}
+
+.hero-studio-field .mac-select,
+.hero-studio-field .mac-input,
+.hero-studio-path-row .mac-select,
+.hero-studio-path-row .mac-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.hero-studio-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.42;
+  color: var(--hero-text-muted);
+}
+
+.hero-studio-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.hero-studio-path-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hero-studio-path-row > .mac-input,
+.hero-studio-path-row > .mac-select {
+  flex: 1;
+}
+
+.hero-studio-path-row > .btn {
+  flex-shrink: 0;
+}
+
+.hero-studio-advanced {
+  border: 1px solid var(--hero-border);
+  border-radius: var(--hero-radius);
+  background: var(--hero-group);
+  padding: 0 12px 10px;
+}
+
+.hero-studio-advanced > summary {
+  cursor: pointer;
+  padding: 9px 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--hero-text-secondary);
+  list-style: none;
+}
+
+.hero-studio-advanced > summary::-webkit-details-marker {
+  display: none;
+}
+
+.hero-studio-advanced > summary::before {
+  content: "▸";
+  display: inline-block;
+  margin-right: 6px;
+  transition: transform 120ms ease;
+}
+
+.hero-studio-advanced[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.hero-studio-advanced .hero-studio-field + .hero-studio-field,
+.hero-studio-advanced .hero-studio-number-row + .hero-studio-check {
+  margin-top: 10px;
+}
+
+.hero-studio-number-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.hero-studio-check {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--hero-text-secondary);
+}
+
+.hero-studio-check input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--hero-accent);
+}
+
+.hero-studio-presets {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hero-studio-preset-error {
+  color: var(--hero-danger);
+  font-size: 11px;
+}
+
+.hero-studio-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--hero-divider);
+  background: var(--hero-group);
+}
+
+.hero-studio-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.hero-studio-progress {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.hero-studio-progress-track {
+  flex: 1;
+  height: 6px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--hero-inset);
+}
+
+.hero-studio-progress-fill {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--hero-accent);
+  transition: width 160ms ease;
+}
+
+.hero-studio-progress-label {
+  flex-shrink: 0;
+  min-width: 110px;
+  font-size: 11px;
+  color: var(--hero-text-secondary);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.hero-studio-status {
+  min-height: 16px;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--hero-text-secondary);
+  white-space: pre-line;
+}
+
+.hero-studio-status.is-error {
+  color: var(--hero-danger);
+}
+
+.hero-studio-status.is-success {
+  color: var(--hero-success);
+}
+
+/* Focus ring, matching FLIP's native controls. */
+.hero-studio-panel .btn:focus-visible,
+.hero-studio-panel .mac-input:focus-visible,
+.hero-studio-panel .mac-select:focus-visible,
+.hero-studio-panel [data-hero-action]:focus-visible {
+  outline: 2px solid var(--focus-ring, rgba(0, 122, 255, 0.45));
+  outline-offset: 1px;
+}
+
+/*
+ * Compact layout below HERO_STUDIO_LAYOUT.compactBreakpoint (720px): the clip
+ * list and controls stack, and the panel keeps its minimum usable width.
+ */
+@media (max-width: 720px) {
+  .hero-studio-overlay {
+    padding: 12px;
+  }
+
+  .hero-studio-body {
+    grid-template-columns: minmax(0, 1fr);
+    overflow: auto;
+  }
+
+  .hero-studio-clips-pane {
+    border-right: 0;
+    border-bottom: 1px solid var(--hero-divider);
+    max-height: 260px;
+  }
+
+  .hero-studio-controls {
+    overflow: visible;
+  }
+
+  .hero-studio-number-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-studio-progress-fill,
+  .hero-studio-advanced > summary::before {
+    transition: none;
+  }
+}

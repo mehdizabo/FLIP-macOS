@@ -496,6 +496,10 @@ fn stress_20_plus_10_staging_cleanup_policy_latency_and_cli_startup_perf() {
     ];
     let single_pdf = vec![PathBuf::from("deck.pdf")];
 
+    // The route graph is built once per capability set; warm both sets before measuring steady state.
+    let _ = outputs(&single_pdf, &caps_all);
+    let _ = outputs(&max_batch, &caps_native);
+
     let single_start = Instant::now();
     let pdf_targets = outputs(&single_pdf, &caps_all);
     let single_elapsed = single_start.elapsed();

@@ -73,6 +73,12 @@ else
     run_gui "GUI launch with --open-images" \
         --ui-check --open-images "$IMAGES_DIR/first.png" "$IMAGES_DIR/second.jpg"
     rm -rf "$IMAGES_DIR"
+
+    echo "• Starting the window with the progress dialog…"
+    run_gui "GUI launch with --progress-fixture" --ui-check --progress-fixture
+
+    echo "• Starting the window with measured substeps…"
+    run_gui "GUI launch with --progress-fixture-steps" --ui-check --progress-fixture-steps
 fi
 
 echo "SMOKE OK"

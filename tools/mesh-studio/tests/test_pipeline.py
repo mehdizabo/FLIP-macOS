@@ -5,6 +5,9 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -69,7 +72,11 @@ class FakeRunner:
         joined = " ".join(command)
         if self.fail_on and self.fail_on in joined:
             raise RuntimeError("simulated error")
-        if "backends/tripo.py" in joined or "backends/multiview.py" in joined:
+        if (
+            "backends/tripo.py" in joined
+            or "backends/multiview.py" in joined
+            or "backends/trellis.py" in joined
+        ):
             self._write(Path(self._arg(command, "--output")), self.obj_text)
         elif "backends/bake.py" in joined:
             output = Path(self._arg(command, "--output"))
@@ -179,6 +186,47 @@ class FakeFragments:
         return self.result
 
 
+class CancelRunner(FakeRunner):
+    """Simulate a cancellation arriving while the backend is running."""
+
+    def __call__(self, command, cwd) -> None:
+        self.calls.append(([str(part) for part in command], Path(cwd)))
+        raise KeyboardInterrupt
+
+
+class ProgressStream(io.StringIO):
+    """Capture progress output and whether a path existed at each event."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        super().__init__()
+        self.path = path
+        self.exists_at_write: list[bool] = []
+
+    def write(self, text: str) -> int:
+        if self.path is not None and pipeline.PROGRESS_PREFIX in text:
+            self.exists_at_write.append(Path(self.path).exists())
+        return super().write(text)
+
+
+class BrokenStream:
+    """A stream that fails like a closed pipe."""
+
+    def write(self, text: str) -> int:
+        raise BrokenPipeError("closed")
+
+    def flush(self) -> None:
+        pass
+
+
+def parse_progress(text: str) -> list[dict]:
+    prefix = pipeline.PROGRESS_PREFIX + " "
+    return [
+        json.loads(line[len(prefix) :])
+        for line in text.splitlines()
+        if line.startswith(prefix)
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Base
 
@@ -203,6 +251,7 @@ class PipelineTestCase(unittest.TestCase):
             curio=overrides.pop("curio", self.curio),
             parts=overrides.pop("parts", self.parts),
             fragments=overrides.pop("fragments", self.fragments),
+            progress_stream=overrides.pop("progress_stream", None),
         )
 
     def image(self, name: str = "photo.png", data: bytes = PNG_BYTES) -> Path:
@@ -406,6 +455,138 @@ class ImagesTests(PipelineTestCase):
 
 
 # ---------------------------------------------------------------------------
+# TRELLIS generator
+# ---------------------------------------------------------------------------
+
+
+class TrellisTests(PipelineTestCase):
+    def venv(self, name: str = "trellis") -> Path:
+        path = self.root / ".local" / name / "bin" / "python"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n", encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def test_single_photo_invokes_trellis_with_seed(self) -> None:
+        self.venv()
+        image = self.image()
+        manifest = self.pipeline().run(
+            "images", [image], self.out, Options(generator="trellis")
+        )
+
+        command, cwd = self.runner.calls[0]
+        self.assertEqual(cwd, self.root.resolve())
+        self.assertEqual(command[0], str(self.root.resolve() / ".local/trellis/bin/python"))
+        self.assertTrue(command[1].endswith("/backends/trellis.py"))
+        self.assertEqual(command[command.index("--image") + 1], str(image.resolve()))
+        self.assertEqual(command[command.index("--seed") + 1], "42")
+        self.assertNotIn("--grid", command)
+        self.assertNotIn("--colors", command)
+        self.assertTrue((self.out / "model.obj").is_file())
+
+        self.assertEqual(manifest["options"]["generator"], "trellis")
+        self.assertEqual(manifest["options"]["seed"], 42)
+        self.assertIsNone(manifest["options"]["grid"])
+        self.assertEqual([stage["name"] for stage in manifest["stages"]], ["dense"])
+        self.assert_no_temp_dirs()
+
+    def test_default_generator_is_tripo(self) -> None:
+        manifest = self.pipeline().run("images", [self.image()], self.out)
+        self.assertEqual(manifest["options"]["generator"], "tripo")
+        self.assertIsNone(manifest["options"]["seed"])
+        self.assertEqual(manifest["options"]["grid"], 256)
+
+    def test_trellis_with_reduce_retopologizes_dense(self) -> None:
+        self.venv()
+        options = Options(generator="trellis", reduce=True, target=100)
+        manifest = self.pipeline().run("images", [self.image()], self.out, options)
+
+        self.assertEqual(len(self.curio.calls), 1)
+        self.assertEqual(self.curio.calls[0]["target"], 100)
+        self.assertEqual(
+            [stage["name"] for stage in manifest["stages"]], ["dense", "retopo"]
+        )
+        self.assertTrue((self.out / "model.obj").is_file())
+
+    def test_trellis_rejects_texture_upscale_and_non_default_quality(self) -> None:
+        image = self.image()
+        cases = (
+            (Options(generator="trellis", texture=2048), "--texture"),
+            (Options(generator="trellis", texture=2048, upscale=True), "--texture"),
+            (Options(generator="trellis", upscale=True), "--upscale"),
+            (Options(generator="trellis", quality="2k"), "--quality"),
+        )
+        for options, flag in cases:
+            with self.subTest(options=options):
+                with self.assertRaises(UsageError) as caught:
+                    validate_request("images", [image], self.out, options)
+                message = str(caught.exception)
+                self.assertIn(flag, message)
+                self.assertIn("TRELLIS", message)
+
+    def test_trellis_standard_quality_is_allowed(self) -> None:
+        self.venv()
+        self.pipeline().run(
+            "images", [self.image()], self.out, Options(generator="trellis", quality="standard")
+        )
+        self.assertNotIn("--grid", self.runner.calls[0][0])
+
+    def test_multiple_images_with_trellis_stay_multiview(self) -> None:
+        first = self.image("front.png")
+        second = self.image("side.jpg")
+        options = Options(generator="trellis", quality="2k", texture=2048)
+        self.pipeline().run("images", [first, second], self.out, options)
+
+        dense = self.runner.calls[0][0]
+        joined = " ".join(dense)
+        self.assertIn("backends/multiview.py", joined)
+        self.assertNotIn("trellis.py", joined)
+        self.assertEqual(dense[dense.index("--grid") + 1], "384")
+        self.assertIn("--colors", dense)
+        self.assertEqual(dense.count("--image"), 2)
+        self.assertNotIn("--seed", dense)
+
+    def test_missing_trellis_venv_points_to_settings(self) -> None:
+        runner = FakeRunner(fail_on="backends/trellis.py")
+        with self.assertRaises(StageError) as caught:
+            self.pipeline(runner=runner).run(
+                "images", [self.image()], self.out, Options(generator="trellis")
+            )
+        message = str(caught.exception)
+        self.assertIn("TRELLIS is not installed", message)
+        self.assertIn("Settings", message)
+        self.assertFalse(self.out.exists())
+        self.assert_no_temp_dirs()
+
+    def test_trellis_backend_failure_with_venv_stays_generic(self) -> None:
+        self.venv()
+        runner = FakeRunner(fail_on="backends/trellis.py")
+        with self.assertRaises(StageError) as caught:
+            self.pipeline(runner=runner).run(
+                "images", [self.image()], self.out, Options(generator="trellis")
+            )
+        message = str(caught.exception)
+        self.assertIn("simulated error", message)
+        self.assertNotIn("Settings", message)
+
+    def test_clean_rejects_trellis_generator(self) -> None:
+        with self.assertRaises(UsageError):
+            validate_request(
+                "clean",
+                [self.mesh()],
+                self.out,
+                Options(target=100, generator="trellis"),
+            )
+        validate_request("clean", [self.mesh()], self.out, Options(target=100))
+
+    def test_unknown_generator_is_rejected(self) -> None:
+        with self.assertRaises(UsageError):
+            validate_request(
+                "images", [self.image()], self.out, Options(generator="pixal")
+            )
+
+
+# ---------------------------------------------------------------------------
 # clean mode
 
 
@@ -592,6 +773,404 @@ class CleanTests(PipelineTestCase):
             )
         self.assertFalse(self.out.exists())
         self.assert_no_temp_dirs()
+
+
+# ---------------------------------------------------------------------------
+# Progress events
+
+
+class ProgressTests(PipelineTestCase):
+    def stages(self, stream: ProgressStream) -> list[str]:
+        return [event["stage"] for event in parse_progress(stream.getvalue())]
+
+    def test_disabled_by_default_writes_nothing(self) -> None:
+        stream = ProgressStream()
+        self.pipeline(progress_stream=stream).run(
+            "images", [self.image()], self.out
+        )
+        self.assertEqual(stream.getvalue(), "")
+
+    def test_line_format_is_stable(self) -> None:
+        stream = io.StringIO()
+        reporter = pipeline.ProgressReporter(["Generating mesh"], stream=stream)
+        reporter.start()
+        self.assertEqual(
+            stream.getvalue(),
+            'MESH_STUDIO_PROGRESS '
+            '{"completed":0,"total":1,"stage":"Generating mesh"}\n',
+        )
+
+    def test_images_success_events_and_final_after_publication(self) -> None:
+        stream = ProgressStream(path=self.out)
+        self.pipeline(progress_stream=stream).run(
+            "images", [self.image()], self.out, Options(progress=True)
+        )
+
+        events = parse_progress(stream.getvalue())
+        self.assertEqual(
+            events,
+            [
+                {"completed": 0, "total": 2, "stage": "Generating mesh"},
+                {"completed": 1, "total": 2, "stage": "Publishing output"},
+                {"completed": 2, "total": 2, "stage": "Done"},
+            ],
+        )
+        # The output directory exists only when the final event is written.
+        self.assertEqual(stream.exists_at_write, [False, False, True])
+        self.assertTrue((self.out / "model.obj").is_file())
+
+    def test_start_event_precedes_the_backend(self) -> None:
+        stream = ProgressStream()
+        seen: dict = {}
+
+        class InspectRunner(FakeRunner):
+            def __call__(self, command, cwd) -> None:
+                seen["events"] = parse_progress(stream.getvalue())
+                super().__call__(command, cwd)
+
+        self.pipeline(runner=InspectRunner(), progress_stream=stream).run(
+            "images", [self.image()], self.out, Options(progress=True)
+        )
+        self.assertEqual(
+            seen["events"],
+            [{"completed": 0, "total": 2, "stage": "Generating mesh"}],
+        )
+
+    def test_images_optional_stages_follow_the_options(self) -> None:
+        stream = ProgressStream()
+        options = Options(
+            progress=True,
+            reduce=True,
+            target=100,
+            texture=2048,
+            upscale=True,
+            remove_fragments=True,
+        )
+        self.pipeline(progress_stream=stream).run(
+            "images", [self.image()], self.out, options
+        )
+
+        events = parse_progress(stream.getvalue())
+        self.assertEqual(
+            [event["stage"] for event in events],
+            [
+                "Generating mesh",
+                "Removing fragments",
+                "Retopologizing mesh",
+                "Baking texture",
+                "Upscaling texture",
+                "Publishing output",
+                "Done",
+            ],
+        )
+        self.assertEqual({event["total"] for event in events}, {6})
+        self.assertEqual(
+            [event["completed"] for event in events], [0, 1, 2, 3, 4, 5, 6]
+        )
+
+    def test_clean_retopo_stages(self) -> None:
+        stream = ProgressStream()
+        self.pipeline(progress_stream=stream).run(
+            "clean", [self.mesh()], self.out, Options(target=100, progress=True)
+        )
+        self.assertEqual(
+            self.stages(stream),
+            ["Retopologizing mesh", "Publishing output", "Done"],
+        )
+
+    def test_clean_split_stages(self) -> None:
+        stream = ProgressStream()
+        self.pipeline(progress_stream=stream).run(
+            "clean", [self.mesh()], self.out, Options(target=300, split=True, progress=True)
+        )
+        self.assertEqual(
+            self.stages(stream),
+            [
+                "Splitting mesh into parts",
+                "Computing part budgets",
+                "Retopologizing parts",
+                "Merging parts",
+                "Publishing output",
+                "Done",
+            ],
+        )
+        events = parse_progress(stream.getvalue())
+        self.assertEqual(events[-1], {"completed": 5, "total": 5, "stage": "Done"})
+
+    def test_clean_remove_fragments_before_retopo(self) -> None:
+        stream = ProgressStream()
+        self.pipeline(progress_stream=stream).run(
+            "clean",
+            [self.mesh()],
+            self.out,
+            Options(target=100, remove_fragments=True, progress=True),
+        )
+        self.assertEqual(
+            self.stages(stream),
+            [
+                "Removing fragments",
+                "Retopologizing mesh",
+                "Publishing output",
+                "Done",
+            ],
+        )
+
+    def test_failure_never_reports_total(self) -> None:
+        stream = ProgressStream(path=self.out)
+        runner = FakeRunner(fail_on="backends/tripo.py")
+        with self.assertRaises(StageError):
+            self.pipeline(runner=runner, progress_stream=stream).run(
+                "images", [self.image()], self.out, Options(progress=True)
+            )
+
+        events = parse_progress(stream.getvalue())
+        self.assertEqual(
+            events, [{"completed": 0, "total": 2, "stage": "Generating mesh"}]
+        )
+        self.assertFalse(any(event["completed"] == event["total"] for event in events))
+        self.assertEqual(stream.exists_at_write, [False])
+        self.assertFalse(self.out.exists())
+        self.assert_no_temp_dirs()
+
+    def test_later_failure_stops_before_total(self) -> None:
+        stream = ProgressStream()
+        with self.assertRaises(StageError):
+            self.pipeline(
+                curio=FakeCurio(fail=True), progress_stream=stream
+            ).run(
+                "images",
+                [self.image()],
+                self.out,
+                Options(reduce=True, target=100, progress=True),
+            )
+
+        events = parse_progress(stream.getvalue())
+        self.assertEqual(
+            [event["stage"] for event in events],
+            ["Generating mesh", "Retopologizing mesh"],
+        )
+        self.assertFalse(any(event["completed"] == event["total"] for event in events))
+        self.assertFalse(self.out.exists())
+
+    def test_cancel_never_reports_total(self) -> None:
+        stream = ProgressStream(path=self.out)
+        with self.assertRaises(KeyboardInterrupt):
+            self.pipeline(
+                runner=CancelRunner(), progress_stream=stream
+            ).run("images", [self.image()], self.out, Options(progress=True))
+
+        events = parse_progress(stream.getvalue())
+        self.assertEqual(
+            events,
+            [{"completed": 0, "total": 2, "stage": "Generating mesh"}],
+        )
+        self.assertFalse(any(event["completed"] == event["total"] for event in events))
+        self.assertEqual(stream.exists_at_write, [False])
+        self.assertFalse(self.out.exists())
+        self.assert_no_temp_dirs()
+
+    def test_broken_progress_stream_does_not_break_the_run(self) -> None:
+        manifest = self.pipeline(progress_stream=BrokenStream()).run(
+            "images", [self.image()], self.out, Options(progress=True)
+        )
+        self.assertTrue((self.out / "model.obj").is_file())
+        self.assertEqual([stage["name"] for stage in manifest["stages"]], ["dense"])
+
+    def test_progress_does_not_change_the_manifest(self) -> None:
+        stream = ProgressStream()
+        manifest = self.pipeline(progress_stream=stream).run(
+            "images", [self.image()], self.out, Options(progress=True)
+        )
+        self.assertEqual([stage["name"] for stage in manifest["stages"]], ["dense"])
+        self.assertEqual(manifest["output"], "model.obj")
+
+
+class ProgressContractTests(PipelineTestCase):
+    """The base fields stay exact; step fields are optional and bounded."""
+
+    def test_parse_progress_line_keeps_optional_step_fields(self) -> None:
+        event = pipeline.parse_progress_line(
+            'MESH_STUDIO_PROGRESS {"completed":1,"total":4,"stage":"Sampling",'
+            '"step_completed":3,"step_total":10}'
+        )
+        self.assertEqual(
+            event,
+            {
+                "completed": 1,
+                "total": 4,
+                "stage": "Sampling",
+                "step_completed": 3,
+                "step_total": 10,
+            },
+        )
+
+    def test_parse_progress_line_drops_malformed_values(self) -> None:
+        cases = [
+            "plain diagnostic",
+            "MESH_STUDIO_PROGRESS not-json",
+            'MESH_STUDIO_PROGRESS {"completed":0,"total":0}',
+            'MESH_STUDIO_PROGRESS {"completed":3,"total":2}',
+            'MESH_STUDIO_PROGRESS {"completed":true,"total":2}',
+        ]
+        for line in cases:
+            with self.subTest(line=line):
+                self.assertIsNone(pipeline.parse_progress_line(line))
+
+        # A broken optional step pair drops only the pair, never the event.
+        for line in [
+            'MESH_STUDIO_PROGRESS {"completed":0,"total":2,"step_completed":3,"step_total":2}',
+            'MESH_STUDIO_PROGRESS {"completed":0,"total":2,"step_completed":1}',
+            'MESH_STUDIO_PROGRESS {"completed":0,"total":2,"step_total":1}',
+        ]:
+            with self.subTest(line=line):
+                self.assertEqual(
+                    pipeline.parse_progress_line(line),
+                    {"completed": 0, "total": 2},
+                )
+
+    def test_reporter_never_advances_from_a_backend_line(self) -> None:
+        stream = io.StringIO()
+        reporter = pipeline.ProgressReporter(
+            ["Generating mesh", "Publishing output"], stream=stream
+        )
+        reporter.start()
+        # A child claiming the end must not reach total before publication.
+        reporter.consume_line(
+            'MESH_STUDIO_PROGRESS {"completed":9,"total":9,"stage":"Sampling",'
+            '"step_completed":2,"step_total":4}'
+        )
+        reporter.advance()
+        reporter.advance()  # the publication stage itself
+        reporter.finish()
+        events = parse_progress(stream.getvalue())
+        self.assertEqual(
+            events,
+            [
+                {"completed": 0, "total": 2, "stage": "Generating mesh"},
+                {
+                    "completed": 0,
+                    "total": 2,
+                    "stage": "Sampling",
+                    "step_completed": 2,
+                    "step_total": 4,
+                },
+                {"completed": 1, "total": 2, "stage": "Publishing output"},
+                {"completed": 2, "total": 2, "stage": "Done"},
+            ],
+        )
+
+    def test_consume_line_finds_the_marker_after_a_tqdm_redraw(self) -> None:
+        stream = io.StringIO()
+        reporter = pipeline.ProgressReporter(["Generating mesh"], stream=stream)
+        reporter.start()
+        reporter.consume_line(
+            "\r  8%|██        | 2/25MESH_STUDIO_PROGRESS "
+            '{"completed":0,"total":1,"stage":"Sampling structure",'
+            '"step_completed":2,"step_total":25}'
+        )
+        self.assertEqual(
+            parse_progress(stream.getvalue())[-1],
+            {
+                "completed": 0,
+                "total": 1,
+                "stage": "Sampling structure",
+                "step_completed": 2,
+                "step_total": 25,
+            },
+        )
+
+    def test_reporter_drops_invalid_step_counts(self) -> None:
+        stream = io.StringIO()
+        reporter = pipeline.ProgressReporter(["Generating mesh"], stream=stream)
+        reporter.report_step("Sampling", 3, 2)
+        reporter.report_step("Sampling", -1, 2)
+        reporter.report_step("Sampling", 1, 0)
+        self.assertEqual(stream.getvalue(), "")
+
+    def test_streaming_runner_forwards_backend_steps(self) -> None:
+        venv = self.root / ".local" / "trellis" / "bin" / "python"
+        venv.parent.mkdir(parents=True)
+        venv.write_text("#!/bin/sh\n", encoding="utf-8")
+        venv.chmod(0o755)
+        stream = ProgressStream()
+
+        class StreamingRunner(FakeRunner):
+            supports_streaming = True
+
+            def __call__(self, command, cwd, on_line=None) -> None:
+                joined = " ".join(str(part) for part in command)
+                if on_line is not None and "backends/trellis.py" in joined:
+                    on_line(
+                        'MESH_STUDIO_PROGRESS {"completed":0,"total":1,'
+                        '"stage":"Sampling structure","step_completed":1,"step_total":4}'
+                    )
+                    on_line("plain diagnostic")
+                    on_line(
+                        'MESH_STUDIO_PROGRESS {"completed":0,"total":1,'
+                        '"stage":"Sampling shape","step_completed":4,"step_total":4}'
+                    )
+                super().__call__(command, cwd)
+
+        runner = StreamingRunner()
+        self.pipeline(runner=runner, progress_stream=stream).run(
+            "images",
+            [self.image()],
+            self.out,
+            Options(generator="trellis", progress=True),
+        )
+        command = runner.calls[0][0]
+        self.assertIn("--progress", command)
+        events = parse_progress(stream.getvalue())
+        step_events = [event for event in events if "step_completed" in event]
+        self.assertEqual(
+            step_events,
+            [
+                {
+                    "completed": 0,
+                    "total": 2,
+                    "stage": "Sampling structure",
+                    "step_completed": 1,
+                    "step_total": 4,
+                },
+                {
+                    "completed": 0,
+                    "total": 2,
+                    "stage": "Sampling shape",
+                    "step_completed": 4,
+                    "step_total": 4,
+                },
+            ],
+        )
+        self.assertTrue(all(event["completed"] < event["total"] for event in events[:-1]))
+        self.assertEqual(events[-1], {"completed": 2, "total": 2, "stage": "Done"})
+
+    def test_subprocess_runner_streams_real_stderr(self) -> None:
+        lines: list[str] = []
+        script = (
+            "import sys\n"
+            "print('out')\n"
+            "print('one', file=sys.stderr, flush=True)\n"
+            "print('two', file=sys.stderr, flush=True)\n"
+        )
+        pipeline.subprocess_runner(
+            [sys.executable, "-c", script], self.tmp, on_line=lines.append
+        )
+        self.assertEqual(lines, ["one", "two"])
+
+    def test_subprocess_runner_keeps_failure_diagnostics(self) -> None:
+        lines: list[str] = []
+        script = (
+            "import sys\n"
+            "print('boom', file=sys.stderr, flush=True)\n"
+            "sys.exit(3)\n"
+        )
+        with self.assertRaises(StageError) as caught:
+            pipeline.subprocess_runner(
+                [sys.executable, "-c", script], self.tmp, on_line=lines.append
+            )
+        self.assertEqual(lines, ["boom"])
+        self.assertIn("exit 3", str(caught.exception))
+        self.assertIn("boom", str(caught.exception))
 
 
 # ---------------------------------------------------------------------------
@@ -886,6 +1465,53 @@ class CliTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("stadio", stderr.getvalue())
 
+    def test_parser_generator_default_choices(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(["images", "photo.png", "--output", "out"])
+        self.assertEqual(args.generator, "tripo")
+        args = parser.parse_args(
+            ["images", "photo.png", "--output", "out", "--generator", "trellis"]
+        )
+        self.assertEqual(args.generator, "trellis")
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                parser.parse_args(
+                    ["images", "photo.png", "--output", "out", "--generator", "other"]
+                )
+
+    def test_main_passes_generator(self) -> None:
+        with mock.patch.object(cli, "Pipeline") as pipeline_class:
+            pipeline_class.return_value.run.return_value = {"files": []}
+            with redirect_stdout(io.StringIO()):
+                code = cli.main(
+                    ["images", "photo.png", "--output", "out", "--generator", "trellis"]
+                )
+        self.assertEqual(code, 0)
+        options = pipeline_class.return_value.run.call_args.args[3]
+        self.assertEqual(options.generator, "trellis")
+
+    def test_parser_accepts_progress_in_both_modes(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(
+            ["images", "photo.png", "--output", "out", "--progress"]
+        )
+        self.assertTrue(args.progress)
+        args = parser.parse_args(
+            ["clean", "input.obj", "--output", "out", "--target", "100", "--progress"]
+        )
+        self.assertTrue(args.progress)
+
+    def test_main_passes_progress(self) -> None:
+        with mock.patch.object(cli, "Pipeline") as pipeline_class:
+            pipeline_class.return_value.run.return_value = {"files": []}
+            with redirect_stdout(io.StringIO()):
+                code = cli.main(
+                    ["images", "photo.png", "--output", "out", "--progress"]
+                )
+        self.assertEqual(code, 0)
+        options = pipeline_class.return_value.run.call_args.args[3]
+        self.assertTrue(options.progress)
+
     def test_parser_rejects_invalid_arguments(self) -> None:
         parser = cli.build_parser()
         with redirect_stderr(io.StringIO()):
@@ -897,6 +1523,149 @@ class CliTests(unittest.TestCase):
                 parser.parse_args(
                     ["images", "photo.png", "--output", "out", "--texture", "1024"]
                 )
+
+
+class CliFixtureTests(unittest.TestCase):
+    """Run the real CLI in a throwaway project with a fake backend."""
+
+    BACKEND = """\
+import argparse
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--image", action="append")
+parser.add_argument("--output", required=True)
+parser.add_argument("--grid")
+parser.add_argument("--colors", action="store_true")
+args = parser.parse_args()
+Path(args.output).write_text(
+    "v 0 0 0\\nv 1 0 0\\nv 0 1 0\\nf 1 2 3\\n", encoding="utf-8"
+)
+"""
+
+    TRELLIS_BACKEND = """\
+import argparse
+import json
+import sys
+from pathlib import Path
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--image")
+parser.add_argument("--output", required=True)
+parser.add_argument("--seed")
+parser.add_argument("--progress", action="store_true")
+args = parser.parse_args()
+if args.progress:
+    for done, label in ((1, "Sampling structure"), (2, "Sampling structure"), (3, "Sampling shape")):
+        payload = {
+            "completed": 0,
+            "total": 1,
+            "stage": label,
+            "step_completed": done,
+            "step_total": 3,
+        }
+        print("MESH_STUDIO_PROGRESS " + json.dumps(payload), file=sys.stderr, flush=True)
+Path(args.output).write_text(
+    "v 0 0 0\\nv 1 0 0\\nv 0 1 0\\nf 1 2 3\\n", encoding="utf-8"
+)
+"""
+
+    def run_cli(self, root: Path, *arguments: str) -> subprocess.CompletedProcess:
+        env = dict(os.environ)
+        env.pop("MESH_STUDIO_OWNER_PID", None)
+        env["MESH_STUDIO_TEST_PYTHON"] = sys.executable
+        return subprocess.run(
+            [sys.executable, "-m", "mesh_studio", *arguments],
+            cwd=root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+
+    def project(self, root: Path, backend: str, name: str, script: str) -> None:
+        shutil.copytree(
+            Path(pipeline.__file__).resolve().parent,
+            root / "mesh_studio",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        backends = root / "backends"
+        backends.mkdir()
+        (backends / "tripo.py").write_text(backend, encoding="utf-8")
+        (backends / "trellis.py").write_text(script, encoding="utf-8")
+        launcher = root / ".local" / name / "bin" / "python"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text(
+            '#!/bin/sh\nexec "$MESH_STUDIO_TEST_PYTHON" "$@"\n',
+            encoding="utf-8",
+        )
+        launcher.chmod(0o755)
+
+    def test_images_progress_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            self.project(root, self.BACKEND, "tripo", self.TRELLIS_BACKEND)
+            image = root / "photo.png"
+            image.write_bytes(PNG_BYTES)
+            output = root / "result"
+
+            completed = self.run_cli(
+                root,
+                "images",
+                str(image),
+                "--output",
+                str(output),
+                "--progress",
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertTrue(completed.stdout.startswith("ok: "))
+            events = parse_progress(completed.stderr)
+            self.assertEqual(
+                events[0],
+                {"completed": 0, "total": 2, "stage": "Generating mesh"},
+            )
+            self.assertEqual(
+                events[-1], {"completed": 2, "total": 2, "stage": "Done"}
+            )
+            self.assertTrue((output / "model.obj").is_file())
+
+    def test_trellis_progress_streams_real_steps_end_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            self.project(root, self.BACKEND, "trellis", self.TRELLIS_BACKEND)
+            image = root / "photo.png"
+            image.write_bytes(PNG_BYTES)
+            output = root / "result"
+
+            completed = self.run_cli(
+                root,
+                "images",
+                str(image),
+                "--output",
+                str(output),
+                "--generator",
+                "trellis",
+                "--progress",
+            )
+
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            events = parse_progress(completed.stderr)
+            step_events = [event for event in events if "step_completed" in event]
+            self.assertEqual(
+                [event["step_completed"] for event in step_events], [1, 2, 3]
+            )
+            self.assertEqual(
+                [event["stage"] for event in step_events],
+                ["Sampling structure", "Sampling structure", "Sampling shape"],
+            )
+            self.assertTrue(
+                all(event["completed"] == 0 for event in step_events)
+            )
+            self.assertEqual(
+                events[-1], {"completed": 2, "total": 2, "stage": "Done"}
+            )
+            self.assertTrue((output / "model.obj").is_file())
 
 
 if __name__ == "__main__":

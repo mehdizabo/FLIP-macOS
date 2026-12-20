@@ -170,10 +170,7 @@ pub fn default_aura_enabled() -> bool {
 }
 
 fn normalize_source_ext(source_ext: &str) -> String {
-    source_ext
-        .trim()
-        .trim_start_matches('.')
-        .to_lowercase()
+    source_ext.trim().trim_start_matches('.').to_lowercase()
 }
 
 pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
@@ -181,8 +178,18 @@ pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
     map.insert(
         "image".to_string(),
         vec![
-            "PNG", "JPG", "WEBP", "HEIC", "PDF", "REMOVE_BG", "TIFF", "GIF", "BMP", "ICO",
-            "ICNS", "TXT",
+            "PNG",
+            "JPG",
+            "WEBP",
+            "HEIC",
+            "PDF",
+            "REMOVE_BG",
+            "TIFF",
+            "GIF",
+            "BMP",
+            "ICO",
+            "ICNS",
+            "TXT",
         ]
         .into_iter()
         .map(String::from)
@@ -191,8 +198,22 @@ pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
     map.insert(
         "pdf".to_string(),
         vec![
-            "PNG", "JPG", "TXT", "DOCX", "OPTIMIZE_PDF", "PDFA", "MD", "HTML", "RTF", "WEBP",
-            "HEIC", "TIFF", "ODT", "EPUB", "FB2", "RST",
+            "PNG",
+            "JPG",
+            "TXT",
+            "DOCX",
+            "OPTIMIZE_PDF",
+            "PDFA",
+            "MD",
+            "HTML",
+            "RTF",
+            "WEBP",
+            "HEIC",
+            "TIFF",
+            "ODT",
+            "EPUB",
+            "FB2",
+            "RST",
         ]
         .into_iter()
         .map(String::from)
@@ -201,8 +222,8 @@ pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
     map.insert(
         "document".to_string(),
         vec![
-            "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP", "HEIC",
-            "EPUB", "FB2", "RST",
+            "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP", "HEIC", "EPUB",
+            "FB2", "RST",
         ]
         .into_iter()
         .map(String::from)
@@ -210,16 +231,34 @@ pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
     );
     map.insert(
         "data".to_string(),
-        vec!["JSON", "YAML", "TOML", "CSV", "XLSX", "XML", "MD", "HTML", "PDF", "TXT"]
-            .into_iter()
-            .map(String::from)
-            .collect(),
+        vec![
+            "JSON", "YAML", "TOML", "CSV", "XLSX", "XML", "MD", "HTML", "PDF", "TXT",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect(),
     );
     map.insert(
         "audio".to_string(),
         vec![
-            "MP3", "M4A", "WAV", "TRANSCRIBE", "FLAC", "AIFF", "ALAC", "CAF", "OGG", "OPUS", "AAC",
-            "AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA",
+            "MP3",
+            "M4A",
+            "WAV",
+            "TRANSCRIBE",
+            "FLAC",
+            "AIFF",
+            "ALAC",
+            "CAF",
+            "OGG",
+            "OPUS",
+            "AAC",
+            "AC3",
+            "EAC3",
+            "WV",
+            "MP2",
+            "AU",
+            "VOC",
+            "MKA",
         ]
         .into_iter()
         .map(String::from)
@@ -228,8 +267,30 @@ pub fn default_preferred_formats() -> HashMap<String, Vec<String>> {
     map.insert(
         "video".to_string(),
         vec![
-            "MP4", "MOV", "GIF", "TRANSCRIBE", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V",
-            "3GP", "TS", "M2TS", "FLV", "F4V", "ASF", "VOB", "WMV", "OGV", "RM", "SRT", "VTT", "ASS",
+            "MP4",
+            "MOV",
+            "GIF",
+            "TRANSCRIBE",
+            "M4A",
+            "MP3",
+            "WAV",
+            "MKV",
+            "WEBM",
+            "AVI",
+            "M4V",
+            "3GP",
+            "TS",
+            "M2TS",
+            "FLV",
+            "F4V",
+            "ASF",
+            "VOB",
+            "WMV",
+            "OGV",
+            "RM",
+            "SRT",
+            "VTT",
+            "ASS",
         ]
         .into_iter()
         .map(String::from)
@@ -330,12 +391,18 @@ impl AppPreferences {
                     prefs
                 }
                 Err(err) => {
-                    log_event("settings.load.error", Some(json!({ "error": err.to_string() })));
+                    log_event(
+                        "settings.load.error",
+                        Some(json!({ "error": err.to_string() })),
+                    );
                     Self::default()
                 }
             },
             Err(err) => {
-                log_event("settings.load.error", Some(json!({ "error": err.to_string() })));
+                log_event(
+                    "settings.load.error",
+                    Some(json!({ "error": err.to_string() })),
+                );
                 Self::default()
             }
         }
@@ -362,7 +429,10 @@ impl AppPreferences {
             "strong" | "4" | "5" | "max" => "strong".to_string(),
             _ => "firm".to_string(),
         };
-        if self.mouse_trigger_button.is_some_and(|b| !(2..=5).contains(&b)) {
+        if self
+            .mouse_trigger_button
+            .is_some_and(|b| !(2..=5).contains(&b))
+        {
             self.mouse_trigger_button = None;
         }
         if self.recent_conversions.len() > 10 {
@@ -403,7 +473,10 @@ impl AppPreferences {
                 .entry(family)
                 .or_insert_with(|| defaults.clone());
             for fmt in defaults {
-                if !entry.iter().any(|existing| existing.eq_ignore_ascii_case(&fmt)) {
+                if !entry
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&fmt))
+                {
                     entry.push(fmt);
                 }
             }
@@ -432,7 +505,11 @@ impl AppPreferences {
         if normalized.is_empty() {
             return;
         }
-        if !self.dismissed_engine_advice.iter().any(|e| e == &normalized) {
+        if !self
+            .dismissed_engine_advice
+            .iter()
+            .any(|e| e == &normalized)
+        {
             self.dismissed_engine_advice.push(normalized);
             self.dismissed_engine_advice.sort();
         }
@@ -440,7 +517,9 @@ impl AppPreferences {
 
     pub fn is_engine_advice_dismissed(&self, engine: &str) -> bool {
         let normalized = engine.trim().to_lowercase();
-        self.dismissed_engine_advice.iter().any(|e| e == &normalized)
+        self.dismissed_engine_advice
+            .iter()
+            .any(|e| e == &normalized)
     }
 
     pub fn recipe_for_format(&self, format: &str) -> Option<&Recipe> {
@@ -463,7 +542,10 @@ impl AppPreferences {
                 .entry(family)
                 .or_insert_with(|| defaults.clone());
             for fmt in defaults {
-                if !entry.iter().any(|existing| existing.eq_ignore_ascii_case(&fmt)) {
+                if !entry
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&fmt))
+                {
                     entry.push(fmt);
                 }
             }
@@ -480,7 +562,9 @@ impl AppPreferences {
         }
         let temp = path.with_file_name(format!(
             "{}.{}.tmp",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("settings.json"),
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("settings.json"),
             Uuid::new_v4().simple()
         ));
         let json = serde_json::to_string_pretty(self)
@@ -614,8 +698,21 @@ mod tests {
         old_full.preferred_formats.insert(
             "pdf".to_string(),
             [
-                "PNG", "JPG", "TXT", "DOCX", "OPTIMIZE_PDF", "MD", "HTML", "RTF", "WEBP", "HEIC",
-                "TIFF", "ODT", "EPUB", "FB2", "RST",
+                "PNG",
+                "JPG",
+                "TXT",
+                "DOCX",
+                "OPTIMIZE_PDF",
+                "MD",
+                "HTML",
+                "RTF",
+                "WEBP",
+                "HEIC",
+                "TIFF",
+                "ODT",
+                "EPUB",
+                "FB2",
+                "RST",
             ]
             .into_iter()
             .map(String::from)
@@ -623,7 +720,11 @@ mod tests {
         );
         old_full.sanitize();
         let old_pdf = &old_full.preferred_formats["pdf"];
-        assert_eq!(old_pdf.last().map(String::as_str), Some("PDFA"), "{old_pdf:?}");
+        assert_eq!(
+            old_pdf.last().map(String::as_str),
+            Some("PDFA"),
+            "{old_pdf:?}"
+        );
         assert_eq!(old_pdf.len(), 16, "{old_pdf:?}");
 
         // A list that already has the token keeps it where the user put it.
@@ -633,7 +734,10 @@ mod tests {
             vec!["PDFA".into(), "OPTIMIZE_PDF".into()],
         );
         custom.sanitize();
-        assert_eq!(&custom.preferred_formats["pdf"][0..2], &["PDFA", "OPTIMIZE_PDF"]);
+        assert_eq!(
+            &custom.preferred_formats["pdf"][0..2],
+            &["PDFA", "OPTIMIZE_PDF"]
+        );
     }
 
     #[test]
@@ -647,7 +751,10 @@ mod tests {
         let audio = &prefs.preferred_formats["audio"];
         assert_eq!(&audio[0..2], &["WAV", "MP3"]);
         let transcribe = audio.iter().position(|f| f == "TRANSCRIBE").unwrap();
-        assert!(transcribe >= 2, "TRANSCRIBE must come after the saved order: {audio:?}");
+        assert!(
+            transcribe >= 2,
+            "TRANSCRIBE must come after the saved order: {audio:?}"
+        );
         let aac = audio.iter().position(|f| f == "AAC").unwrap();
         assert!(transcribe < aac, "TRANSCRIBE must precede AAC: {audio:?}");
         // Wave-1 audio defaults are backfilled after the saved order, so MKA is last now.
@@ -733,8 +840,7 @@ mod tests {
         let legacy: AppPreferences = serde_json::from_str(r#"{"soundEnabled":true}"#).unwrap();
         assert!(legacy.aura_enabled);
 
-        let disabled: AppPreferences =
-            serde_json::from_str(r#"{"auraEnabled":false}"#).unwrap();
+        let disabled: AppPreferences = serde_json::from_str(r#"{"auraEnabled":false}"#).unwrap();
         assert!(!disabled.aura_enabled);
 
         let dir = tempdir().unwrap();
@@ -793,7 +899,10 @@ mod tests {
         let loaded: AppPreferences = serde_json::from_str(&raw).unwrap();
         assert_eq!(loaded.last_target_for("pdf"), Some("PDFA"));
         assert_eq!(loaded.last_target_for("docx"), Some("MERGE_PDF"));
-        assert_eq!(loaded.last_successful_targets, prefs.last_successful_targets);
+        assert_eq!(
+            loaded.last_successful_targets,
+            prefs.last_successful_targets
+        );
     }
 
     #[test]

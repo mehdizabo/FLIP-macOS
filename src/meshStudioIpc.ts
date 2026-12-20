@@ -9,7 +9,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { isTauriRuntime } from "./ipc";
 
 /** The installable Mesh Studio components, in the order the UI presents them. */
-export const MESH_STUDIO_COMPONENTS = ["tripo", "curio", "multiview", "upscale"] as const;
+export const MESH_STUDIO_COMPONENTS = ["tripo", "curio", "multiview", "upscale", "trellis"] as const;
 
 export type MeshStudioComponent = (typeof MESH_STUDIO_COMPONENTS)[number];
 
@@ -18,6 +18,7 @@ export interface MeshStudioStatus {
   curio: boolean;
   multiview: boolean;
   upscale: boolean;
+  trellis: boolean;
   blender: boolean;
   missingTools: string[];
   installing: MeshStudioComponent | null;
@@ -39,6 +40,7 @@ export function mockMeshStudioStatus(): MeshStudioStatus {
     curio: false,
     multiview: false,
     upscale: false,
+    trellis: false,
     blender: false,
     missingTools: [...MESH_STUDIO_COMPONENTS, "blender"],
     installing: null,
@@ -68,6 +70,7 @@ function coerceStatus(raw: unknown): MeshStudioStatus {
     curio: flag("curio", fallback.curio),
     multiview: flag("multiview", fallback.multiview),
     upscale: flag("upscale", fallback.upscale),
+    trellis: flag("trellis", fallback.trellis),
     blender: flag("blender", fallback.blender),
     missingTools: [],
     installing: null,

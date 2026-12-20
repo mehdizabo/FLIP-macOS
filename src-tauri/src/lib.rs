@@ -1,6 +1,8 @@
 pub mod cli;
 pub mod core;
 pub mod engines;
+mod hero_pickers;
+pub mod hero_studio;
 pub mod host;
 pub mod mesh_studio;
 mod mesh_studio_runtime;
@@ -607,6 +609,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
     let app = tauri::Builder::default()
         .manage(host_state)
         .manage(mesh_studio::MeshStudioInstallState::default())
+        .manage(hero_studio::HeroStudioState::default())
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -738,6 +741,11 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             mesh_studio::mesh_studio_status,
             mesh_studio::install_mesh_studio_component,
             mesh_studio::open_mesh_studio,
+            hero_pickers::hero_set_panel_open,
+            hero_pickers::hero_pick_base,
+            hero_pickers::hero_pick_output,
+            hero_studio::hero_run,
+            hero_studio::hero_cancel,
         ])
         .build(tauri::generate_context!())
         .expect("error while building FLIP tauri application");

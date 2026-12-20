@@ -21,6 +21,7 @@ import {
   computeContainedImageRect,
   isTextPreviewPath,
   mountWheelView,
+  HERO_RETARGET_TOKEN,
   OPEN_MESH_STUDIO_TOKEN,
   WAVEFORM_PNG_TOKEN,
 } from "./views/WheelView";
@@ -228,6 +229,10 @@ class ShimNode extends ShimEventTarget {
     child.parentNode = this;
     this.childNodes.push(child);
     return child;
+  }
+
+  remove(): void {
+    this.parentNode?.removeChild(this);
   }
 
   removeChild<T extends ShimNode>(child: T): T {
@@ -885,6 +890,10 @@ class ShimDocument extends ShimNode {
 
   querySelector<T extends ShimElement = ShimElement>(sel: string): T | null {
     return this.documentElement.querySelector<T>(sel);
+  }
+
+  getElementById(id: string): ShimElement | null {
+    return this.querySelector(`#${id}`);
   }
 
   querySelectorAll<T extends ShimElement = ShimElement>(sel: string): T[] {
@@ -2262,6 +2271,79 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       );
       // The wheel stays open so the user can read the error.
       expect(harness.calls.some((c) => c.cmd === "dismiss_wheel")).toBe(false);
+    });
+  });
+
+  test("WheelView: Hero Studio tool keeps the wheel open until the panel closes", async () => {
+    await withDomEnv(async ({ doc, win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const dispose = mountWheelView(root);
+      cleanups.push(dispose);
+      await flushMicrotasks();
+
+      harness.emitEvent("wheel:state", {
+        mode: "convert",
+        files: ["/tmp/hero.fbx", "/tmp/hero-two.glb"],
+        isDrag: false,
+        compatibleFormats: ["GLB", "OBJ"],
+        batchActions: [],
+        toolActions: [HERO_RETARGET_TOKEN],
+        availabilityMessage: "",
+        family: "mesh",
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+      await flushMicrotasks();
+
+      const labels = () =>
+        Array.from(root.querySelectorAll(".wheel-sector-group")).map(
+          (el) => el.querySelector(".wheel-sector-label")?.textContent ?? "",
+        );
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "t" }));
+      await flushMicrotasks();
+      const heroIndex = labels().indexOf(t("en", "wheel.tool.hero_retarget_short"));
+      expect(heroIndex).toBeGreaterThanOrEqual(0);
+
+      const sector = root.querySelector(
+        `.wheel-sector-group[data-slot-index="${heroIndex}"]`,
+      ) as unknown as ShimElement;
+      sector.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, detail: 0 }));
+      await flushMicrotasks();
+
+      // The panel is on document.body and the wheel neither converts nor closes behind it.
+      expect(root.querySelector("#wheel-shell")?.classList.contains("is-error-shake")).toBe(false);
+      expect(doc.body.querySelector("#hero-studio-overlay")).not.toBeNull();
+      expect(harness.calls.some((c) => c.cmd === "execute_conversion")).toBe(false);
+      await new Promise<void>((r) => globalThis.setTimeout(r, 140));
+      await flushMicrotasks();
+      expect(harness.calls.some((c) => c.cmd === "dismiss_wheel")).toBe(false);
+
+      // Escape belongs to the panel while it is open: the wheel must not dismiss.
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await new Promise<void>((r) => globalThis.setTimeout(r, 140));
+      await flushMicrotasks();
+      expect(harness.calls.some((c) => c.cmd === "dismiss_wheel")).toBe(false);
+
+      // A window blur (e.g. a native file picker opening) must not dismiss the
+      // wheel behind the panel either.
+      win.dispatchEvent({ type: "blur" });
+      await flushMicrotasks();
+      expect(harness.calls.some((c) => c.cmd === "dismiss_wheel")).toBe(false);
+
+      // Once the panel reports it is gone, the wheel accepts input (and Escape) again.
+      const overlay = doc.body.querySelector("#hero-studio-overlay");
+      const closeButton = overlay?.querySelector('[data-hero-action="close"]');
+      expect(closeButton).not.toBeNull();
+      closeButton?.click();
+      await flushMicrotasks();
+      expect(doc.body.querySelector("#hero-studio-overlay")).toBeNull();
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+      await new Promise<void>((r) => globalThis.setTimeout(r, 140));
+      await flushMicrotasks();
+      expect(
+        harness.calls.some((c) => c.cmd === "dismiss_wheel" && c.args.reason === "escape-key"),
+      ).toBe(true);
     });
   });
 

@@ -460,15 +460,23 @@ mod tests {
     #[test]
     fn drag_trigger_roundtrip_and_invalid_rejection() {
         for id in [
-            "Down", "Up", "Left", "Right", "Space", "Tab", "Fn", "F1", "F8", "F12", "Option",
-            "A", "7",
+            "Down", "Up", "Left", "Right", "Space", "Tab", "Fn", "F1", "F8", "F12", "Option", "A",
+            "7",
         ] {
             let parsed = DragTriggerShortcut::parse(Some(id)).unwrap();
             let round = DragTriggerShortcut::parse(Some(&parsed.id)).unwrap();
             assert_eq!(parsed, round);
         }
 
-        for bad in ["Escape", "Esc", "Return", "Enter", "", "Option+Space", "UnknownKey"] {
+        for bad in [
+            "Escape",
+            "Esc",
+            "Return",
+            "Enter",
+            "",
+            "Option+Space",
+            "UnknownKey",
+        ] {
             assert!(
                 DragTriggerShortcut::parse(Some(bad)).is_err(),
                 "expected {bad} to be rejected"
@@ -572,7 +580,14 @@ mod tests {
             height: 875,
         };
         let top_left = clamp_wheel_placement(10, 10, 320, area);
-        assert_eq!(top_left, WheelPlacement { x: 0, y: 25, size: 320 });
+        assert_eq!(
+            top_left,
+            WheelPlacement {
+                x: 0,
+                y: 25,
+                size: 320
+            }
+        );
         let bottom_right = clamp_wheel_placement(1435, 895, 320, area);
         assert_eq!(
             bottom_right,

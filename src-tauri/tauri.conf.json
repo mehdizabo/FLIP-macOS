@@ -107,6 +107,7 @@
       "../tools/mesh-studio/Mesh Studio.command": "mesh-studio/Mesh Studio.command",
       "../tools/mesh-studio/backends/bake.py": "mesh-studio/backends/bake.py",
       "../tools/mesh-studio/backends/multiview.py": "mesh-studio/backends/multiview.py",
+      "../tools/mesh-studio/backends/trellis.py": "mesh-studio/backends/trellis.py",
       "../tools/mesh-studio/backends/tripo.py": "mesh-studio/backends/tripo.py",
       "../tools/mesh-studio/backends/upscale.py": "mesh-studio/backends/upscale.py",
       "../tools/mesh-studio/macos/MeshStudio.swift": "mesh-studio/macos/MeshStudio.swift",
@@ -119,8 +120,10 @@
       "../tools/mesh-studio/mesh_studio/pipeline.py": "mesh-studio/mesh_studio/pipeline.py",
       "../tools/mesh-studio/scripts/setup_curio.sh": "mesh-studio/scripts/setup_curio.sh",
       "../tools/mesh-studio/scripts/setup_multiview.sh": "mesh-studio/scripts/setup_multiview.sh",
+      "../tools/mesh-studio/scripts/setup_trellis.sh": "mesh-studio/scripts/setup_trellis.sh",
       "../tools/mesh-studio/scripts/setup_tripo.sh": "mesh-studio/scripts/setup_tripo.sh",
-      "../tools/mesh-studio/scripts/setup_upscale.sh": "mesh-studio/scripts/setup_upscale.sh"
+      "../tools/mesh-studio/scripts/setup_upscale.sh": "mesh-studio/scripts/setup_upscale.sh",
+      "../tools/hero-studio/worker.py": "hero-studio/worker.py"
     },
     "macOS": {
       "minimumSystemVersion": "15.0"

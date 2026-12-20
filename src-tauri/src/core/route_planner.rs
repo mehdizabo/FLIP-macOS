@@ -65,7 +65,7 @@ pub enum Category {
 
 /// Extension -> category lookup. The production implementation is backed by the
 /// port's own format tables; tests use [`TableCatalog`].
-pub trait FormatCatalog {
+pub trait FormatCatalog: Send + Sync {
     fn category(&self, extension: &str) -> Option<Category>;
 }
 

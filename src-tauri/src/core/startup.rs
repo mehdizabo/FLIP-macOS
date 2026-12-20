@@ -143,7 +143,9 @@ fn run_launchctl_bounded(args: &[String]) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null());
 
-    let mut child = cmd.spawn().map_err(|e| format!("Failed to spawn launchctl: {e}"))?;
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn launchctl: {e}"))?;
     let start = Instant::now();
     let timeout = Duration::from_secs(2);
     loop {

@@ -18,6 +18,7 @@ const COMPONENT_LABEL_KEYS: Record<MeshStudioComponent, TranslationKey> = {
   curio: "settings.meshstudio.curioLabel",
   multiview: "settings.meshstudio.multiviewLabel",
   upscale: "settings.meshstudio.upscaleLabel",
+  trellis: "settings.meshstudio.trellisLabel",
 };
 
 const COMPONENT_DESC_KEYS: Record<MeshStudioComponent, TranslationKey> = {
@@ -25,6 +26,7 @@ const COMPONENT_DESC_KEYS: Record<MeshStudioComponent, TranslationKey> = {
   curio: "settings.meshstudio.curioDesc",
   multiview: "settings.meshstudio.multiviewDesc",
   upscale: "settings.meshstudio.upscaleDesc",
+  trellis: "settings.meshstudio.trellisDesc",
 };
 
 const COMPONENT_DETAIL_KEYS: Record<MeshStudioComponent, TranslationKey> = {
@@ -32,6 +34,7 @@ const COMPONENT_DETAIL_KEYS: Record<MeshStudioComponent, TranslationKey> = {
   curio: "settings.meshstudio.curioDetail",
   multiview: "settings.meshstudio.multiviewDetail",
   upscale: "settings.meshstudio.upscaleDetail",
+  trellis: "settings.meshstudio.trellisDetail",
 };
 
 const PREREQUISITES: ReadonlyArray<{

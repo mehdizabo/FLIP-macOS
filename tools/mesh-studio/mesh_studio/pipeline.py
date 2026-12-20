@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import shutil
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -28,6 +30,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 BLENDER_EXECUTABLE = Path("/Applications/Blender.app/Contents/MacOS/Blender")
 
 MODES = ("images", "clean")
+GENERATORS = ("tripo", "trellis")
+TRELLIS_SEED = 42
 QUALITY_GRIDS = {"standard": 256, "2k": 384, "4k": 512}
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 MESH_SUFFIXES = frozenset({".obj", ".glb", ".gltf", ".ply"})
@@ -53,7 +57,10 @@ FRAGMENT_KEYS = ("components_before", "components_removed", "faces_removed")
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
-Runner = Callable[[Sequence[str], Path], None]
+#: Prefix of the opt-in progress lines written to stderr by ``--progress``.
+PROGRESS_PREFIX = "MESH_STUDIO_PROGRESS"
+
+Runner = Callable[..., None]
 
 
 class PipelineError(RuntimeError):
@@ -85,6 +92,223 @@ class Options:
     topology: str | None = None
     high_detail: bool = False
     remove_fragments: bool = False
+    generator: str = "tripo"
+    progress: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Progress reporting (opt-in, separate from the manifest and the CLI log)
+
+
+def plan_progress_stages(mode: str, options: Options) -> list[str]:
+    """Return the English stage labels this run will go through.
+
+    The plan depends only on the mode and the options, so ``total`` is known
+    before any work starts and ``completed`` can only count stages that were
+    actually reached. Publication is always the last planned stage: the
+    final event is emitted only after the output directory has been renamed
+    into place.
+    """
+
+    stages: list[str] = []
+    if mode == "images":
+        stages.append("Generating mesh")
+        if options.remove_fragments:
+            stages.append("Removing fragments")
+        if options.reduce:
+            stages.append("Retopologizing mesh")
+        if options.texture is not None:
+            stages.append("Baking texture")
+            if options.upscale:
+                stages.append("Upscaling texture")
+    else:
+        if options.remove_fragments:
+            stages.append("Removing fragments")
+        if options.split:
+            stages.extend(
+                (
+                    "Splitting mesh into parts",
+                    "Computing part budgets",
+                    "Retopologizing parts",
+                    "Merging parts",
+                )
+            )
+        else:
+            stages.append("Retopologizing mesh")
+    stages.append("Publishing output")
+    return stages
+
+
+class ProgressReporter:
+    """Write ``MESH_STUDIO_PROGRESS`` JSON lines to stderr, one per transition.
+
+    Each line is flushed immediately so the interface can follow the run
+    without buffering. ``completed`` counts finished stages, ``total`` is the
+    number of planned stages and ``stage`` is the stage starting now (or
+    ``Done`` after publication).
+
+    A backend may add fine-grained progress for the stage it is running:
+    ``step_completed`` and ``step_total`` are integers scoped to that stage,
+    and the stage label may be replaced by a step label (for example
+    ``Sampling structure``). A consumer may use the step fraction as a work
+    unit inside the current stage, never as a time estimate. The final event,
+    the only one with ``completed == total``, is sent after the atomic rename.
+    """
+
+    def __init__(self, stages: Sequence[str], stream=None) -> None:
+        self.stages = list(stages)
+        self._stream = stream
+        self._index = 0
+        self._finished = False
+        self._broken = False
+
+    def _emit(
+        self,
+        completed: int,
+        stage: str,
+        step_completed: int | None = None,
+        step_total: int | None = None,
+    ) -> None:
+        if self._broken:
+            return
+        payload = {
+            "completed": completed,
+            "total": len(self.stages),
+            "stage": stage,
+        }
+        if step_completed is not None and step_total is not None:
+            payload["step_completed"] = step_completed
+            payload["step_total"] = step_total
+        line = f"{PROGRESS_PREFIX} {json.dumps(payload, separators=(',', ':'))}"
+        stream = self._stream if self._stream is not None else sys.stderr
+        try:
+            print(line, file=stream, flush=True)
+        except (OSError, ValueError):
+            # A closed or broken stderr must never change the pipeline result.
+            self._broken = True
+
+    def start(self) -> None:
+        """Announce the first stage before any expensive work starts."""
+
+        if self.stages:
+            self._emit(0, self.stages[0])
+
+    def advance(self) -> None:
+        """Count one completed stage and announce the next one, if any."""
+
+        if self._finished or self._index >= len(self.stages):
+            return
+        self._index += 1
+        if self._index < len(self.stages):
+            self._emit(self._index, self.stages[self._index])
+
+    def report_step(self, label: str, step_completed: int, step_total: int) -> None:
+        """Announce measured work inside the current stage.
+
+        ``step_completed``/``step_total`` come from the backend's real work
+        units (sampler steps), never from elapsed time. Invalid counts are
+        dropped instead of guessed, and the stage count is never advanced
+        here: only :meth:`advance` and :meth:`finish` can reach ``total``.
+        """
+
+        if self._finished or not self.stages:
+            return
+        step = _step_pair(step_completed, step_total)
+        if step is None:
+            return
+        index = min(self._index, len(self.stages) - 1)
+        stage = label.strip() if isinstance(label, str) else ""
+        self._emit(index, stage or self.stages[index], *step)
+
+    def consume_line(self, line: str) -> None:
+        """Forward one backend progress line, if it is a valid one.
+
+        The backend only describes work inside its own stage, so its
+        ``completed``/``total`` are ignored in favour of this reporter's stage
+        index and plan length; otherwise a child could claim the run finished
+        before publication. Non-progress lines are left alone (they stay in
+        the process diagnostics).
+        """
+
+        event = parse_progress_line(line)
+        if event is None:
+            # Library progress bars redraw with "\r" and can precede our
+            # marker on the same physical line; take the marker itself.
+            marker = PROGRESS_PREFIX + " "
+            index = line.rfind(marker)
+            if index > 0:
+                event = parse_progress_line(line[index:])
+        if event is None or not self.stages:
+            return
+        index = min(self._index, len(self.stages) - 1)
+        stage = event.get("stage") or self.stages[index]
+        step_completed = event.get("step_completed")
+        step_total = event.get("step_total")
+        self._emit(index, stage, step_completed, step_total)
+
+    def finish(self) -> None:
+        """Emit the only event that can read as 100%, after publication."""
+
+        if self._finished:
+            return
+        self._finished = True
+        self._emit(self._index, "Done")
+
+
+def _whole_nonnegative(value: object) -> int | None:
+    """Accept only a finite, whole, non-negative number (never a bool)."""
+
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        number = int(value)
+    else:
+        return None
+    return number if number >= 0 else None
+
+
+def _step_pair(completed: object, total: object) -> tuple[int, int] | None:
+    """Accept a backend step pair only when it is whole and inside its total."""
+
+    done = _whole_nonnegative(completed)
+    count = _whole_nonnegative(total)
+    if done is None or count is None or count <= 0 or done > count:
+        return None
+    return done, count
+
+
+def parse_progress_line(line: str) -> dict | None:
+    """Parse one ``MESH_STUDIO_PROGRESS`` line, or return ``None``.
+
+    The base contract is ``completed``, ``total`` (positive) and an optional
+    ``stage``. ``step_completed``/``step_total`` are optional and only kept as
+    a pair with a positive total and a completed count inside it. Anything
+    malformed is dropped without inventing progress.
+    """
+
+    prefix = PROGRESS_PREFIX + " "
+    if not line.startswith(prefix):
+        return None
+    try:
+        payload = json.loads(line[len(prefix) :])
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    completed = _whole_nonnegative(payload.get("completed"))
+    total = _whole_nonnegative(payload.get("total"))
+    if completed is None or total is None or total <= 0 or completed > total:
+        return None
+    event: dict = {"completed": completed, "total": total}
+    stage = payload.get("stage")
+    if isinstance(stage, str) and stage.strip():
+        event["stage"] = stage
+    step = _step_pair(payload.get("step_completed"), payload.get("step_total"))
+    if step is not None:
+        event["step_completed"], event["step_total"] = step
+    return event
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +326,14 @@ def _validate_target(target: int | None, high_detail: bool) -> None:
         raise UsageError(
             f"--target out of range: {target}; allowed {TARGET_MIN}..{maximum}{extra}"
         )
+
+
+def _validate_reduction(options: Options) -> None:
+    """Validate the target and the topology exclusivity of a retopo run."""
+
+    _validate_target(options.target, options.high_detail)
+    if options.high_detail and options.topology is not None:
+        raise UsageError("--topology must be omitted with --high-detail")
 
 
 def validate_request(
@@ -131,6 +363,8 @@ def validate_request(
         raise UsageError("--texture accepts only 2048 or 4096")
     if options.topology is not None and options.topology not in TOPOLOGIES:
         raise UsageError("--topology accepts only quad or tri")
+    if options.generator not in GENERATORS:
+        raise UsageError("--generator accepts only tripo or trellis")
 
     if mode == "images":
         for path in paths:
@@ -142,64 +376,96 @@ def validate_request(
             raise UsageError("--quality accepts only standard, 2k or 4k")
         if options.split:
             raise UsageError("--split is only available with clean")
+        if options.generator == "trellis" and len(paths) == 1:
+            # TRELLIS takes a single photo and its own fixed grid: it has no
+            # --grid/--colors flags. Multiple images keep using multiview.
+            if options.quality is not None and options.quality != "standard":
+                raise UsageError(
+                    "--quality is not supported with the TRELLIS generator: "
+                    "it always uses the standard grid"
+                )
+            if options.texture is not None:
+                raise UsageError(
+                    "--texture is not supported with the TRELLIS generator"
+                )
+            if options.upscale:
+                raise UsageError(
+                    "--upscale is not supported with the TRELLIS generator"
+                )
         if options.upscale and options.texture is None:
             raise UsageError("--upscale requires --texture")
         if options.reduce:
-            _validate_target(options.target, options.high_detail)
-            if options.high_detail and options.topology is not None:
-                raise UsageError("--topology must be omitted with --high-detail")
+            _validate_reduction(options)
         else:
-            if options.target is not None:
-                raise UsageError("--target requires --reduce")
-            if options.topology is not None:
-                raise UsageError("--topology requires --reduce")
-            if options.high_detail:
-                raise UsageError("--high-detail requires --reduce")
+            for flag, active in (
+                ("--target", options.target is not None),
+                ("--topology", options.topology is not None),
+                ("--high-detail", options.high_detail),
+            ):
+                if active:
+                    raise UsageError(f"{flag} requires --reduce")
         return
 
     # clean
+    if options.generator != "tripo":
+        raise UsageError("--generator is only available with images")
     if len(paths) != 1:
         raise UsageError("clean accepts a single input file")
     source = paths[0]
-    if source.suffix.lower() not in MESH_SUFFIXES:
+    suffix = source.suffix.lower()
+    if suffix not in MESH_SUFFIXES:
         raise UsageError(
             f"unsupported mesh: {source} (OBJ, GLB, GLTF, PLY allowed)"
         )
-    if options.split and source.suffix.lower() != ".obj":
+    if options.split and suffix != ".obj":
         raise UsageError("--split is only available for OBJ files")
-    if options.remove_fragments and source.suffix.lower() != ".obj":
+    if options.remove_fragments and suffix != ".obj":
         raise UsageError(
             f"--remove-fragments is only available for OBJ files: {source} "
             "(convert the mesh to OBJ first)"
         )
-    if options.texture is not None:
-        raise UsageError("--texture is only available with images")
-    if options.upscale:
-        raise UsageError("--upscale is only available with images")
-    if options.quality is not None:
-        raise UsageError("--quality is only available with images")
-    if options.reduce:
-        raise UsageError("--reduce is only available with images")
-    _validate_target(options.target, options.high_detail)
-    if options.high_detail and options.topology is not None:
-        raise UsageError("--topology must be omitted with --high-detail")
+    for flag, active in (
+        ("--texture", options.texture is not None),
+        ("--upscale", options.upscale),
+        ("--quality", options.quality is not None),
+        ("--reduce", options.reduce),
+    ):
+        if active:
+            raise UsageError(f"{flag} is only available with images")
+    _validate_reduction(options)
 
 
 # ---------------------------------------------------------------------------
 # Running processes
 
 
-def subprocess_runner(command: Sequence[str], cwd: Path) -> None:
-    """Run a process and turn any failure into a :class:`StageError`."""
+def subprocess_runner(
+    command: Sequence[str],
+    cwd: Path,
+    on_line: Callable[[str], None] | None = None,
+) -> None:
+    """Run a process and turn any failure into a :class:`StageError`.
+
+    When ``on_line`` is given, stderr is streamed line by line to it while the
+    process runs (still captured for the error message). Without it the
+    behaviour is unchanged.
+    """
 
     argv = [str(part) for part in command]
     try:
-        process = lifecycle.run(
-            argv,
-            cwd=cwd,
-            capture_output=True,
-            text=True,
-        )
+        if on_line is None:
+            process = lifecycle.run(
+                argv,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+            )
+        else:
+            process = lifecycle.run_streaming(
+                argv,
+                cwd=cwd,
+                on_stderr_line=on_line,
+            )
     except OSError as exc:
         raise StageError(f"cannot start process {argv[0]}: {exc}") from exc
     if process.returncode != 0:
@@ -210,6 +476,10 @@ def subprocess_runner(command: Sequence[str], cwd: Path) -> None:
         if details:
             message = f"{message}\n{details}"
         raise StageError(message)
+
+
+#: Marker used by the pipeline to decide whether a runner can stream output.
+setattr(subprocess_runner, "supports_streaming", True)
 
 
 # ---------------------------------------------------------------------------
@@ -231,11 +501,11 @@ def _verify_obj(path: Path) -> None:
     raise StageError(f"invalid OBJ (missing vertices or faces): {path}")
 
 
-def _verify_png(path: Path) -> None:
+def _verify_signature(path: Path, signature: bytes, label: str) -> None:
     with path.open("rb") as handle:
-        header = handle.read(len(PNG_SIGNATURE))
-    if header != PNG_SIGNATURE:
-        raise StageError(f"invalid PNG: {path}")
+        header = handle.read(len(signature))
+    if header != signature:
+        raise StageError(f"invalid {label}: {path}")
 
 
 def _verify_mesh(path: Path) -> None:
@@ -243,19 +513,13 @@ def _verify_mesh(path: Path) -> None:
     if suffix == ".obj":
         _verify_obj(path)
     elif suffix == ".glb":
-        with path.open("rb") as handle:
-            header = handle.read(4)
-        if header != b"glTF":
-            raise StageError(f"invalid GLB: {path}")
+        _verify_signature(path, b"glTF", "GLB")
     elif suffix == ".gltf":
         text = path.read_text(encoding="utf-8", errors="replace").lstrip()
         if not text.startswith("{"):
             raise StageError(f"invalid GLTF: {path}")
     elif suffix == ".ply":
-        with path.open("rb") as handle:
-            header = handle.read(3)
-        if header != b"ply":
-            raise StageError(f"invalid PLY: {path}")
+        _verify_signature(path, b"ply", "PLY")
 
 
 def _verify_file(path: Path, kind: str = "any") -> None:
@@ -267,7 +531,7 @@ def _verify_file(path: Path, kind: str = "any") -> None:
     if kind == "obj":
         _verify_obj(path)
     elif kind == "png":
-        _verify_png(path)
+        _verify_signature(path, PNG_SIGNATURE, "PNG")
     elif kind == "mesh":
         _verify_mesh(path)
 
@@ -411,12 +675,15 @@ class Pipeline:
         curio: object | None = None,
         parts: object | None = None,
         fragments: object | None = None,
+        progress_stream: object | None = None,
     ) -> None:
         self.root = Path(root).resolve() if root is not None else PROJECT_ROOT
         self.runner = runner if runner is not None else subprocess_runner
         self._curio_module = curio
         self._parts_module = parts
         self._fragments_module = fragments
+        self._progress_stream = progress_stream
+        self._progress: ProgressReporter | None = None
         self._stages: list[dict] = []
         self._work: Path | None = None
 
@@ -459,11 +726,18 @@ class Pipeline:
         parent.mkdir(parents=True, exist_ok=True)
 
         self._stages = []
+        self._progress = None
         staging = Path(
             tempfile.mkdtemp(prefix=f".{output_path.name}.tmp-", dir=str(parent))
         )
         self._work = staging
         try:
+            if options.progress:
+                self._progress = ProgressReporter(
+                    plan_progress_stages(mode, options),
+                    stream=self._progress_stream,
+                )
+                self._progress.start()
             manifest = self._execute(mode, resolved_inputs, staging, options)
             manifest["files"] = _collect_files(staging)
             _write_manifest(staging, manifest)
@@ -477,6 +751,9 @@ class Pipeline:
                     f"cannot publish output directory {output_path}: {exc}"
                 ) from exc
             staging = None  # type: ignore[assignment]
+            if self._progress is not None:
+                self._progress.advance()  # the "Publishing output" stage
+                self._progress.finish()
             return manifest
         finally:
             if staging is not None:
@@ -494,7 +771,7 @@ class Pipeline:
             "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "mode": mode,
             "inputs": [_file_entry(path) for path in inputs],
-            "options": self._manifest_options(mode, options),
+            "options": self._manifest_options(mode, options, inputs),
             "output": FINAL_MESH_NAME,
         }
         if mode == "images":
@@ -504,11 +781,18 @@ class Pipeline:
         manifest["stages"] = list(self._stages)
         return manifest
 
-    def _manifest_options(self, mode: str, options: Options) -> dict:
+    def _manifest_options(
+        self, mode: str, options: Options, inputs: Sequence[Path]
+    ) -> dict:
+        trellis = mode == "images" and len(inputs) == 1 and options.generator == "trellis"
         quality = options.quality or "standard"
         return {
+            "generator": options.generator if mode == "images" else None,
             "quality": quality if mode == "images" else None,
-            "grid": QUALITY_GRIDS[quality] if mode == "images" else None,
+            "grid": (
+                QUALITY_GRIDS[quality] if mode == "images" and not trellis else None
+            ),
+            "seed": TRELLIS_SEED if trellis else None,
             "texture": options.texture,
             "upscale": bool(options.upscale),
             "reduce": bool(options.reduce) if mode == "images" else False,
@@ -554,30 +838,59 @@ class Pipeline:
             entry.update(_jsonable(extra))
         self._stages.append(entry)
 
-    def _run_stage(
+    def _finish_stage(
         self,
         name: str,
-        command: Sequence[str],
-        expected: Sequence[tuple[Path, str]],
+        started: float,
+        expected: Sequence[tuple[Path, str]] = (),
+        command: Sequence[str] | None = None,
         extra: dict | None = None,
     ) -> None:
-        argv = [str(part) for part in command]
-        started = time.monotonic()
-        try:
-            self.runner(argv, self.root)
-        except PipelineError:
-            raise
-        except Exception as exc:  # noqa: BLE001 - any error becomes a StageError
-            raise StageError(f"stage {name} failed: {exc}") from exc
+        """Verify a stage's outputs, then append the stage to the manifest."""
+
         for path, kind in expected:
             _verify_file(path, kind)
         self._record(
             name,
             started,
             outputs=[path for path, _ in expected],
-            command=argv,
+            command=command,
             extra=extra,
         )
+
+    def _advance_progress(self) -> None:
+        """Mark one planned stage as done (no-op without --progress)."""
+
+        if self._progress is not None:
+            self._progress.advance()
+
+    def _run_stage(
+        self,
+        name: str,
+        command: Sequence[str],
+        expected: Sequence[tuple[Path, str]],
+        extra: dict | None = None,
+        stream: bool = False,
+    ) -> None:
+        argv = [str(part) for part in command]
+        started = time.monotonic()
+        on_line = None
+        if (
+            stream
+            and self._progress is not None
+            and getattr(self.runner, "supports_streaming", False)
+        ):
+            on_line = self._progress.consume_line
+        try:
+            if on_line is None:
+                self.runner(argv, self.root)
+            else:
+                self.runner(argv, self.root, on_line=on_line)
+        except PipelineError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - any error becomes a StageError
+            raise StageError(f"stage {name} failed: {exc}") from exc
+        self._finish_stage(name, started, expected, command=argv, extra=extra)
 
     # -- shared stages -----------------------------------------------------
 
@@ -598,11 +911,10 @@ class Pipeline:
             )
         except Exception as exc:  # noqa: BLE001
             raise StageError(f"fragment removal failed: {exc}") from exc
-        _verify_file(output, "obj")
-        self._record(
+        self._finish_stage(
             "remove-fragments",
             started,
-            outputs=[output],
+            [(output, "obj")],
             extra=_fragment_metadata(result),
         )
         return output
@@ -631,7 +943,6 @@ class Pipeline:
             )
         except Exception as exc:  # noqa: BLE001
             raise StageError(f"retopology failed ({label}): {exc}") from exc
-        _verify_file(output, "obj")
         extra = {
             "target": effective_target,
             "topology": effective_topology,
@@ -639,7 +950,7 @@ class Pipeline:
         }
         if isinstance(result, dict):
             extra["result"] = result
-        self._record(label, started, outputs=[output], extra=extra)
+        self._finish_stage(label, started, [(output, "obj")], extra=extra)
         return result
 
     # -- images mode -------------------------------------------------------
@@ -652,31 +963,52 @@ class Pipeline:
         dense = work / DENSE_NAME
 
         if len(inputs) == 1:
-            backend_name, backend_script = "tripo", "tripo.py"
+            backend_name = options.generator
+            backend_script = f"{backend_name}.py"
         else:
             backend_name, backend_script = "multiview", "multiview.py"
+        python = self.root / ".local" / backend_name / "bin" / "python"
         command = [
-            str(self.root / ".local" / backend_name / "bin" / "python"),
+            str(python),
             str(self.root / "backends" / backend_script),
         ]
         for image in inputs:
             command.extend(["--image", str(image)])
-        command.extend(["--output", str(dense), "--grid", str(grid)])
-        if options.texture is not None:
-            command.append("--colors")
-        self._run_stage("dense", command, [(dense, "obj")])
+        command.extend(["--output", str(dense)])
+        if backend_name == "trellis":
+            command.extend(["--seed", str(TRELLIS_SEED)])
+            if options.progress:
+                # The backend reports its real sampler steps on stderr; the
+                # pipeline forwards them as step_completed/step_total.
+                command.append("--progress")
+        else:
+            command.extend(["--grid", str(grid)])
+            if options.texture is not None:
+                command.append("--colors")
+        try:
+            self._run_stage("dense", command, [(dense, "obj")], stream=True)
+        except StageError as exc:
+            if backend_name == "trellis" and not python.is_file():
+                raise StageError(
+                    f"TRELLIS is not installed: {python} is missing. "
+                    "Install it from Mesh Studio Settings and try again."
+                ) from exc
+            raise
+        self._advance_progress()
 
         if options.remove_fragments:
             fragments_dir = work / FRAGMENTS_DIR
             cleaned = self._fragments_stage(dense, fragments_dir)
             os.replace(cleaned, dense)
             shutil.rmtree(fragments_dir, ignore_errors=True)
+            self._advance_progress()
 
         current = dense
         if options.reduce:
             reduced = work / FINAL_MESH_NAME
             self._retopo(dense, reduced, options)
             current = reduced
+            self._advance_progress()
 
         if options.texture is not None:
             baked = work / BAKED_NAME
@@ -702,6 +1034,7 @@ class Pipeline:
             self._run_stage(
                 "bake", command, [(baked, "obj"), (texture, "png")]
             )
+            self._advance_progress()
             if options.upscale:
                 enlarged = work / UPSCALED_NAME
                 command = [
@@ -715,6 +1048,7 @@ class Pipeline:
                 self._run_stage("upscale", command, [(enlarged, "png")])
                 os.replace(enlarged, texture)
                 _verify_file(texture, "png")
+                self._advance_progress()
             os.replace(baked, work / FINAL_MESH_NAME)
             current = work / FINAL_MESH_NAME
 
@@ -735,6 +1069,7 @@ class Pipeline:
         fragments_dir = work / FRAGMENTS_DIR
         cleaned = self._fragments_stage(source, fragments_dir)
         try:
+            self._advance_progress()
             self._run_clean_stages(cleaned, work, options)
         finally:
             shutil.rmtree(fragments_dir, ignore_errors=True)
@@ -742,6 +1077,7 @@ class Pipeline:
     def _run_clean_stages(self, source: Path, work: Path, options: Options) -> None:
         if not options.split:
             self._retopo(source, work / FINAL_MESH_NAME, options)
+            self._advance_progress()
             return
 
         raw_dir = work / RAW_PARTS_DIR
@@ -764,6 +1100,7 @@ class Pipeline:
             _verify_file(item, "mesh")
             normalized.append(item)
         self._record("split", started, extra={"parts": len(normalized)})
+        self._advance_progress()
 
         started = time.monotonic()
         try:
@@ -790,6 +1127,7 @@ class Pipeline:
                 "budgets": budgets,
             },
         )
+        self._advance_progress()
 
         retopo_dir = work / PARTS_DIR
         retopo_dir.mkdir()
@@ -804,12 +1142,14 @@ class Pipeline:
                 label=f"retopo:part-{index:03d}",
             )
             retopo_outputs.append(output)
+        self._advance_progress()
 
         started = time.monotonic()
         merged = work / FINAL_MESH_NAME
         merge_obj(retopo_outputs, merged)
         _verify_file(merged, "obj")
         self._record("merge", started, outputs=[merged], extra={"parts": len(retopo_outputs)})
+        self._advance_progress()
         shutil.rmtree(raw_dir, ignore_errors=True)
 
 

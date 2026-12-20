@@ -61,6 +61,10 @@ export const UI_ICONS = {
     `<g ${STROKE_ATTRS}><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5"/><path d="M12 12v9"/><path d="M12 12L4 7.5"/></g>`,
     20,
   ),
+  hero: svg(
+    `<g ${STROKE_ATTRS}><circle cx="12" cy="4.5" r="2.2"/><path d="M12 6.7v5.6"/><path d="M12 8.6l-4 2.2"/><path d="M12 8.6l4 2.2"/><path d="M12 12.3l-3.4 4.4"/><path d="M12 12.3l3.4 4.4"/><circle cx="8" cy="11.6" r="1.1"/><circle cx="16" cy="11.6" r="1.1"/><circle cx="8.2" cy="17.5" r="1.1"/><circle cx="15.8" cy="17.5" r="1.1"/></g>`,
+    20,
+  ),
   vector: svg(
     `<g ${STROKE_ATTRS}><path d="M6 17c3.5-9 8.5-9 12 0"/><rect x="3" y="15" width="4" height="4" rx="1"/><rect x="17" y="15" width="4" height="4" rx="1"/></g>`,
     20,

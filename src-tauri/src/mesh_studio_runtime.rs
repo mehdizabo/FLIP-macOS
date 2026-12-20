@@ -59,6 +59,7 @@ pub(crate) const BUNDLED_FILES: &[&str] = &[
     "Mesh Studio.command",
     "backends/bake.py",
     "backends/multiview.py",
+    "backends/trellis.py",
     "backends/tripo.py",
     "backends/upscale.py",
     "macos/MeshStudio.swift",
@@ -71,6 +72,7 @@ pub(crate) const BUNDLED_FILES: &[&str] = &[
     "mesh_studio/pipeline.py",
     "scripts/setup_curio.sh",
     "scripts/setup_multiview.sh",
+    "scripts/setup_trellis.sh",
     "scripts/setup_tripo.sh",
     "scripts/setup_upscale.sh",
 ];
@@ -549,6 +551,42 @@ mod tests {
             .any(|rel| rel.starts_with("scripts/setup_")));
         assert!(BUNDLED_FILES.contains(&"backends/tripo.py"));
         assert!(BUNDLED_FILES.contains(&"backends/upscale.py"));
+        assert!(BUNDLED_FILES.contains(&"backends/trellis.py"));
+        assert!(BUNDLED_FILES.contains(&"scripts/setup_trellis.sh"));
+    }
+
+    #[test]
+    fn tauri_resource_map_lists_exactly_the_bundled_files() {
+        // The bundle list and the resource map in tauri.conf.json are two
+        // hand-kept copies of the same set: a file added to one but not the
+        // other is either missing at runtime or shipped without being copied.
+        let config_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+        let raw = fs::read_to_string(&config_path).expect("read tauri.conf.json");
+        let config: serde_json::Value = serde_json::from_str(&raw).expect("parse tauri.conf.json");
+        let resources = config["bundle"]["resources"]
+            .as_object()
+            .expect("bundle.resources is an object");
+
+        let prefix = "../tools/mesh-studio/";
+        let mut mapped: Vec<(String, String)> = resources
+            .iter()
+            .filter_map(|(source, target)| {
+                let rel = source.strip_prefix(prefix)?;
+                Some((
+                    rel.to_string(),
+                    target.as_str().unwrap_or_default().to_string(),
+                ))
+            })
+            .collect();
+        mapped.sort();
+
+        let mut expected: Vec<(String, String)> = BUNDLED_FILES
+            .iter()
+            .map(|rel| ((*rel).to_string(), format!("mesh-studio/{rel}")))
+            .collect();
+        expected.sort();
+
+        assert_eq!(mapped, expected);
     }
 
     #[test]

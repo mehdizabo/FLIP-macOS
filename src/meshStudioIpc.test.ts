@@ -58,6 +58,7 @@ const fullStatus = {
   curio: false,
   multiview: true,
   upscale: false,
+  trellis: true,
   blender: true,
   missingTools: ["curio", "upscale"],
   installing: "curio" as MeshStudioComponent | null,
@@ -110,6 +111,7 @@ describe("Mesh Studio IPC in the Tauri runtime", () => {
       expect(status.curio).toBe(false);
       expect(status.multiview).toBe(false);
       expect(status.upscale).toBe(false);
+      expect(status.trellis).toBe(false);
       expect(status.blender).toBe(false);
       expect(status.missingTools).toEqual(["curio"]);
       expect(status.installing).toBeNull();
@@ -122,7 +124,7 @@ describe("Mesh Studio IPC in the Tauri runtime", () => {
     const h = useRuntime(true, () => ({ tripo: true, blender: true }));
     try {
       const status = await getMeshStudioStatus();
-      expect(status.missingTools).toEqual(["curio", "multiview", "upscale"]);
+      expect(status.missingTools).toEqual(["curio", "multiview", "upscale", "trellis"]);
     } finally {
       h.restore();
     }

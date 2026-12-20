@@ -128,7 +128,11 @@ impl JobStaging {
                     }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                     Err(e) if e.raw_os_error() == Some(libc::ENOTSUP) => {
-                        match fs::OpenOptions::new().create_new(true).write(true).open(&dest) {
+                        match fs::OpenOptions::new()
+                            .create_new(true)
+                            .write(true)
+                            .open(&dest)
+                        {
                             Ok(mut out_f) => {
                                 let mut in_f = fs::File::open(staged)?;
                                 io::copy(&mut in_f, &mut out_f)?;
@@ -201,17 +205,22 @@ pub fn delete_job_dir(job_dir: &Path, expected_parent: &Path) -> Result<(), Stag
         .ok_or_else(|| StagingError::UnownedDirectory(job_dir.display().to_string()))?;
 
     if uuid_part.len() != 32 || !uuid_part.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(StagingError::UnownedDirectory(job_dir.display().to_string()));
+        return Err(StagingError::UnownedDirectory(
+            job_dir.display().to_string(),
+        ));
     }
 
     let actual_parent = job_dir
         .parent()
         .ok_or_else(|| StagingError::UnownedDirectory(job_dir.display().to_string()))?;
-    let canon_actual = fs::canonicalize(actual_parent).unwrap_or_else(|_| actual_parent.to_path_buf());
+    let canon_actual =
+        fs::canonicalize(actual_parent).unwrap_or_else(|_| actual_parent.to_path_buf());
     let canon_expected =
         fs::canonicalize(expected_parent).unwrap_or_else(|_| expected_parent.to_path_buf());
     if canon_actual != canon_expected {
-        return Err(StagingError::UnownedDirectory(job_dir.display().to_string()));
+        return Err(StagingError::UnownedDirectory(
+            job_dir.display().to_string(),
+        ));
     }
 
     clean_recursive(job_dir)
@@ -303,7 +312,11 @@ mod tests {
 
         let outputs: Vec<PathBuf> = handles.into_iter().map(|h| h.join().unwrap()).collect();
         let unique: std::collections::HashSet<_> = outputs.iter().collect();
-        assert_eq!(unique.len(), 4, "all 4 concurrent commits must get distinct filenames");
+        assert_eq!(
+            unique.len(),
+            4,
+            "all 4 concurrent commits must get distinct filenames"
+        );
         assert!(dir.path().join("photo.jpg").exists());
         assert!(dir.path().join("photo 2.jpg").exists());
         assert!(dir.path().join("photo 3.jpg").exists());
@@ -339,6 +352,9 @@ mod tests {
             fs::write(job.staged_path("partial.png"), b"incomplete").unwrap();
             assert!(job_path.exists());
         } // dropped without commit or cleanup
-        assert!(!job_path.exists(), "Drop must remove leftover .flip-job-* dir");
+        assert!(
+            !job_path.exists(),
+            "Drop must remove leftover .flip-job-* dir"
+        );
     }
 }

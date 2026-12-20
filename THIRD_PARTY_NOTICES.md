@@ -76,3 +76,11 @@ The native Swift helper (`flip-macos-bridge`) dynamically links Apple's system f
 **Ghostscript** (Artifex, `AGPL-3.0-or-later`) is used for the PDF/A conversion only as an **external program that the user installs**: it is not bundled, not copied and not linked into FLIP, and neither `FLIP.app` nor the `.dmg` contains any of its code. The sRGB colour profile used for the output intent is the one that belongs to the user's own Ghostscript install. FLIP's own short PostScript prefix that embeds the sRGB output intent is **original text written for FLIP**; Ghostscript's own `PDFA_def.ps` is not copied or shipped. **veraPDF** is only a test tool used by the project lead to check results by hand: the app does not use it and it is not bundled.
 
 If you distribute compiled binaries (`FLIP.app` or `.dmg`), retain this notice file and ensure compliance with the license terms (including `Apache-2.0` and `MPL-2.0` notice obligations) for all compiled dependencies in the binary bundle.
+
+---
+
+## Mesh Studio and Hero Studio — Optional Local Tools (NOT Bundled)
+
+**Mesh Studio** (`tools/mesh-studio`) is distributed under `GPL-3.0-only`. It installs optional third-party tools and model weights on demand into `tools/mesh-studio/.local/` (untracked); the repository does not contain their executables or weights. Component licenses and setup notes are listed in [tools/mesh-studio/THIRD_PARTY.md](tools/mesh-studio/THIRD_PARTY.md): TripoSR (MIT), TRELLIS (MIT) with DINOv2 (Apache-2.0), CurioMesh (GPL-3.0-or-later), COLMAP/pycolmap (BSD-3-Clause), Real-ESRGAN (BSD-3-Clause code), and optional U2Net (Apache-2.0) and Blender (external GPL installation).
+
+**Hero Studio** (`tools/hero-studio`) is a headless Blender worker. It bundles no assets and runs only an external Blender installation provided by the user.

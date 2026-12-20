@@ -13,7 +13,12 @@ pub enum NamingError {
 }
 
 pub fn format_extension(format: &str) -> String {
-    match format.trim().trim_start_matches('.').to_ascii_uppercase().as_str() {
+    match format
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_uppercase()
+        .as_str()
+    {
         "JPG" | "JPEG" => "jpg".to_string(),
         "TIFF" | "TIF" => "tiff".to_string(),
         "MARKDOWN" => "md".to_string(),
@@ -130,7 +135,8 @@ pub fn candidate_new_item_path(
     } else {
         format!(" {counter}")
     };
-    let filename = clamp_filename_bytes(base_stem, &counter_part, &ext_with_dot, MAX_FILENAME_BYTES);
+    let filename =
+        clamp_filename_bytes(base_stem, &counter_part, &ext_with_dot, MAX_FILENAME_BYTES);
     dir.join(filename)
 }
 
@@ -180,7 +186,10 @@ mod tests {
         let dir = tempdir().unwrap();
         let src = dir.path().join("report.pdf");
         let page1 = next_available_conversion_path(dir.path(), &src, Some("-p001"), "PNG").unwrap();
-        assert_eq!(page1.file_name().unwrap().to_str().unwrap(), "report-p001.png");
+        assert_eq!(
+            page1.file_name().unwrap().to_str().unwrap(),
+            "report-p001.png"
+        );
 
         fs::write(&page1, b"x").unwrap();
         let page1_dup =
@@ -196,9 +205,14 @@ mod tests {
         let dir = tempdir().unwrap();
         let long_stem = "è🎉".repeat(120); // well over 255 bytes
         let src = dir.path().join(format!("{long_stem}.txt"));
-        let p = candidate_conversion_path(dir.path(), &conversion_stem(&src), Some("-p001"), "PNG", 2);
+        let p =
+            candidate_conversion_path(dir.path(), &conversion_stem(&src), Some("-p001"), "PNG", 2);
         let name = p.file_name().unwrap().to_str().unwrap();
-        assert!(name.len() <= 255, "filename exceeded 255 bytes: {}", name.len());
+        assert!(
+            name.len() <= 255,
+            "filename exceeded 255 bytes: {}",
+            name.len()
+        );
         assert!(name.ends_with("-p001 2.png"));
     }
 
@@ -229,8 +243,12 @@ mod tests {
         // The source already owns `report.pdf`, so the result is the next free numbered name.
         let p = next_available_conversion_path(dir.path(), &src, None, "PDFA").unwrap();
         assert_eq!(p.file_name().unwrap().to_str().unwrap(), "report 2.pdf");
-        let optimize = next_available_conversion_path(dir.path(), &src, None, "OPTIMIZE_PDF").unwrap();
-        assert_eq!(optimize, p, "PDFA and OPTIMIZE_PDF must name results the same way");
+        let optimize =
+            next_available_conversion_path(dir.path(), &src, None, "OPTIMIZE_PDF").unwrap();
+        assert_eq!(
+            optimize, p,
+            "PDFA and OPTIMIZE_PDF must name results the same way"
+        );
         fs::write(&p, b"first").unwrap();
         let p2 = next_available_conversion_path(dir.path(), &src, None, "PDFA").unwrap();
         assert_eq!(p2.file_name().unwrap().to_str().unwrap(), "report 3.pdf");
@@ -249,6 +267,9 @@ mod tests {
         assert_eq!(f1.file_name().unwrap().to_str().unwrap(), "untitled folder");
         fs::create_dir(&f1).unwrap();
         let f2 = next_available_new_item_path(dir.path(), "untitled folder", None).unwrap();
-        assert_eq!(f2.file_name().unwrap().to_str().unwrap(), "untitled folder 2");
+        assert_eq!(
+            f2.file_name().unwrap().to_str().unwrap(),
+            "untitled folder 2"
+        );
     }
 }

@@ -43,7 +43,10 @@ pub fn export_settings(prefs: &AppPreferences) -> Result<String, SettingsIoError
 
 /// Import settings with validation and merge rules.
 /// Keeps machine-specific paths, disables imported watch folders, deduplicates engine advice.
-pub fn import_settings(raw: &str, current: &AppPreferences) -> Result<AppPreferences, SettingsIoError> {
+pub fn import_settings(
+    raw: &str,
+    current: &AppPreferences,
+) -> Result<AppPreferences, SettingsIoError> {
     // Size check
     if raw.len() > MAX_IMPORT_SIZE {
         return Err(SettingsIoError::FileTooLarge);
@@ -207,7 +210,9 @@ mod tests {
     #[test]
     fn import_keeps_current_last_successful_targets() {
         let mut current = AppPreferences::default();
-        current.last_successful_targets.insert("jpg".to_string(), "JPEG".to_string());
+        current
+            .last_successful_targets
+            .insert("jpg".to_string(), "JPEG".to_string());
 
         let mut imported = AppPreferences::default();
         imported
@@ -218,7 +223,10 @@ mod tests {
         let result = import_settings(&exported, &current).unwrap();
 
         assert_eq!(
-            result.last_successful_targets.get("jpg").map(|s| s.as_str()),
+            result
+                .last_successful_targets
+                .get("jpg")
+                .map(|s| s.as_str()),
             Some("JPEG")
         );
         assert!(!result.last_successful_targets.contains_key("pdf"));
@@ -229,16 +237,14 @@ mod tests {
         let current = AppPreferences::default();
 
         let mut imported = AppPreferences::default();
-        imported.watch_folders = vec![
-            crate::core::preferences::WatchFolderRule {
-                id: "rule1".to_string(),
-                folder_path: "/imported/folder".to_string(),
-                enabled: true,
-                include_extensions: vec!["jpg".to_string()],
-                target_extension: "png".to_string(),
-                delete_source_to_trash: false,
-            },
-        ];
+        imported.watch_folders = vec![crate::core::preferences::WatchFolderRule {
+            id: "rule1".to_string(),
+            folder_path: "/imported/folder".to_string(),
+            enabled: true,
+            include_extensions: vec!["jpg".to_string()],
+            target_extension: "png".to_string(),
+            delete_source_to_trash: false,
+        }];
 
         let exported = export_settings(&imported).unwrap();
         let result = import_settings(&exported, &current).unwrap();
@@ -309,8 +315,12 @@ mod tests {
         let result = import_settings(&exported, &AppPreferences::default()).unwrap();
 
         assert_eq!(result.dismissed_engine_advice.len(), 2);
-        assert!(result.dismissed_engine_advice.contains(&"ffmpeg".to_string()));
-        assert!(result.dismissed_engine_advice.contains(&"pandoc".to_string()));
+        assert!(result
+            .dismissed_engine_advice
+            .contains(&"ffmpeg".to_string()));
+        assert!(result
+            .dismissed_engine_advice
+            .contains(&"pandoc".to_string()));
     }
 
     #[test]

@@ -374,7 +374,7 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
         }
         "escape" => {
             let is_open = state.wheel.lock().map(|g| g.is_open).unwrap_or(false);
-            if !is_open {
+            if !is_open || crate::hero_pickers::hero_panel_open() {
                 return;
             }
             if state.is_converting.load(Ordering::Relaxed) {

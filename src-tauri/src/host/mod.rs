@@ -505,6 +505,23 @@ pub fn resolve_wav_path_from(
         .filter(|dev| dev.is_file())
 }
 
+/// `HERO_RETARGET`: the Tools-face token for a 3D selection Hero Studio can retarget.
+///
+/// FBX/GLB/GLTF carry a rig and animation; OBJ is a static mesh, so Hero Studio treats it
+/// as a static pose instead of an animated retarget.
+pub const HERO_RETARGET_TOKEN: &str = "HERO_RETARGET";
+
+/// Extensions Hero Studio accepts as a retarget input (lower-case, no dot).
+pub const HERO_RETARGET_EXTS: &[&str] = &["fbx", "glb", "gltf", "obj"];
+
+/// True when the selection is non-empty and every file is a 3D format Hero Studio can open.
+pub fn supports_hero_retarget_paths(paths: &[PathBuf]) -> bool {
+    !paths.is_empty()
+        && paths
+            .iter()
+            .all(|path| HERO_RETARGET_EXTS.contains(&ext_lower(path).as_str()))
+}
+
 pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> InspectFilesResult {
     if paths.is_empty() {
         return InspectFilesResult {
@@ -548,6 +565,10 @@ pub fn inspect_paths_with_prefs(paths: &[String], prefs: &AppPreferences) -> Ins
             // Supported images can also be handed to Mesh Studio instead of converted.
             if crate::mesh_studio::supports_image_paths(&valid) {
                 tool_actions.push(crate::mesh_studio::OPEN_MESH_STUDIO_TOKEN.to_string());
+            }
+            // Rigged 3D models (and static OBJ meshes) can be retargeted in Hero Studio.
+            if supports_hero_retarget_paths(&valid) {
+                tool_actions.push(HERO_RETARGET_TOKEN.to_string());
             }
             let (image_width, image_height) =
                 if family == Some(FormatFamily::Image) && !valid.is_empty() {
@@ -1091,6 +1112,38 @@ mod tests {
             &[
                 dir.path().join("photo.png").to_string_lossy().into_owned(),
                 dir.path().join("photo.heic").to_string_lossy().into_owned(),
+            ],
+            &prefs,
+        );
+        assert!(!mixed.tool_actions.contains(&token));
+    }
+
+    #[test]
+    fn inspect_paths_offers_hero_retarget_only_for_rigged_3d_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let prefs = AppPreferences::default();
+        let token = HERO_RETARGET_TOKEN.to_string();
+        let inspect = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, [0u8; 8]).unwrap();
+            inspect_paths_with_prefs(&[path.to_string_lossy().into_owned()], &prefs)
+        };
+
+        // Rigged formats plus OBJ (a static mesh: Hero Studio poses it instead of retargeting).
+        for name in ["character.fbx", "character.glb", "character.gltf", "character.obj", "HERO.FBX"] {
+            let payload = inspect(name);
+            assert!(payload.tool_actions.contains(&token), "{name}: {:?}", payload.tool_actions);
+        }
+        // Other 3D formats, images and documents are not Hero Studio inputs.
+        for name in ["model.stl", "model.ply", "model.dae", "photo.png", "notes.pdf"] {
+            let payload = inspect(name);
+            assert!(!payload.tool_actions.contains(&token), "{name}: {:?}", payload.tool_actions);
+        }
+        // A mixed selection is only offered when every file is a Hero Studio input.
+        let mixed = inspect_paths_with_prefs(
+            &[
+                dir.path().join("character.fbx").to_string_lossy().into_owned(),
+                dir.path().join("model.stl").to_string_lossy().into_owned(),
             ],
             &prefs,
         );

@@ -8,6 +8,9 @@ The original code in this directory is distributed under [GPL-3.0-only](LICENSE)
 | [Blender](https://www.blender.org/about/license/) | Bake in an external process, GNU GPL, separate installation. |
 | [COLMAP / pycolmap](https://github.com/colmap/colmap) | Multi-view camera alignment on CPU, BSD-3-Clause. Depth estimation and meshing use NumPy and [SciPy](https://scipy.org/) (BSD-3-Clause); Pillow (HPND) loads the photos. No model weights required. |
 | [TripoSR](https://github.com/VAST-AI-Research/TripoSR) | MIT code; [stabilityai/TripoSR checkpoint](https://huggingface.co/stabilityai/TripoSR) MIT. The script verifies the checkpoint with SHA-256. |
+| [TRELLIS](https://github.com/microsoft/TRELLIS) / [trellis-mac-mps](https://github.com/vinayapathak/trellis-mac-mps) | MIT code; [microsoft/TRELLIS-image-large](https://huggingface.co/microsoft/TRELLIS-image-large) weights MIT. Optional single-photo backend; `setup_trellis.sh` checks the licenses and asks before downloading. |
+| [DINOv2](https://github.com/facebookresearch/dinov2) | Apache-2.0 source and checkpoint, used as the TRELLIS image conditioner. |
+| [U2Net](https://github.com/xuebinqin/U-2-Net) | Apache-2.0 optional background-removal weights for TRELLIS (`setup_trellis.sh --with-rembg`). |
 | [DINO ViT-B/16](https://huggingface.co/facebook/dino-vitb16) | Apache-2.0 configuration only, without downloading separate DINO weights. |
 | [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) | BSD-3-Clause code. The optional setup downloads the [x2plus checkpoint](https://github.com/xinntao/Real-ESRGAN/releases/tag/v0.2.1) and verifies its SHA-256. No distinct license has been verified for the weights file: do not assume redistribution rights from the code alone. |
 

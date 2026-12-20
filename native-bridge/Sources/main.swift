@@ -35,6 +35,8 @@ func printUsage() {
       pick-file check
       pick-file open [--title T]
       pick-file save [--title T] [--default-name NAME]
+      pick-hero character
+      pick-hero output
     """
     print(usage)
 }
@@ -422,6 +424,19 @@ func runCLI() {
 
         default:
             failExit("Unknown pick-file subcommand: \(subcommand)")
+        }
+
+    case "pick-hero":
+        guard args.count >= 2 else { failExit("pick-hero <character|output>") }
+        switch args[1] {
+        case "character":
+            writeJSON(FilePanels.pickHeroCharacter())
+
+        case "output":
+            writeJSON(FilePanels.pickHeroOutput())
+
+        default:
+            failExit("Unknown pick-hero subcommand: \(args[1])")
         }
 
     default:

@@ -2,12 +2,13 @@ import { beforeEach, describe, expect, test } from "bun:test";
 import { EN_STRINGS, IT_STRINGS, t } from "../i18n";
 import * as mesh from "./MeshStudioSettings";
 
-type MeshStudioComponent = "tripo" | "curio" | "multiview" | "upscale";
+type MeshStudioComponent = "tripo" | "curio" | "multiview" | "upscale" | "trellis";
 type MeshStudioStatus = {
   tripo: boolean;
   curio: boolean;
   multiview: boolean;
   upscale: boolean;
+  trellis: boolean;
   blender: boolean;
   missingTools: string[];
   installing: MeshStudioComponent | null;
@@ -18,6 +19,7 @@ const baseStatus: MeshStudioStatus = {
   curio: false,
   multiview: false,
   upscale: false,
+  trellis: false,
   blender: false,
   missingTools: [],
   installing: null,
@@ -180,7 +182,13 @@ describe("Mesh Studio i18n", () => {
 
 describe("Mesh Studio status helpers", () => {
   test("component order is stable and readiness maps to each boolean", () => {
-    expect(mesh.MESH_STUDIO_COMPONENTS).toEqual(["tripo", "curio", "multiview", "upscale"]);
+    expect(mesh.MESH_STUDIO_COMPONENTS).toEqual([
+      "tripo",
+      "curio",
+      "multiview",
+      "upscale",
+      "trellis",
+    ]);
     const status: MeshStudioStatus = { ...baseStatus, tripo: true, upscale: true };
     expect(mesh.meshStudioComponentReady(status, "tripo")).toBe(true);
     expect(mesh.meshStudioComponentReady(status, "curio")).toBe(false);
@@ -236,7 +244,7 @@ describe("Mesh Studio status helpers", () => {
     expect(
       mesh.meshStudioExtraMissingTools({
         ...baseStatus,
-        missingTools: ["tripo", "curio", "multiview", "upscale", "blender", "git"],
+        missingTools: ["tripo", "curio", "multiview", "upscale", "trellis", "blender", "git"],
       }),
     ).toEqual(["git"]);
   });
@@ -271,11 +279,12 @@ describe("Mesh Studio settings controller", () => {
     expect(ipcCalls.status).toBe(1);
 
     const html = controller.render("en");
-    expect(html).toContain("0 of 4 components ready");
+    expect(html).toContain("0 of 5 components ready");
     expect(html).toContain("Image to model");
     expect(html).toContain("Retopology");
     expect(html).toContain("Multi-photo reconstruction");
     expect(html).toContain("Texture upscale");
+    expect(html).toContain("TRELLIS image to 3D");
     expect(html).toContain("Blender");
     expect(html).toContain("uv (Python environments)");
 
@@ -316,7 +325,7 @@ describe("Mesh Studio settings controller", () => {
     await flush();
     expect(ipcCalls.installs).toEqual(["tripo"]);
     expect(controller.render("en")).toContain("Image to model installed.");
-    expect(controller.render("en")).toContain("1 of 4 components ready");
+    expect(controller.render("en")).toContain("1 of 5 components ready");
     expect(controller.render("en")).not.toContain('role="dialog"');
     controller.dispose();
   });

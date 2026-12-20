@@ -42,13 +42,14 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Iterator, Mapping, Sequence
+from typing import Callable, Iterator, Mapping, Sequence
 
 __all__ = [
     "DEFAULT_GRACE_SECONDS",
     "OWNER_ENV_VAR",
     "ProcessSupervisor",
     "run",
+    "run_streaming",
     "shutdown_guard",
     "supervisor",
 ]
@@ -212,6 +213,89 @@ class ProcessSupervisor:
                     self._groups.discard(process.pid)
         return subprocess.CompletedProcess(
             command, process.returncode, out, err
+        )
+
+    def run_streaming(
+        self,
+        argv: Sequence[str],
+        *,
+        cwd: Path | str | None = None,
+        on_stderr_line: Callable[[str], None] | None = None,
+        env: Mapping[str, str] | None = None,
+    ) -> subprocess.CompletedProcess:
+        """Run ``argv`` in a supervised group, streaming stderr lines.
+
+        Behaves like :meth:`run` (same group registration and same kill on
+        cancellation), but stderr is read line by line and each line is passed
+        to ``on_stderr_line`` as it arrives. stdout is drained on a separate
+        thread so a chatty child can never deadlock on a full pipe. The
+        returned ``CompletedProcess`` carries the full captured stdout/stderr,
+        so callers keep the diagnostics they had with :meth:`run`.
+        """
+
+        command = [os.fspath(part) for part in argv]
+        with self._lock:
+            self._prune()
+            process = subprocess.Popen(
+                command,
+                cwd=None if cwd is None else os.fspath(cwd),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                errors="replace",
+                bufsize=1,
+                env=None if env is None else dict(env),
+                start_new_session=True,
+                close_fds=True,
+            )
+            self._groups.add(process.pid)
+            self._report(process.pid)
+
+        stdout_chunks: list[str] = []
+
+        def drain_stdout() -> None:
+            stream = process.stdout
+            if stream is None:
+                return
+            try:
+                for line in stream:
+                    stdout_chunks.append(line)
+            except (OSError, ValueError):
+                pass
+
+        reader = threading.Thread(
+            target=drain_stdout, name="mesh-studio-stdout-drain", daemon=True
+        )
+        reader.start()
+        stderr_chunks: list[str] = []
+        try:
+            try:
+                if process.stderr is not None:
+                    for line in process.stderr:
+                        stderr_chunks.append(line)
+                        if on_stderr_line is not None:
+                            on_stderr_line(line.rstrip("\r\n"))
+                process.wait()
+            except BaseException:
+                _terminate_groups([process.pid], self.grace)
+                try:
+                    process.wait(timeout=self.grace + KILL_WAIT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    with contextlib.suppress(OSError):
+                        process.wait(timeout=KILL_WAIT_SECONDS)
+                raise
+        finally:
+            reader.join(timeout=KILL_WAIT_SECONDS)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    with contextlib.suppress(OSError, ValueError):
+                        stream.close()
+            with self._lock:
+                if not _group_alive(process.pid):
+                    self._groups.discard(process.pid)
+        return subprocess.CompletedProcess(
+            command, process.returncode, "".join(stdout_chunks), "".join(stderr_chunks)
         )
 
     # -- termination -------------------------------------------------------
@@ -469,6 +553,26 @@ def run(
         timeout=timeout,
         capture_output=capture_output,
         text=text,
+        env=env,
+    )
+
+
+def run_streaming(
+    argv: Sequence[str],
+    *,
+    cwd: Path | str | None = None,
+    on_stderr_line: Callable[[str], None] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    """Run a command in a supervised group, streaming stderr lines.
+
+    See :meth:`ProcessSupervisor.run_streaming`.
+    """
+
+    return supervisor().run_streaming(
+        argv,
+        cwd=cwd,
+        on_stderr_line=on_stderr_line,
         env=env,
     )
 
