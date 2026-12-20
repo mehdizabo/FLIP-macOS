@@ -1,0 +1,132 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "FLIP",
+  "version": "1.0.0",
+  "identifier": "com.thetinyfoundry.flip.mac",
+  "build": {
+    "beforeDevCommand": "pnpm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "pnpm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "macOSPrivateApi": true,
+    "windows": [
+      {
+        "label": "wheel",
+        "title": "FLIP",
+        "url": "index.html#wheel",
+        "width": 440,
+        "height": 440,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "shadow": false,
+        "resizable": false,
+        "visible": false,
+        "focus": false,
+        "focusable": false,
+        "visibleOnAllWorkspaces": true
+      },
+      {
+        "label": "settings",
+        "title": "FLIP Settings",
+        "url": "index.html#settings",
+        "width": 780,
+        "height": 600,
+        "minWidth": 680,
+        "minHeight": 500,
+        "resizable": true,
+        "visible": false,
+        "transparent": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "windowEffects": {
+          "effects": ["sidebar"],
+          "state": "followsWindowActiveState"
+        }
+      },
+      {
+        "label": "batch",
+        "title": "FLIP — Batch Converter",
+        "url": "index.html#batch",
+        "width": 660,
+        "height": 540,
+        "minWidth": 560,
+        "minHeight": 440,
+        "resizable": true,
+        "visible": false,
+        "transparent": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "windowEffects": {
+          "effects": ["underWindowBackground"],
+          "state": "followsWindowActiveState"
+        }
+      },
+      {
+        "label": "onboarding",
+        "title": "Welcome to FLIP",
+        "url": "index.html#onboarding",
+        "width": 620,
+        "height": 480,
+        "resizable": false,
+        "visible": false,
+        "transparent": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true,
+        "windowEffects": {
+          "effects": ["underWindowBackground"],
+          "state": "followsWindowActiveState"
+        }
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "resources/flip-tick.wav": "resources/flip-tick.wav",
+      "resources/flip-error.wav": "resources/flip-error.wav",
+      "resources/flip-success.wav": "resources/flip-success.wav",
+      "../native-bridge/bin/flip-macos-bridge": "flip-macos-bridge",
+      "../tools/mesh-studio/LICENSE": "mesh-studio/LICENSE",
+      "../tools/mesh-studio/THIRD_PARTY.md": "mesh-studio/THIRD_PARTY.md",
+      "../tools/mesh-studio/README.md": "mesh-studio/README.md",
+      "../tools/mesh-studio/Mesh Studio.command": "mesh-studio/Mesh Studio.command",
+      "../tools/mesh-studio/backends/bake.py": "mesh-studio/backends/bake.py",
+      "../tools/mesh-studio/backends/multiview.py": "mesh-studio/backends/multiview.py",
+      "../tools/mesh-studio/backends/trellis.py": "mesh-studio/backends/trellis.py",
+      "../tools/mesh-studio/backends/tripo.py": "mesh-studio/backends/tripo.py",
+      "../tools/mesh-studio/backends/upscale.py": "mesh-studio/backends/upscale.py",
+      "../tools/mesh-studio/macos/MeshStudio.swift": "mesh-studio/macos/MeshStudio.swift",
+      "../tools/mesh-studio/mesh_studio/__init__.py": "mesh-studio/mesh_studio/__init__.py",
+      "../tools/mesh-studio/mesh_studio/__main__.py": "mesh-studio/mesh_studio/__main__.py",
+      "../tools/mesh-studio/mesh_studio/curio.py": "mesh-studio/mesh_studio/curio.py",
+      "../tools/mesh-studio/mesh_studio/fragments.py": "mesh-studio/mesh_studio/fragments.py",
+      "../tools/mesh-studio/mesh_studio/lifecycle.py": "mesh-studio/mesh_studio/lifecycle.py",
+      "../tools/mesh-studio/mesh_studio/parts.py": "mesh-studio/mesh_studio/parts.py",
+      "../tools/mesh-studio/mesh_studio/pipeline.py": "mesh-studio/mesh_studio/pipeline.py",
+      "../tools/mesh-studio/scripts/setup_curio.sh": "mesh-studio/scripts/setup_curio.sh",
+      "../tools/mesh-studio/scripts/setup_multiview.sh": "mesh-studio/scripts/setup_multiview.sh",
+      "../tools/mesh-studio/scripts/setup_trellis.sh": "mesh-studio/scripts/setup_trellis.sh",
+      "../tools/mesh-studio/scripts/setup_tripo.sh": "mesh-studio/scripts/setup_tripo.sh",
+      "../tools/mesh-studio/scripts/setup_upscale.sh": "mesh-studio/scripts/setup_upscale.sh",
+      "../tools/hero-studio/worker.py": "hero-studio/worker.py"
+    },
+    "macOS": {
+      "minimumSystemVersion": "15.0"
+    }
+  }
+}

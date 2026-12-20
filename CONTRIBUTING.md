@@ -1,9 +1,21 @@
 # Contributing
-Build on Windows using README.md. Keep changes scoped and include validation relevant to the behavior you change.
 
-Do not commit conversion inputs, generated output, raw logs, local paths, credentials, packaged third-party executables or proprietary assets.
-Preserve original source files. Keep Copy-only drag/drop, no-overwrite output commits and user-owned shell integration.
-Clearly separate automated checks, off-screen renders, native desktop evidence and user acceptance.
+Build and test on Apple Silicon macOS using [README.md](README.md). Keep changes focused, preserve existing safety invariants, and include verification relevant to the behavior you modify.
 
-Before changing codecs or document engines, test signatures, decode/readback, filename collisions, cancellation and cleanup. Test swapped mouse buttons and Ctrl-before/Ctrl-during behavior for input changes.
-The CI input checks are not proof of physical Explorer drag/drop.
+## Ground Rules
+
+- **Never commit secrets or private artifacts**: Do not commit test fixtures with personal documents, raw logs, local paths, credentials, `.app`/`.dmg` binaries, or packaged third-party executables. Run `./scripts/audit-repository.sh` before preparing a PR or source archive.
+- **Preserve zero-overwrite safety**: Original files must never be modified or overwritten. Keep staged `.flip-job-<uuid>` execution, `renamex_np(RENAME_EXCL)` commits with Finder-style collision suffixes, symlink/alias/iCloud/network-volume refusal, container decompression limits, and offline SVG/HTML sanitization intact.
+- **Keep inline rename scoped**: Trigger Finder inline rename (`Return`) only for `Create New File`, never on conversions.
+- **Separate automated checks from live desktop QA**: Automated `bun test`, `cargo test`, DOM E2E shims, and CLI smoke tests are **not** proof of physical Finder drag-and-drop, mixed-DPI WindowServer placement, or VoiceOver audio behavior. Record automated results in `TEST_RESULTS.md` and physical GUI results in `ACCEPTANCE.md`.
+
+## Verification Commands
+
+```bash
+./native-bridge/build.sh
+pnpm exec tsc --noEmit && pnpm run build && bun test
+cd src-tauri && cargo clippy --all-targets -- -D warnings && cargo test
+./scripts/audit-repository.sh
+```
+
+Before changing codecs, document/spreadsheet engines, or input gating, test file signatures, readback roundtrips, filename collisions, cancellation cleanup, and both trigger-first / drag-first orderings.

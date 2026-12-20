@@ -1,64 +1,39 @@
-# Pre-publication review — 22 October 2026
+# Pre-Release Readiness Review (`FLIP-macOS-port` v0.1.0)
 
-Historical review. For the current publication and package contents, see [publication status](docs/PUBLICATION-STATUS.md). The binary-notice gaps recorded below were addressed by the packaging script and its included licenses; remaining hardware and listening limits are not promoted to passing tests.
+This review evaluates the current source repository, local Apple Silicon (`arm64`) `.app` and `.dmg` release artifacts, and verification evidence. Automated checks do **not** replace physical WindowServer desktop acceptance or Apple Developer ID notarization.
 
-Current candidate: **0.4.0-beta.3**. Read [current shortcuts and validation](docs/CUSTOM-SHORTCUTS.md), [the initial 23 October audit](docs/AUDIT-2026-10-23.md), [Windows installation](docs/WINDOWS-INSTALL.md) and [controlled publication plan](docs/PUBLICATION-PLAN.md) first. Ctrl activation and SoundPlayer described in this historical beta.1 review have been replaced. Native drag/audio and clean-machine release gates remain open; no publication occurred.
+## Overall Status
 
-Candidate: **Flip 0.4.0-beta.1**. This review covers the source project, local Windows application, build inputs and publication contents. No GitHub repository, push or public release was created.
+- **Source Repository & Local Ad-Hoc Developer Builds**: **READY (with documented local-build caveats)** — all automated Rust, TypeScript, DOM E2E, stress/latency, privacy audit, `.app` bundle, `.dmg` mount, isolated installer, Homebrew Cask syntax/style, and live bundled CLI smoke tests pass on `macOS 27.2.1` (`arm64`).
+- **Public Unattended End-User Binary Distribution**: **HOLD PENDING NOTARIZATION & PHYSICAL GUI QA** — public distribution requires an Apple Developer ID signature + Apple notarization (currently ad-hoc signed locally) and completion of the physical WindowServer checklist in [ACCEPTANCE.md](ACCEPTANCE.md).
 
-## Decision
+## Verification Matrix
 
-**Do not publish an executable release yet.** The source can be reviewed as an experimental beta candidate, but post-restart validation, broader native acceptance and bundle review are still required. Calling it beta does not remove those limitations.
-
-## Results
-
-| Area | Evidence | Status |
+| Area | Evidence & Scope | Status |
 |---|---|---|
-| Build | Release build/publish, zero compiler errors or warnings | PASS |
-| Conversion correctness | 99 checks / 57 conversion cases, zero failed with LibreOffice 26.8.1 | PASS for tested fixtures, before requested restart |
-| Input, layout, audio, bounds | 45 checks, zero failed | PASS for tested logic |
-| Native user interface | TXT to PDF/DOCX/HTML/JPG from the real multi-output panel; four outputs, zero errors; source hash unchanged | PASS for this flow |
-| Core without Pandoc | Isolated local runtime converted TXT to PDF/JPG and PDF to TXT | PASS |
-| Dynamic wheel | All twelve TXT outputs visible in WPF render; geometry tested at 1/2/3/6/8/12 sectors | PASS for render/geometry |
-| Full physical drag/display matrix | Prior user drag success; mixed-DPI monitors and new wheel interaction not fully qualified | REVIEW |
-| Audio | Original 40 ms tic, PCM/content checks; earlier intermittent silence was not reproduced conclusively | REVIEW on output devices |
-| Startup | Owned per-user registration/readback and quiet launch; actual next sign-in/reboot not observed | REVIEW |
-| Dependencies | Locked restore with NuGet audit enabled succeeded; no NuGet advisories reported for the resolved graph | PASS for that feed/check |
-| LibreOffice | Authorized upgrade to 26.8.1.1; official checksum and Authenticode signature verified; installer exit 3010 requests restart | REVIEW after Windows restart |
-| Source/privacy | Tracked-file and historical pattern scan, ignored private material, original assets; no configured sensitive-pattern matches | PASS for scan scope |
-| Native notices/signing | Source licenses documented; full executable bundle notices/source obligations and signed distribution remain unfinished | BLOCK for executable release |
+| **Native Swift Bridge (`flip-macos-bridge`)** | Compiled cleanly via `/usr/bin/swiftc -O -target arm64-apple-macosx15.0` with Command Line Tools only | **PASS** |
+| **Frontend TypeScript, Vite & Bun Suite** | `npx tsc --noEmit` (0 errors), `npm run build` (21 modules), `bun test` (**42/42 passed**, 1,914 assertions: unit + contract + i18n + in-memory DOM E2E across all 4 views) | **PASS** |
+| **Rust Linting & Test Suite** | `cargo clippy --all-targets -- -D warnings` (0 warnings), `cargo test` offline suite (**99/99 passed**, 1 `#[ignore]` live GitHub test: 68 unit + 20 integration + 9 IPC + 2 stress/perf) | **PASS** |
+| **Bundle, Codesign & DMG Packaging** | `./scripts/build-macos.sh --dmg` (`22.68 MiB` `FLIP.app`) + `./scripts/package-dmg.sh --update-cask` (`8.7 MiB` `.dmg`, SHA-256 `1ba78ab86fefb291078c3df6702d6b343a60d847ad926c7ff3fb1f67dd24b7ae`), `codesign --verify --deep --strict` on `.app` & `.dmg`, `hdiutil attach` mount & `/Applications` symlink check | **PASS (Ad-Hoc Signed)** |
+| **Local Installer & Uninstaller** | Isolated `HOME` / `--dest` dry-run, install, Quick Actions `plutil -lint`, CLI symlink, fail-fast refusal on regular file collision, and `--uninstall` cleanup | **PASS (Isolated Sandbox)** |
+| **Homebrew Cask** | `ruby -c packaging/homebrew/flip.rb` and `brew style packaging/homebrew/flip.rb` (with `brew developer off` afterward) | **PASS** |
+| **Bundled Release CLI Smokes** | Live `FLIP.app/Contents/MacOS/flip` CLI checks across `CSV <-> XLSX <-> JSON`, `new yaml/pdf`, `FB2`/`RST`/`EPUB`, `SVG -> ICO`, `ANIMATE_GIF`, `ZIP`/`UNZIP`, `WAV -> FLAC/CAF`, `OPTIMIZE_PDF`, `REMOVE_BG`, and `flip preview` | **PASS** |
+| **Repository Privacy & Source Export** | `./scripts/audit-repository.sh` and `./scripts/export-source.sh` clean ZIP verification | **PASS** |
+| **Physical Finder Drag, Hotkeys & Spaces** | Real Finder drag + `CGEventTap`, Mouse Buttons `2`/`3`/`4`, `Option+Shift+Space`, Full-Screen Spaces, mixed-DPI multi-monitor edges | **OPEN ([ACCEPTANCE.md](ACCEPTANCE.md))** |
+| **Live WindowServer UI, Audio & VoiceOver** | Physical `WKWebView` interaction, acoustic `flip-tick.wav`, Force Touch haptics, `Reduce Motion`/`Reduce Transparency`, VoiceOver (`Cmd+F5`), LaunchAgent reboot persistence | **OPEN ([ACCEPTANCE.md](ACCEPTANCE.md))** |
+| **Apple iWork & Optional Pandoc Live Host** | `Pages.app` / `Numbers.app` / `Keynote.app` and `pandoc` are not installed on this host; missing-tool handling and zero-Pandoc pure-Rust engines verified instead | **UNVERIFIED ON HOST** |
+| **macOS 15 / macOS 26 & CI Runner** | Built with `-target arm64-apple-macosx15.0`, tested on `macOS 27.2.1` (`26B131`); physical macOS 15/26 hardware and live GitHub `macos-15` CI not yet executed | **OPEN** |
+| **Developer ID Signing & Notarization** | Hooks present in `scripts/sign-local.sh` and `scripts/package-dmg.sh`; requires paid Apple Developer certificate and `notarytool` credentials | **BLOCKED FOR PUBLIC BINARY** |
 
-## Findings corrected
+## Key Safety & Hardening Controls Verified
 
-- Fixed eight-slot wheel hid supported destinations. It now exposes every available output, including RTF/ODT and newly tested FB2/RST.
-- TXT native PDF/image options and PDF native TXT extraction no longer require Pandoc.
-- Published output no longer silently discovers a developer's downloaded engine in an ancestor folder; development fallback is scoped to a source project.
-- FB2's handling of plain/code text initially lost content during readback. A controlled paragraph-normalizing filter fixed it; readback now passes. The failed runs remain private evidence.
-- External-tool timeout is reported separately from user cancellation.
-- A post-upgrade run found five LibreOffice failures with a long temporary-profile path. Profiles now use a short isolated Windows temporary directory with cleanup; all 99 checks, including deep-folder conversion, pass. External-tool errors include exit codes.
-- Compressed DOCX/ODT/EPUB inputs have expanded-size and entry-count checks before conversion.
-- Empty/oversized CLI batches and absent output formats are rejected.
-- The panel cannot replace sources or re-enable conversion during a running job.
-- Hidden global Ctrl+Alt registrations were removed; Ctrl observation and tray actions are the supported interface.
-- Diagnostics moved outside the application folder into the user's local data, with bounded rotation.
-- Debug source paths are mapped to a neutral build prefix. Raw logs, caches, prototypes, backups and runtime packages are excluded from source exports.
-- Source formatting and dependency lock handling were normalized.
+- Zero-overwrite atomic `.flip-job-<uuid>` staging with `renamex_np(RENAME_EXCL)` commits and Finder collision suffixes (`stem 2.ext`).
+- Symlink, Finder alias, undownloaded `.icloud` stub, and non-local volume rejection (`validate_input_files`).
+- `40 MP` image decode ceilings, `200`-page PDF caps, `256 MiB` / `4,096`-entry Zip-Slip limits across archive/OOXML/EPUB/XLSX containers, XXE/DOCTYPE stripping, and offline SVG/HTML LFI sanitization.
+- Owner-only (`0600`) Unix socket IPC with stale-socket recovery and redacted Markdown diagnostic exports (`Copy Diagnostics`).
 
-## Remaining risks
+## Recommended Release Procedure
 
-[LibreOffice's security advisories](https://www.libreoffice.org/security/) recommend updated versions, including fixes relevant to document import and PDF export. With explicit authorization, the old installation was updated to 26.8.1.1 after backing up the personal profile privately and verifying the official installer checksum/signature. No documents were open at the preflight check. The installer requested a restart (3010); no automatic restart occurred. Tests involving the new engine used synthetic documents authored by the test suite; post-restart qualification remains open.
-The native parsers/processes are not a complete security sandbox. NuGet auditing does not cover every native upstream issue, LibreOffice, the OS or the installed .NET runtime.
-Use maintained runtime/engine versions before qualifying a distributed build.
-
-Physical multi-monitor/DPI, Desktop-origin drag, Ctrl orderings across hardware, cancellation during OLE and subjective audio still need a complete acceptance run. The automation can operate the optional panel; its window inventory does not expose every non-taskbar wheel, and it cannot hold a modifier inside its drag action. Off-screen tests were not promoted to physical proof.
-
-## Publication procedure
-
-1. Resolve the engine and native-acceptance gates above.
-2. Review README, licenses, file list and commit metadata. Use a GitHub noreply address.
-3. Audit both current source and history. The supplied scan is pattern based; no dedicated secret-scanner guarantee is claimed.
-4. Export only reviewed Git files. Do not ZIP the entire working directory or app folder.
-5. Prefer a clean initial publication repository from the reviewed export, retaining development history privately.
-6. Publish source and an explicit beta status first; distribute executables only after bundle/license and clean-machine checks.
-
-GitHub exposes the account, commit author/email and timestamps. There is no honest guarantee of “no traces.” No personal document or raw diagnostic log belongs in the publication.
+1. Complete physical desktop QA in [ACCEPTANCE.md](ACCEPTANCE.md) and trigger `.github/workflows/ci.yml` on `macos-15`.
+2. Sign and notarize `FLIP.app` and `FLIP-0.1.0-macOS-arm64.dmg` with a valid Developer ID certificate (`APPLE_SIGNING_IDENTITY`, `APPLE_NOTARY_PROFILE`).
+3. Re-run `./scripts/package-dmg.sh --update-cask`, `./scripts/audit-repository.sh`, and `./scripts/export-source.sh` before publishing GitHub Releases or updating Homebrew tap URLs.

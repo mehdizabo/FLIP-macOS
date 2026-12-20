@@ -1,22 +1,36 @@
 # Architecture
-Flip is a Windows x64 .NET 10 WPF tray application. src/Flip is the source; app is local published output; _local contains private evidence/history. packages and tools are ignored development inputs.
 
-- Program/Host owns the hidden host, tray, single-instance mutex, CurrentUserOnly IPC, job lifetime and shutdown. Background duplicate launches exit quietly.
-- WheelShortcut parses persisted single-key choices, with Down Arrow as the default. ShortcutSettingsWindow provides preset and custom-key selection. ShortcutHook consumes the chosen key's down/repeat/up during an eligible Explorer/Desktop mouse gesture; unrelated typing passes through. ShortcutOrderGate supports drag-first and held-key-first ordering. If the initial key-down was normal input, gesture repeats can be reserved while its key-up is still passed. The low-level callback only posts state to the Dispatcher, without file I/O or input injection. Native maps swapped mouse buttons and monitor/DPI placement. Raw Input observes Escape, drag movement and primary-button release; retired TriggerGate logic was removed.
-- Wheel renders a dynamic list of compatible formats. Sector geometry is shared by rendering and hit testing; keyboard and pointer selection use the same ordered format set.
-- WheelSound generates the original tic and uses asynchronous WinMM playback from pinned memory. Sector changes restart the short tick without a dispatch queue or 55 ms suppression. Mute/preferences and API diagnostics are separate from acoustic acceptance.
-- AppPreferences stores per-user settings atomically. StartupIntegration owns a per-user HKCU Run value and Desktop/Start shortcuts. Install.ps1 requests both by default, with explicit opt-out flags; tray settings can disable startup later.
-- SelectionWindow provides the optional batch/multi-output flow and prevents source replacement while busy.
-- Policy computes capabilities per engine, validates local inputs and intersects batch output sets.
-- ConversionEngine serializes jobs, stages local copies, validates output and commits without overwrite.
-- DocumentTools invokes optional Pandoc and LibreOffice with structured argument lists, timeout, cancellation and a dedicated Office profile.
-- ConversionTests/InputTests produce repeatable private evidence. Native and user acceptance remain separate.
+FLIP for macOS is an Apple Silicon (`arm64`) desktop utility built with **Tauri v2**, a **Rust** core/conversion runtime (`src-tauri/`), a **Vite + TypeScript** frontend (`src/`), and a **Swift/AppKit** native system bridge (`native-bridge/`, compiled via Command Line Tools `/usr/bin/swiftc` into `flip-macos-bridge`). `src-tauri/target/` and `dist/` hold local build artifacts; `_local/` is ignored for private development notes/evidence.
 
-Core image/PDF/text paths use SkiaSharp, PDFtoImage/PDFium and PdfPig. Pandoc adds document conversions; maintained LibreOffice adds document PDF/image rendering.
-The FB2 output path normalizes plain/code text into paragraphs with a controlled local filter so text survives readback.
+## 1. Host, Single-Instance IPC & Window Surfaces
 
-Jobs use .flip-job-GUID beside the source. Source files are never opened for writing. A failed multi-page commit rolls back that format's new outputs; prior completed conversions remain.
-LibreOffice profiles use short, isolated Windows temporary directories, with macro security configured before launch and cleanup in a finally block. Keeping these profiles independent of source-folder depth avoids the reproduced post-upgrade crash. Office inputs/outputs remain in the source-adjacent job folder.
-DOCX/EPUB/ODT preflight bounds entry count and expanded size. Native parsers are not a full sandbox.
+- **Accessory Menu Bar Host (`src-tauri/src/host/`)**: Runs as an `LSUIElement` menu bar application (`TrayIconBuilder`) with no Dock icon. Single-instance exclusivity uses `flock` on a lock file plus an owner-only (`0600`) Unix domain socket (`flip-instance.sock`, with stale-socket recovery) so duplicate GUI launches, `flip://` URL scheme events, Finder Quick Actions, Raycast scripts, and CLI control commands (`flip wheel`, `flip settings`, `flip batch`, `flip quit`) route cleanly to the active host.
+- **Tauri v2 Windows (`src-tauri/tauri.conf.json`, `src/`)**:
+  - `#wheel`: `440x440` transparent, always-on-top, non-focus-stealing (`visibleOnAllWorkspaces: true`) Liquid Glass radial wheel overlay (`src/views/WheelView.ts`, `src/wheelGeometry.ts`, `src/styles/wheel.css`). Shared sector geometry drives both SVG rendering and hit-testing with a `68 px` center QuickLook hub dead-zone, `210 px` outer cancel radius, `3°` angular hysteresis, and `<= 8` sectors per page (`More ▸` / `Back ◂` with `300 ms` drag-dwell).
+  - `#settings`: Multi-tab Settings & Shortcuts recorder (`General` with live `EN`/`IT` switcher and `Test Wheel Sound & Haptics`, `Shortcuts`, `Formats & Quality` with interactive Preferred Format Order, `New File & Templates`, `Engines & Permissions`, `About & Logs`).
+  - `#batch`: Multi-file & multi-format queue (`src/views/BatchView.ts`) supporting `Shift`/`Option`-click handoff and cancellation.
+  - `#onboarding`: First-run permissions and workflow wizard (`src/views/OnboardingView.ts`).
+- **Multi-Monitor & Mixed-DPI Clamping**: `src-tauri/src/core/input_gate.rs` (`clamp_wheel_placement`), `src-tauri/src/host/monitor.rs`, and Cocoa `NSScreen` queries in `native-bridge/Sources/Common.swift` clamp the wheel inside the active display's `visibleFrame` so it never clips under the menu bar, notch, or Dock.
 
-Default diagnostic logs live in the user's local app data, rotate at approximately 2 MiB plus one predecessor, and may contain paths. Explicit --evidence directories are for tests. Neither belongs in source publication.
+## 2. Drag, Idle & Mouse Trigger Pipeline
+
+- **Native Monitor (`native-bridge/Sources/Monitor.swift`)**: Streams NDJSON pointer/key/drag state over `CGEventTap` + `NSEvent` monitors and inspects `NSPasteboard(name: .drag)` in real time before drop. Supports configurable single-key drag triggers (`DownArrow` default), mouse button triggers (`Button 2`/`3`/`4`/`5`), and the global Idle shortcut (`Option+Shift+Space`).
+- **Input Gate (`src-tauri/src/core/input_gate.rs`)**: `ShortcutPressGate` and `ShortcutOrderGate` support both drag-first and held-key-first orderings, suppress duplicate opens within a single drag session (`acted_epoch`), consume the trigger key only while a Finder drag is active, and cleanly reset on natural release or `Esc`.
+- **Feedback (`native-bridge/Sources/Common.swift`, `src-tauri/resources/flip-tick.wav`)**: Plays the acoustic tick via `NSSound` and Force Touch trackpad pulses via `NSHapticFeedbackManager`.
+
+## 3. Core Policy, Naming, Staging & Security Guards
+
+- **Policy (`src-tauri/src/core/policy.rs`)**: Computes per-engine capabilities, intersects compatible destinations for mixed multi-file selections, enforces batch limits (1–128 files), and gates FFmpeg-only / Pandoc-only options cleanly (`FLIP_DISABLE_FFMPEG` / `FLIP_DISABLE_PANDOC` overrides supported).
+- **Input & Container Guards**: Refuses POSIX symlinks (`lstat`), Finder aliases (`com.apple.FinderInfo` `kIsAlias`), undownloaded iCloud stubs (`SF_DATALESS` / `.icloud`), and non-local/network volumes (`MNT_LOCAL`). Enforces `40 MP` pre- and post-decode image limits, `200`-page PDF caps, `256 MiB` / `4,096`-entry Zip-Slip limits across ZIP/DOCX/ODT/EPUB/XLSX/PPTX containers, XXE/DOCTYPE stripping, and offline SVG/HTML LFI sanitization (`sanitizeHTMLForOfflineImport`).
+- **Zero-Overwrite Atomic Staging (`src-tauri/src/core/staging.rs`, `src-tauri/src/core/naming.rs`)**: Jobs run inside `.flip-job-<32-hex-uuid>` beside the target output folder (falling back to a configured folder if the source directory is read-only), validate output headers/decodability before commit, and commit atomically with `renamex_np(..., RENAME_EXCL)` using Finder collision counters (`stem 2.ext`, `<stem>-p001.ext`). Failed multi-page commits roll back that format's new outputs without touching originals.
+- **Inline Rename Isolation**: Finder inline rename (`Return` via `FinderBridge.swift`) is triggered **only** for `Create New File`, never on conversions.
+
+## 4. Conversion Engines & System Integrations
+
+- **Images (`engines/image.rs`, `MediaAndDocs.swift`)**: `ImageIO` (EXIF orientation baking, optional GPS strip, `HEIC`/`AVIF`/`WEBP`/`ICNS`/`SVG`), Rust `image` crate (`ICO` encode/decode, multi-image `ANIMATE_GIF`), `PDFKit` (`COMBINE_PDF`), and Apple `Vision` (`VNGenerateForegroundInstanceMaskRequest` `REMOVE_BG`, `VNRecognizeTextRequest` OCR).
+- **PDF & Documents (`engines/pdf.rs`, `engines/document.rs`, `MediaAndDocs.swift`)**: `PDFKit` / Quartz rasterization and `OPTIMIZE_PDF`, `NSAttributedString` / CoreText A4/Letter paginated PDFs, `pulldown-cmark`, pure-Rust native **EPUB 3**, **FB2**, and **RST** readers/writers (zero Pandoc required), optional `Pandoc`, and AppleScript iWork exports (`.pages`/`.numbers`/`.key`).
+- **Structured Data (`engines/data.rs`)**: Pure-Rust cross-converter across `JSON` (JSON5-tolerant), `YAML`, `TOML`, `XML`, `CSV` (nested dot-flattening), native bidirectional **`XLSX`** (sheet/formula/shared-string/styles XML + zip writer), `TXT`, `MD`, `HTML`, and CoreText `PDF`.
+- **Audio & Video (`engines/media.rs`, `MediaAndDocs.swift`)**: Zero-FFmpeg `AVFoundation` + CoreAudio `ExtAudioFile` + `/usr/bin/afconvert` (`M4A`, `WAV`, `FLAC`, `AIFF`, `ALAC`, `CAF`, `MP4`, `MOV`, `M4V`, animated `GIF`), plus optional `FFmpeg` (`MP3`, `OGG`, `OPUS`, `AAC`, `MKV`, `WEBM`, `AVI`) with progress parsing and cancellation.
+- **Archives (`engines/archive.rs`)**: Pure-Rust `ZIP` creation (deduplicated entries) and collision-safe `UNZIP` subfolder extraction.
+- **Create New File (`engines/create_new.rs`)**: Folder, `.txt`, `.md`, `.rtf`, `.docx`, `.xlsx`, `.pptx`, `.html`, `.json`, `.yaml`, `.toml`, `.xml`, `.csv`, blank `.pdf`, `.sh` (`chmod +x`), `.py`, `.swift`, `From Clipboard` (`.png`/`.pdf`/`.rtf`/`.webloc`/`.txt`), iWork, and custom templates (`{{date}}`, `{{time}}`, `{{user}}`, `{{folder}}`).
+- **System Integration & Logs**: `LaunchAgents` (`core/startup.rs`), Finder Quick Actions (`core/quick_actions.rs`, `scripts/install-quick-actions.sh`), Raycast script commands (`integrations/raycast/`), rotating 2 MiB JSONL logs (`~/Library/Logs/FLIP/events.jsonl`), and redacted Markdown diagnostics (`Copy Diagnostics`).
