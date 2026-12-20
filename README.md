@@ -10,13 +10,17 @@ FLIP brings a fast, cursor-centered radial actions wheel (inspired by Logi Optio
 
 ## Screens
 
-| Convert wheel | New File wheel |
+| FLIP wheel | Hero Studio |
 |---|---|
-| <img src="./docs/assets/screenshots/wheel-convert.png" alt="FLIP Convert wheel" width="440"> | <img src="./docs/assets/screenshots/wheel-new-file.png" alt="FLIP New File wheel" width="440"> |
+| <img src="./docs/assets/screenshots/wheel.png" alt="FLIP radial wheel" width="440"> | <img src="./docs/assets/screenshots/hero-studio.png" alt="Hero Studio animation retarget panel" width="440"> |
 
-| General settings | Batch converter |
+| Mesh Studio | Batch converter |
 |---|---|
-| <img src="./docs/assets/screenshots/settings-general.png" alt="FLIP General settings" width="780"> | <img src="./docs/assets/screenshots/batch.png" alt="FLIP Batch and Multi-Format Converter" width="660"> |
+| <img src="./docs/assets/screenshots/mesh-studio.png" alt="Mesh Studio local 3D components in FLIP Settings" width="440"> | <img src="./docs/assets/screenshots/batch.png" alt="FLIP Batch and Multi-Format Converter" width="440"> |
+
+| 3D turntable animation |
+|---|
+| <img src="./docs/assets/screenshots/onda.gif" alt="FLIP 3D turntable GIF export" width="320"> |
 
 ---
 
@@ -26,6 +30,8 @@ FLIP brings a fast, cursor-centered radial actions wheel (inspired by Logi Optio
 - **Image Tools (second wheel face, `T`)**: for any selection of images the wheel also offers **Crop** (`9:16` Reel, `4:5`, `1:1`, `16:9`), **Rotate / Flip**, **Scale** (50 %, 25 %, 1080p, 720p, under 1 MB), **colour palette** extraction, **Redact** (OCR finds IBANs, card numbers, emails, phone numbers and tax codes and covers them with opaque black boxes, dropping EXIF; the label always reminds you to check the result) and **EXIF / location removal** — each writes a new file next to the original (`photo-crop-9x16.jpg`), keeps the source format and never overwrites anything. Also available from the CLI: `flip convert photo.jpg --to CROP_9_16,SCALE_1080P` (`flip --help` lists every tool).
 - **Accessory Menu Bar App & Single-Instance IPC**: Lives cleanly in the macOS menu bar (`LSUIElement`) with zero Dock clutter (`Open FLIP Wheel`, `New File in Finder Folder…`, `Batch / Multiple Formats…`, `Settings & Shortcuts…`, `Open Templates Folder`, `Reveal Diagnostic Logs`, `Quit FLIP`). Enforces single-instance exclusivity via `flock` + local Unix domain socket IPC (`flip-instance.sock`, mode `0600`) so Finder Quick Actions, `flip://` URLs, and CLI control commands drive the active instance seamlessly.
 - **Batch & Multi-Format Converter**: Convert multiple files into one or more output formats simultaneously (`Shift+Click` any sector, click `Multi` in the hub, or open from the menu bar).
+- **Hero Studio**: Blender-backed panel for retargeting Mixamo motion onto a Hero character rig and batch-converting static OBJ meshes. Choose the character file, output folder, pose, FPS and output format (GLB, BLEND, FBX or OBJ); clips are filtered and selected in a dedicated list. Requires Blender installed separately.
+- **Mesh Studio**: Install only the local 3D tools you need from Settings → Mesh Studio: TripoSR (image to model), CurioMesh (retopology), COLMAP (multi-photo reconstruction), Real-ESRGAN (texture upscale) and TRELLIS (image to 3D). Components and weights are downloaded on demand and run offline; Blender is detected if installed.
 - **Zero-Overwrite Naming**:
   - **Conversions** directly inherit the original filename stem (`photo.heic` → `photo.png`). On collision, FLIP appends a Finder-style counter (`photo 2.png`, `photo 3.png`). Multi-page exports use `<stem>-p001.<ext>`. Original files are never modified or overwritten, and inline rename is **not** triggered on conversions.
   - **Atomic Staging & Safety Guards**: Every job executes inside an isolated `.flip-job-<uuid>` folder, validates outputs before committing with `renamex_np(RENAME_EXCL)`, rejects symlinks/Finder aliases/undownloaded iCloud stubs/network volumes, caps batches at 128 files, blocks > 40 MP image bombs, > 200-page PDF optimization bombs, and > 256 MiB / 4,096-entry ZIP / Zip-Slip containers, and strips external/local-file inclusions from offline HTML and SVG inputs.

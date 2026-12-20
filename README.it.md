@@ -10,13 +10,17 @@ FLIP porta una ruota radiale veloce centrata sul cursore (ispirata all'Actions R
 
 ## Schermate
 
-| Ruota Converti | Ruota Nuovo File |
+| Ruota FLIP | Hero Studio |
 |---|---|
-| <img src="./docs/assets/screenshots/wheel-convert.png" alt="Ruota Converti di FLIP" width="440"> | <img src="./docs/assets/screenshots/wheel-new-file.png" alt="Ruota Nuovo File di FLIP" width="440"> |
+| <img src="./docs/assets/screenshots/wheel.png" alt="Ruota radiale di FLIP" width="440"> | <img src="./docs/assets/screenshots/hero-studio.png" alt="Pannello Hero Studio per il retarget animazioni" width="440"> |
 
-| Impostazioni generali | Convertitore batch |
+| Mesh Studio | Convertitore batch |
 |---|---|
-| <img src="./docs/assets/screenshots/settings-general.png" alt="Impostazioni generali di FLIP" width="780"> | <img src="./docs/assets/screenshots/batch.png" alt="Convertitore batch e multi-formato di FLIP" width="660"> |
+| <img src="./docs/assets/screenshots/mesh-studio.png" alt="Componenti 3D locali di Mesh Studio nelle Impostazioni di FLIP" width="440"> | <img src="./docs/assets/screenshots/batch.png" alt="Convertitore batch e multi-formato di FLIP" width="440"> |
+
+| Animazione turntable 3D |
+|---|
+| <img src="./docs/assets/screenshots/onda.gif" alt="GIF turntable 3D esportata da FLIP" width="320"> |
 
 ---
 
@@ -26,6 +30,8 @@ FLIP porta una ruota radiale veloce centrata sul cursore (ispirata all'Actions R
 - **Strumenti immagine (seconda faccia della ruota, `T`)**: per qualsiasi selezione di immagini la ruota offre anche **Ritaglia** (`9:16` Reel, `4:5`, `1:1`, `16:9`), **Ruota / Specchia**, **Scala** (50 %, 25 %, 1080p, 720p, sotto 1 MB), **palette di colori**, **Oscura** (l'OCR trova IBAN, numeri di carta, email, numeri di telefono e codici fiscali e li copre con riquadri neri opachi, rimuovendo gli EXIF; l'etichetta ricorda sempre di controllare il risultato) ed **eliminazione di EXIF / posizione** — ogni strumento scrive un nuovo file accanto all'originale (`foto-crop-9x16.jpg`), mantiene il formato di partenza e non sovrascrive mai nulla. Disponibile anche da CLI: `flip convert foto.jpg --to CROP_9_16,SCALE_1080P` (`flip --help` elenca tutti gli strumenti).
 - **App Menu Bar (`LSUIElement`) & IPC Single-Instance**: vive nella barra dei menu senza ingombrare il Dock (`Open FLIP Wheel`, `New File in Finder Folder…`, `Batch / Multiple Formats…`, `Settings & Shortcuts…`, `Open Templates Folder`, `Reveal Diagnostic Logs`, `Quit FLIP`). Garantisce istanza singola tramite `flock` e Unix domain socket locale (`flip-instance.sock`, permessi `0600`) per gestire Azioni Rapide, URL `flip://` e comandi di controllo CLI.
 - **Convertitore Batch & Multi-Formato**: converte più file verso uno o più formati contemporaneamente (`Shift+Click` su un settore, pulsante `Multi` al centro o dal menu nella menu bar).
+- **Hero Studio**: pannello basato su Blender per il retarget del movimento Mixamo su un rig personaggio Hero e la conversione batch di mesh OBJ statiche. Scegli file personaggio, cartella di output, posa, FPS e formato di output (GLB, BLEND, FBX o OBJ); le clip si filtrano e si selezionano in una lista dedicata. Richiede Blender installato separatamente.
+- **Mesh Studio**: installa solo gli strumenti 3D locali che ti servono da Impostazioni → Mesh Studio: TripoSR (immagine in modello), CurioMesh (retopologia), COLMAP (ricostruzione multi-foto), Real-ESRGAN (upscale texture) e TRELLIS (immagine in 3D). Componenti e pesi vengono scaricati su richiesta e funzionano offline; Blender viene rilevato se installato.
 - **Naming senza sovrascrittura**:
   - **Conversioni**: ereditano direttamente il nome base del file originale (`photo.heic` → `photo.png`). In caso di collisione aggiunge il contatore stile Finder (`photo 2.png`, `photo 3.png`). Le esportazioni multipagina usano `<nome>-p001.<ext>`. Non attiva **mai** la rinomina inline sulle conversioni.
   - **Staging atomico e protezioni**: ogni job lavora in `.flip-job-<uuid>`, valida gli output prima del commit atomico (`renamex_np(RENAME_EXCL)`), rifiuta symlink, alias del Finder, file iCloud non scaricati localmente e volumi di rete, limita i batch a 128 file, blocca immagini > 40 MP, ottimizzazioni PDF oltre 200 pagine e archivi ZIP > 256 MiB / 4.096 entry / Zip-Slip, e sanitizza HTML e SVG offline.
