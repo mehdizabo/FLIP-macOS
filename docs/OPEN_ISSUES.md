@@ -1,8 +1,15 @@
 # Open Issues
 
-<!-- open-issues-ledger next=17 · managed by the plugin, entries are never deleted -->
+<!-- open-issues-ledger next=18 · managed by the plugin, entries are never deleted -->
 
 ## Open
+
+### ISSUE-017 · limitation · Linux: non ancora su AUR, niente Flatpak, aggiornamenti non rilevati
+- Date: 2026-12-22
+- Status: open
+- Context: La release v1.0.0-linux si installa con packaging/aur/PKGBUILD (flip-converter-bin, solo x86_64). Non è pubblicata su AUR. Il Flatpak richiede modifiche al codice: nella sandbox mancano hyprctl e gli strumenti del sistema, e scorciatoie e menu scrivono il percorso del binario. La release non è segnata "Latest" per lasciare quella macOS, quindi il controllo aggiornamenti dell'app Linux non la vede.
+- Location: packaging/aur/PKGBUILD, src-tauri/src/core/updater.rs, src-tauri/src/core/hyprland_setup.rs
+- Impact: Installazione e aggiornamenti passano da git e makepkg
 
 ### ISSUE-016 · problem · Due test di engines_integration falliscono a volte se la macchina è carica
 - Date: 2026-12-22

@@ -1,0 +1,25 @@
+# Maintainer: mehdizabo <241519938+mehdizabo@users.noreply.github.com>
+pkgname=flip-converter-bin
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Local radial file converter and new file utility (FLIP)'
+arch=('x86_64')
+url='https://github.com/mehdizabo/FLIP-macOS'
+license=('MIT')
+depends=('alsa-lib' 'cairo' 'dbus' 'ffmpeg' 'gdk-pixbuf2' 'ghostscript' 'glib2' 'glibc'
+         'gtk3' 'libayatana-appindicator' 'libgcc' 'libsoup3' 'poppler' 'qpdf'
+         'webkit2gtk-4.1' 'xdg-utils')
+optdepends=('pandoc-cli: more document conversions'
+            'libreoffice-fresh: office document conversions'
+            'python: Hero Studio and Mesh Studio tools')
+provides=('flip-converter')
+conflicts=('flip-converter' 'flip')
+options=('!strip' '!debug')
+source=("flip-$pkgver-linux-x86_64.tar.gz::$url/releases/download/v$pkgver-linux/flip-$pkgver-linux-x86_64.tar.gz")
+sha256sums=('b861bab229f5bf93464530ff22c71a95c1c3bfa9dceaa43ff8f7f80cadba9895')
+
+package() {
+  cp -r --no-preserve=ownership "$srcdir/usr" "$pkgdir/"
+  install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 "$srcdir/THIRD_PARTY_NOTICES.md" "$pkgdir/usr/share/licenses/$pkgname/THIRD_PARTY_NOTICES.md"
+}

@@ -124,6 +124,18 @@ flip --version                                # Mostra versione
 
 ---
 
+## Installazione su Linux
+
+Arch Linux e derivate, x86_64:
+
+```bash
+git clone --depth 1 https://github.com/mehdizabo/FLIP-macOS
+cd FLIP-macOS/packaging/aur
+makepkg -si
+```
+
+Installa `flip-converter-bin` dalla [release Linux](https://github.com/mehdizabo/FLIP-macOS/releases/tag/v1.0.0-linux).
+
 ## Compilazione ed esecuzione locale
 
 ### Prerequisiti
@@ -209,6 +221,7 @@ I risultati completi di test unitari, integrazione, stress a 50 cicli, benchmark
 9. **Linux – trascinamento + `Down` su Wayland**: solo su Hyprland e solo se il trascinamento parte da un gestore file. Il tasto va premuto durante il trascinamento: tenerlo premuto prima non ha effetto.
 10. **Linux – selezione in Folio**: Folio non comunica alle altre app quali file sono selezionati, quindi lì la scorciatoia apre la ruota Nuovo File. Per convertire usa **Convert with FLIP** nel menu del clic destro o trascina il file sulla ruota.
 11. **Linux – rimozione della configurazione Hyprland**: **Rimuovi** toglie solo le scorciatoie; le voci del menu del clic destro si tolgono da Impostazioni → Motori e Permessi.
+12. **Linux – pacchetti**: non ancora su AUR e niente Flatpak; solo x86_64. Il controllo aggiornamenti dell'app non vede le release Linux: per aggiornare si ricostruisce il pacchetto.
 
 ---
 
