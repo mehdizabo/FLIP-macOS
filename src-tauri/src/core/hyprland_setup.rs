@@ -14,6 +14,9 @@ pub struct HyprlandSetupStatus {
     /// Running under Hyprland with a Lua configuration FLIP can extend.
     pub available: bool,
     pub installed: bool,
+    /// Everything the setup provides is in place: FLIP's file is current, its
+    /// binds are loaded and the file manager menus are there.
+    pub complete: bool,
     /// The user already binds `flip wheel` in a file of their own.
     pub own_shortcut: bool,
     /// What already uses the wheel shortcut, when it is not FLIP.
@@ -311,15 +314,28 @@ mod linux {
                 .ok()
                 .and_then(|idle| shortcut_owner(&current_binds(), &idle))
         };
+        let complete = installed && in_place(prefs, dir);
         HyprlandSetupStatus {
             available: true,
             installed,
+            complete,
             own_shortcut,
             shortcut_taken_by,
             drag_key_unsupported: drag_bind_key(&prefs.drag_trigger).is_none(),
             config_path: Some(display_path(&config)),
             backup_path: None,
         }
+    }
+
+    /// What `installed` cannot tell: an old FLIP path or shortcut in `flip.lua`,
+    /// binds Hyprland did not load, a menu that was removed.
+    fn in_place(prefs: &AppPreferences, config_dir: &Path) -> bool {
+        let binds = current_binds();
+        plan(prefs, config_dir, &binds).is_ok_and(|plan| {
+            plan.expected.iter().all(|description| has_bind(&binds, description))
+                && fs::read_to_string(config_dir.join(MODULE_NAME))
+                    .is_ok_and(|text| text == plan.module)
+        }) && crate::core::quick_actions::linux_menus_in_place()
     }
 
     /// Waits for the reloaded configuration to offer FLIP's binds.

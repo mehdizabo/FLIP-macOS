@@ -1515,6 +1515,24 @@ pub fn get_quick_actions_status_in(
     }
 }
 
+/// True when the right-click menus are installed and Folio's points at this FLIP.
+#[cfg(target_os = "linux")]
+pub fn linux_menus_in_place() -> bool {
+    let status = get_quick_actions_status();
+    status.convert_installed
+        && status.new_file_installed
+        && folio_plugin_is_current(
+            &default_folio_plugin_dir(),
+            status.cli_executable.as_deref().map(Path::new),
+        )
+}
+
+#[cfg(target_os = "linux")]
+pub fn folio_plugin_is_current(plugin_dir: &Path, cli_exe: Option<&Path>) -> bool {
+    fs::read_to_string(plugin_dir.join("manifest.json"))
+        .is_ok_and(|text| text == render_folio_plugin_manifest(cli_exe))
+}
+
 #[cfg(target_os = "linux")]
 pub fn get_quick_actions_status() -> QuickActionsStatus {
     let current_exe = std::env::current_exe().ok();

@@ -1582,7 +1582,11 @@ pub async fn install_hyprland_setup(
     tokio::task::spawn_blocking(move || {
         let status = hyprland_setup::install_hyprland_setup(&prefs)?;
         quick_actions::install_quick_actions(false)?;
-        Ok(status)
+        // Read again now that the menus are there too.
+        Ok(HyprlandSetupStatus {
+            backup_path: status.backup_path,
+            ..hyprland_setup::hyprland_setup_status(&prefs)
+        })
     })
     .await
     .map_err(|e| e.to_string())?

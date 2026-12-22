@@ -14,7 +14,7 @@
 ### ISSUE-015 · limitation · Linux: parti non ancora provate dal vivo
 - Date: 2026-12-22
 - Status: open
-- Context: Guida, configurazione Hyprland, trascinamento da Folio e conversione sono stati provati in una sessione Hyprland isolata con mouse e tastiera simulati. NON provati: più monitor, mouse e tastiera reali, combinazione della ruota già usata da un'altra app (solo test), file manager diversi da Folio, GNOME/KDE/Sway/X11. Dopo le modifiche Linux il codice compila su macOS, ma le funzioni dell'app Mac non sono state riprovate.
+- Context: Guida, configurazione Hyprland, trascinamento da Folio e conversione sono stati provati in una sessione Hyprland isolata con mouse e tastiera simulati; Drag + Down da Folio anche con mouse e tastiera reali. NON provati: il controllo con installazione automatica dell'ultima pagina della guida (solo test), più monitor, mouse e tastiera reali, combinazione della ruota già usata da un'altra app (solo test), file manager diversi da Folio, GNOME/KDE/Sway/X11. Dopo le modifiche Linux il codice compila su macOS, ma le funzioni dell'app Mac non sono state riprovate; le modifiche alla guida successive al primo commit Linux non sono state compilate su macOS.
 - Location: src-tauri/src/core/hyprland_setup.rs, src-tauri/src/host/{linux_session.rs,monitor_linux.rs}, src-tauri/src/engines/bridge_linux.rs
 - Impact: Possibili difetti in queste situazioni; provarle a mano prima di una release Linux
 
@@ -28,7 +28,7 @@
 ### ISSUE-013 · limitation · Linux su Wayland: configurazione automatica e Drag + Down solo in parte
 - Date: 2026-12-22
 - Status: open
-- Context: "Set up Hyprland" richiede hyprland.lua; con hyprland.conf, GNOME, KDE e Sway la scorciatoia va aggiunta a mano. Drag + Down esiste solo su Hyprland, solo per trascinamenti partiti da un file manager e solo premendo il tasto durante il trascinamento. "Remove" toglie le scorciatoie ma non le voci di menu (si tolgono da Settings → Engines & Permissions).
+- Context: "Set up Hyprland" e il controllo automatico della guida iniziale richiedono hyprland.lua; con hyprland.conf, GNOME, KDE e Sway la scorciatoia va aggiunta a mano. Drag + Down esiste solo su Hyprland, solo per trascinamenti partiti da un file manager e solo premendo il tasto durante il trascinamento. "Remove" toglie le scorciatoie ma non le voci di menu (si tolgono da Settings → Engines & Permissions).
 - Location: src-tauri/src/core/hyprland_setup.rs, src-tauri/resources/hyprland/flip.lua
 - Impact: Fuori da Hyprland con configurazione Lua serve un passaggio manuale, e il trascinamento con tasto non è disponibile
 

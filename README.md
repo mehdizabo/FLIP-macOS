@@ -55,7 +55,7 @@ On Linux, `flip wheel` with no `--mode` is automatic: it opens in **Convert** mo
 | Session | Idle combo (default `Alt+Shift+Space`) | Drag + Down |
 |---|---|---|
 | **X11** | Works in-app | Works in-app |
-| **Hyprland (Wayland)** | One click: **Set up Hyprland** on the last page of the setup tour, or in Settings → Shortcuts | Included (from file managers) |
+| **Hyprland (Wayland)** | One click: Automatic on the last page of the setup tour, or **Set up Hyprland** in Settings → Shortcuts | Included (from file managers) |
 | **GNOME (Wayland)** | Settings → Keyboard → Custom Shortcuts → add `flip wheel` on your combo | Not available |
 | **KDE (Wayland)** | System Settings → Shortcuts → Custom Shortcuts → new shortcut running `flip wheel` | Not available |
 | **Sway (Wayland)** | `bindsym Alt+Shift+Space exec flip wheel` | Not available |
@@ -220,7 +220,7 @@ See [`TEST_RESULTS.md`](TEST_RESULTS.md) for verified unit, integration, 50-cycl
 5. **Transcribe caveats**: requires external `whisper-cli`, `ggml-small.bin`, and `FFmpeg`; silent audio (`<= -50 dB`) is refused, though non-speech background noise above `-50 dB` can still cause Whisper hallucinations.
 6. **Partial permissions & Logitech HID++**: without Accessibility, `Option+Shift+Space` still works via Carbon hotkey (`RegisterEventHotKey`), but drag trigger keys/wheel shortcuts cannot be suppressed and Finder inline rename (`Return`) does not trigger; mouse haptics target Logitech MX Master devices (HID++) and require Input Monitoring.
 7. **Minor UI/overlay limits**: Aura edge glow renders on the active display under the cursor; the `440×440` wheel overlay is non-focusable (`Manual Crop` and `Space` preview render inside it).
-8. **Linux – wheel shortcut on Wayland**: only Hyprland with a Lua configuration (`hyprland.lua`) gets the one-click setup. With `hyprland.conf`, GNOME, KDE or Sway you add the `flip wheel` shortcut by hand.
+8. **Linux – wheel shortcut on Wayland**: only Hyprland with a Lua configuration (`hyprland.lua`) gets the one-click setup and the tour's automatic check. With `hyprland.conf`, GNOME, KDE or Sway you add the `flip wheel` shortcut by hand.
 9. **Linux – drag + `Down` on Wayland**: available on Hyprland only, and only for drags that start in a file manager. Press the key during the drag; holding it beforehand does nothing.
 10. **Linux – Folio selection**: Folio does not tell other apps which files are selected, so the shortcut opens the New File wheel there. To convert, use **Convert with FLIP** in its right-click menu or drag the file onto the wheel.
 11. **Linux – removing the Hyprland setup**: **Remove** takes out the shortcuts only; the right-click menu entries are removed in Settings → Engines & Permissions.

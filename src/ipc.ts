@@ -1558,6 +1558,7 @@ export async function undoLastConversion(): Promise<UndoLastPayload> {
 const NO_HYPRLAND_SETUP: HyprlandSetupStatus = {
   available: false,
   installed: false,
+  complete: false,
   ownShortcut: false,
   shortcutTakenBy: null,
   dragKeyUnsupported: false,

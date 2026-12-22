@@ -4889,7 +4889,7 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     });
   });
 
-  test("Hyprland setup: one button in the tour, an error is shown, success and removal update the row", async () => {
+  test("Hyprland setup: the tour installs what is missing, an error is shown, success and removal update the row", async () => {
     await withDomEnv(async ({ win, root, cleanups }) => {
       const harness = installTauriHarness(win);
       harness.setCommandOverride("get_engine_status", () => blurTestEngines("linux"));
@@ -4903,6 +4903,7 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       const status = {
         available: true,
         installed: false,
+        complete: false,
         ownShortcut: false,
         shortcutTakenBy: null as string | null,
         dragKeyUnsupported: false,
@@ -4910,7 +4911,9 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
         backupPath: null as string | null,
       };
       harness.setCommandOverride("get_hyprland_setup", () => ({ ...status }));
+      let installs = 0;
       harness.setCommandOverride("install_hyprland_setup", () => {
+        installs++;
         throw new Error("Hyprland did not load it");
       });
       harness.setCommandOverride("uninstall_hyprland_setup", () => ({ ...status }));
@@ -4926,7 +4929,10 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
         root.querySelector<HTMLButtonElement>(id)!.click();
         await flushMicrotasks();
       };
-      // The button replaces the manual compositor instructions.
+      // Reaching the page is enough to try; the button stays to try again.
+      expect(installs).toBe(1);
+      expect(row()).toContain("Hyprland did not load it");
+      // The row replaces the manual compositor instructions.
       expect(row()).toContain("Set up Hyprland");
       expect(root.textContent).not.toContain("On Wayland the compositor owns global shortcuts");
 
@@ -4937,6 +4943,7 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       harness.setCommandOverride("install_hyprland_setup", () => ({
         ...status,
         installed: true,
+        complete: true,
         shortcutTakenBy: "Input <method>",
         backupPath: "/home/demo/.config/hypr/hyprland.lua.bak.1",
       }));
@@ -4945,7 +4952,16 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       expect(row()).toContain("hyprland.lua.bak.1");
       expect(row()).not.toContain("did not load");
 
+      expect(root.querySelector("#hypr-install")).toBeNull();
+
       await click("#hypr-remove");
+      expect(root.querySelector("#hypr-install")).not.toBeNull();
+
+      // What the user removed is not put back by going through the page again.
+      const before = installs;
+      await click("#ob-back");
+      await click("#ob-next");
+      expect(installs).toBe(before);
       expect(root.querySelector("#hypr-install")).not.toBeNull();
 
       // Settings stays loaded in the background: it catches up on focus.
@@ -4955,6 +4971,11 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
       await flushMicrotasks();
       expect(row()).toContain("Not set up");
       harness.setCommandOverride("get_hyprland_setup", () => ({ ...status, installed: true }));
+      win.dispatchEvent({ type: "focus" });
+      await flushMicrotasks();
+      expect(row()).toContain("Incomplete");
+      expect(root.querySelector("#hypr-install")).not.toBeNull();
+      harness.setCommandOverride("get_hyprland_setup", () => ({ ...status, installed: true, complete: true }));
       win.dispatchEvent({ type: "focus" });
       await flushMicrotasks();
       expect(row()).toContain("Remove");

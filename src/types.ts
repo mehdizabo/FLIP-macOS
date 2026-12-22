@@ -162,6 +162,7 @@ export interface QuickActionsStatus {
 export interface HyprlandSetupStatus {
   available: boolean;
   installed: boolean;
+  complete: boolean;
   ownShortcut: boolean;
   shortcutTakenBy: string | null;
   dragKeyUnsupported: boolean;

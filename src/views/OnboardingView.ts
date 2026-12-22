@@ -16,7 +16,7 @@ import {
   requestPermission,
 } from "../ipc";
 import type { AppPreferences, EngineStatus, PermissionsStatus } from "../types";
-import { bindHyprlandSetupRow, hyprlandSetupRowHtml, newHyprlandSetupState, reloadHyprlandSetup } from "./hyprlandSetup";
+import { bindHyprlandSetupRow, ensureHyprlandSetup, hyprlandSetupRowHtml, newHyprlandSetupState, reloadHyprlandSetup } from "./hyprlandSetup";
 
 export const ONBOARDING_COMPLETED_KEY = "flip:onboardingCompleted";
 
@@ -548,6 +548,9 @@ export function mountOnboardingView(root: HTMLElement): () => void {
       const action = tutorialPrimaryAction(tutorialTab, perms, TUTORIAL_TAB_COUNT, isLinux());
       if (action === "permissions") {
         screen = "permissions";
+        void ensureHyprlandSetup(hyprSetup, () => {
+          if (!disposed) render();
+        });
       } else if (action === "next") {
         tutorialTab = nextTutorialTab(tutorialTab, TUTORIAL_TAB_COUNT);
       }
