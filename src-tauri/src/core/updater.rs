@@ -4,11 +4,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Default update channel per platform. This Linux build derives from the
+/// `mehdizabo/FLIP-macOS` fork, so the Linux default must point there, not at
+/// upstream `thetinyfoundry/FLIP` (whose releases are Windows-only and would
+/// otherwise be offered as updates to Linux users). The macOS default is
+/// unchanged. A caller-supplied `repo_url` (or `FLIP_UPDATE_REPO_URL`)
+/// still overrides this default via `normalize_github_releases_api_url`.
+#[cfg(target_os = "linux")]
+pub const DEFAULT_GITHUB_RELEASES_API: &str =
+    "https://api.github.com/repos/mehdizabo/FLIP-macOS/releases/latest";
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_GITHUB_RELEASES_API: &str =
     "https://api.github.com/repos/thetinyfoundry/FLIP/releases/latest";
+#[cfg(target_os = "linux")]
+pub const DEFAULT_RELEASES_PAGE_URL: &str =
+    "https://github.com/mehdizabo/FLIP-macOS/releases";
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_RELEASES_PAGE_URL: &str = "https://github.com/thetinyfoundry/FLIP/releases";
 pub const CURL_PATH: &str = "/usr/bin/curl";
 pub const UPDATE_TIMEOUT_SECS: u64 = 8;
@@ -265,6 +279,16 @@ pub fn parse_github_release_json(
         .map(|s| truncate_release_body(s, 4000))
         .unwrap_or_default();
 
+    // Linux gate: `update_available` only when the newer release actually
+    // contains an installable Linux asset (see
+    // `linux_release_has_installable_asset`). A newer Windows/macOS-only
+    // release stays informative via `latest_tag`/`html_url` but is not
+    // offered as an update. Non-Linux behaviour is unchanged (version
+    // comparison only).
+    #[cfg(target_os = "linux")]
+    let update_available =
+        is_remote_newer(current_ver, &tag_name) && linux_release_has_installable_asset(item);
+    #[cfg(not(target_os = "linux"))]
     let update_available = is_remote_newer(current_ver, &tag_name);
 
     Ok(UpdateCheckResult {
@@ -277,6 +301,57 @@ pub fn parse_github_release_json(
         update_available,
         checked_at_utc: Utc::now().to_rfc3339(),
     })
+}
+
+/// On Linux a bare tag carries no asset information, so a newer tag alone
+/// must never be reported as an available update; the tag is preserved in
+/// `latest_tag`/`html_url` for display. Only compiled on Linux because the
+/// gate in `parse_github_release_json` is Linux-only.
+#[cfg(target_os = "linux")]
+fn linux_tag_update_available(current_ver: &str, tag_name: &str) -> bool {
+    let _ = (current_ver, tag_name);
+    false
+}
+
+/// Whether a parsed release payload contains an installable Linux asset.
+///
+/// `(b)` a platform asset selectable by `select_linux_assets`
+/// (`.AppImage`/`.deb`/`.tar.gz`, existing priority) and `(c)` if a
+/// `SHA256SUMS`-style asset is present, it must be mappable to the selected
+/// package name — i.e. the release ships a checksums asset whose name
+/// contains `sha256` (as `select_assets_by_priority` collects it) and the
+/// selected asset has a non-empty `browser_download_url` (already ensured by
+/// the selector). Without a SHA-256 checksum entry the download path
+/// (`download_update_blocking`) refuses to proceed, so a release whose
+/// checksums file exists but does not map to the package must also not be
+/// offered. In practice `(c)` is: the asset selector succeeded AND (no
+/// SHA256SUMS asset present OR, when present, it is the one the selector
+/// found). Since the selector picks the checksums URL independently of the
+/// package, the mappable check is that a present SHA256SUMS is associated
+/// with a non-empty package URL; deeper content verification happens at
+/// download time via `parse_sha256sums`.
+#[cfg(target_os = "linux")]
+fn linux_release_has_installable_asset(item: &Value) -> bool {
+    match select_linux_assets(item) {
+        Ok(assets) => {
+            // (c) If the release carries a SHA256SUMS asset, the selector
+            // must have collected it; the package itself is mappable then.
+            let checksums_present = item
+                .get("assets")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter().any(|a| {
+                        a.get("name")
+                            .and_then(Value::as_str)
+                            .map(|n| n.to_ascii_lowercase().contains("sha256"))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            !checksums_present || assets.checksums_url.is_some()
+        }
+        Err(_) => false,
+    }
 }
 
 pub fn parse_github_tags_json(
@@ -305,6 +380,10 @@ pub fn parse_github_tags_json(
         releases_page_base.trim_end_matches('/')
     );
     let html_url = sanitize_release_html_url(Some(&candidate_url), DEFAULT_RELEASES_PAGE_URL);
+    // Linux tags carry no assets, so a newer tag alone is not an update.
+    #[cfg(target_os = "linux")]
+    let update_available = linux_tag_update_available(current_ver, &tag_name);
+    #[cfg(not(target_os = "linux"))]
     let update_available = is_remote_newer(current_ver, &tag_name);
 
     Ok(UpdateCheckResult {
@@ -391,6 +470,77 @@ pub fn select_macos_assets(release_json: &Value) -> Result<UpdateAssets, String>
         package_name,
         checksums_url,
     })
+}
+
+fn select_assets_by_priority(
+    release_json: &Value,
+    candidates: &[&str],
+    missing_msg: &str,
+) -> Result<UpdateAssets, String> {
+    let assets = release_json
+        .get("assets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Release has no assets array.".to_string())?;
+
+    if assets.is_empty() {
+        return Err("No assets found in release.".to_string());
+    }
+
+    let mut checksums_url: Option<String> = None;
+    for asset in assets {
+        let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+        let url = asset
+            .get("browser_download_url")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if url.is_empty() || name.is_empty() {
+            continue;
+        }
+        if name.to_ascii_lowercase().contains("sha256") && checksums_url.is_none() {
+            checksums_url = Some(url.to_string());
+        }
+    }
+
+    for ext in candidates {
+        for asset in assets {
+            let name = asset.get("name").and_then(Value::as_str).unwrap_or("");
+            let url = asset
+                .get("browser_download_url")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if url.is_empty() || name.is_empty() {
+                continue;
+            }
+            if name.to_ascii_lowercase().ends_with(ext) {
+                return Ok(UpdateAssets {
+                    package_url: url.to_string(),
+                    package_name: name.to_string(),
+                    checksums_url,
+                });
+            }
+        }
+    }
+
+    Err(missing_msg.to_string())
+}
+
+pub fn select_linux_assets(release_json: &Value) -> Result<UpdateAssets, String> {
+    select_assets_by_priority(
+        release_json,
+        &[".appimage", ".deb", ".tar.gz"],
+        "No Linux asset (.AppImage, .deb or .tar.gz) found.",
+    )
+}
+
+pub fn select_current_platform_assets(release_json: &Value) -> Result<UpdateAssets, String> {
+    #[cfg(target_os = "linux")]
+    {
+        select_linux_assets(release_json)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        select_macos_assets(release_json)
+    }
 }
 
 pub fn parse_sha256sums(text: &str, file_name: &str) -> Result<String, String> {
@@ -542,10 +692,34 @@ fn format_curl_error(code: Option<i32>, stderr: &str) -> String {
     }
 }
 
+fn resolve_curl_path() -> PathBuf {
+    if let Some(path_os) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_os) {
+            let candidate = dir.join("curl");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from(CURL_PATH)
+}
+
+fn updater_user_agent() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        format!("FLIP-Linux/{}", current_version())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!("FLIP-macOS/{}", current_version())
+    }
+}
+
 fn fetch_with_curl(url: &str) -> Result<String, (Option<i32>, String)> {
     let timeout_str = UPDATE_TIMEOUT_SECS.to_string();
-    let user_agent = format!("FLIP-macOS/{}", current_version());
-    let output = Command::new(CURL_PATH)
+    let curl_path = resolve_curl_path();
+    let user_agent = updater_user_agent();
+    let output = Command::new(&curl_path)
         .args([
             "-fsSL",
             "--max-time",
@@ -560,7 +734,12 @@ fn fetch_with_curl(url: &str) -> Result<String, (Option<i32>, String)> {
         ])
         .stdin(Stdio::null())
         .output()
-        .map_err(|e| (None, format!("Failed to invoke {CURL_PATH}: {e}")))?;
+        .map_err(|e| {
+            (
+                None,
+                format!("Failed to invoke {}: {e}", curl_path.display()),
+            )
+        })?;
 
     if output.status.success() {
         String::from_utf8(output.stdout)
@@ -755,6 +934,12 @@ mod tests {
         );
         assert_eq!(parsed.published_at.as_deref(), Some("2026-10-24T12:00:00Z"));
         assert_eq!(parsed.body, "Bug fixes and improvements.");
+        // On Linux `update_available` additionally requires an installable
+        // Linux asset; on macOS it is version-only. The fixture has no
+        // assets, so on Linux the newer tag stays informative only.
+        #[cfg(target_os = "linux")]
+        assert!(!parsed.update_available);
+        #[cfg(not(target_os = "linux"))]
         assert!(parsed.update_available);
 
         let same_ver = parse_github_release_json(release_json, "0.5.1").unwrap();
@@ -772,6 +957,10 @@ mod tests {
             tag_parsed.html_url,
             "https://github.com/thetinyfoundry/FLIP/releases/tag/v0.2.0"
         );
+        // Linux tags carry no asset info => never an available update alone.
+        #[cfg(target_os = "linux")]
+        assert!(!tag_parsed.update_available);
+        #[cfg(not(target_os = "linux"))]
         assert!(tag_parsed.update_available);
 
         assert!(parse_github_release_json("{}", "0.1.0").is_err());
@@ -1057,5 +1246,196 @@ mod tests {
         assert!(error_msg.contains(expected));
 
         let _ = fs::remove_file(&test_file);
+    }
+
+    #[test]
+    fn updater_user_agent_and_curl_resolution_are_valid() {
+        let ua = updater_user_agent();
+        #[cfg(target_os = "linux")]
+        assert!(ua.starts_with("FLIP-Linux/"), "ua={ua}");
+        #[cfg(not(target_os = "linux"))]
+        assert!(ua.starts_with("FLIP-macOS/"), "ua={ua}");
+
+        let curl = resolve_curl_path();
+        assert_eq!(curl.file_name().and_then(|n| n.to_str()), Some("curl"));
+    }
+
+    #[test]
+    fn select_linux_assets_prefers_appimage_then_deb_then_tar_gz() {
+        let release_json = json!({
+            "assets": [
+                {"name": "FLIP_1.0.0_amd64.deb", "browser_download_url": "https://example.com/FLIP_1.0.0_amd64.deb"},
+                {"name": "FLIP-Linux.tar.gz", "browser_download_url": "https://example.com/FLIP-Linux.tar.gz"},
+                {"name": "FLIP_1.0.0_amd64.AppImage", "browser_download_url": "https://example.com/FLIP_1.0.0_amd64.AppImage"},
+                {"name": "SHA256SUMS", "browser_download_url": "https://example.com/SHA256SUMS"},
+                {"name": "FLIP-macOS.dmg", "browser_download_url": "https://example.com/FLIP-macOS.dmg"},
+            ]
+        });
+        let assets = select_linux_assets(&release_json).unwrap();
+        assert_eq!(assets.package_name, "FLIP_1.0.0_amd64.AppImage");
+        assert_eq!(
+            assets.checksums_url,
+            Some("https://example.com/SHA256SUMS".to_string())
+        );
+
+        let no_appimage = json!({
+            "assets": [
+                {"name": "FLIP-Linux.tar.gz", "browser_download_url": "https://example.com/FLIP-Linux.tar.gz"},
+                {"name": "FLIP_1.0.0_amd64.deb", "browser_download_url": "https://example.com/FLIP_1.0.0_amd64.deb"},
+            ]
+        });
+        assert_eq!(
+            select_linux_assets(&no_appimage).unwrap().package_name,
+            "FLIP_1.0.0_amd64.deb"
+        );
+
+        let tar_only = json!({
+            "assets": [
+                {"name": "FLIP-Linux.tar.gz", "browser_download_url": "https://example.com/FLIP-Linux.tar.gz"},
+            ]
+        });
+        assert_eq!(
+            select_linux_assets(&tar_only).unwrap().package_name,
+            "FLIP-Linux.tar.gz"
+        );
+
+        let mac_only = json!({
+            "assets": [
+                {"name": "FLIP-macOS.dmg", "browser_download_url": "https://example.com/FLIP-macOS.dmg"},
+            ]
+        });
+        let err = select_linux_assets(&mac_only).unwrap_err();
+        assert!(err.contains("Linux asset"), "unexpected error: {err}");
+
+        assert!(select_linux_assets(&json!({ "assets": [] }))
+            .unwrap_err()
+            .contains("No assets"));
+    }
+
+    #[test]
+    fn default_update_channel_matches_platform() {
+        // The empty-URL normalizer returns the platform default; it must be
+        // the fork channel on Linux and upstream elsewhere (macOS unchanged).
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                DEFAULT_GITHUB_RELEASES_API,
+                "https://api.github.com/repos/mehdizabo/FLIP-macOS/releases/latest"
+            );
+            assert_eq!(
+                DEFAULT_RELEASES_PAGE_URL,
+                "https://github.com/mehdizabo/FLIP-macOS/releases"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(
+                DEFAULT_GITHUB_RELEASES_API,
+                "https://api.github.com/repos/thetinyfoundry/FLIP/releases/latest"
+            );
+            assert_eq!(
+                DEFAULT_RELEASES_PAGE_URL,
+                "https://github.com/thetinyfoundry/FLIP/releases"
+            );
+        }
+        assert_eq!(
+            normalize_github_releases_api_url("").unwrap(),
+            DEFAULT_GITHUB_RELEASES_API
+        );
+        // Override via an explicit repo URL still wins over the default.
+        assert_eq!(
+            normalize_github_releases_api_url("https://github.com/acme/tool").unwrap(),
+            "https://api.github.com/repos/acme/tool/releases/latest"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_windows_only_newer_release_is_not_an_update() {
+        // v1.0.4 ships only Flip-1.0.4-win-x64.zip (upstream Windows-only):
+        // a Linux 1.0.0 build must see latest=1.0.4 but no update.
+        let release_json = r#"{
+            "tag_name": "v1.0.4",
+            "name": "FLIP v1.0.4",
+            "html_url": "https://github.com/thetinyfoundry/FLIP/releases/tag/v1.0.4",
+            "published_at": "2026-12-20T00:00:00Z",
+            "body": "Windows build.",
+            "assets": [
+                {"name": "Flip-1.0.4-win-x64.zip", "browser_download_url": "https://github.com/thetinyfoundry/FLIP/releases/download/v1.0.4/Flip-1.0.4-win-x64.zip"}
+            ]
+        }"#;
+        let parsed = parse_github_release_json(release_json, "1.0.0").unwrap();
+        assert_eq!(parsed.latest_tag, "v1.0.4");
+        assert!(!parsed.update_available);
+        assert_eq!(
+            parsed.html_url,
+            "https://github.com/thetinyfoundry/FLIP/releases/tag/v1.0.4"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_newer_release_with_appimage_and_sums_is_an_update() {
+        let release_json = r#"{
+            "tag_name": "v1.0.1",
+            "name": "FLIP v1.0.1",
+            "html_url": "https://github.com/mehdizabo/FLIP-macOS/releases/tag/v1.0.1",
+            "published_at": "2026-12-20T00:00:00Z",
+            "body": "Linux build.",
+            "assets": [
+                {"name": "FLIP_1.0.1_amd64.AppImage", "browser_download_url": "https://github.com/mehdizabo/FLIP-macOS/releases/download/v1.0.1/FLIP_1.0.1_amd64.AppImage"},
+                {"name": "SHA256SUMS", "browser_download_url": "https://github.com/mehdizabo/FLIP-macOS/releases/download/v1.0.1/SHA256SUMS"}
+            ]
+        }"#;
+        let parsed = parse_github_release_json(release_json, "1.0.0").unwrap();
+        assert_eq!(parsed.latest_tag, "v1.0.1");
+        assert!(parsed.update_available);
+
+        let value: Value = serde_json::from_str(release_json).unwrap();
+        let assets = select_linux_assets(&value).unwrap();
+        assert_eq!(assets.package_name, "FLIP_1.0.1_amd64.AppImage");
+        assert_eq!(
+            assets.checksums_url,
+            Some(
+                "https://github.com/mehdizabo/FLIP-macOS/releases/download/v1.0.1/SHA256SUMS"
+                    .to_string()
+            )
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_same_version_with_linux_asset_is_not_an_update() {
+        let release_json = r#"{
+            "tag_name": "v1.0.0",
+            "name": "FLIP v1.0.0",
+            "html_url": "https://github.com/mehdizabo/FLIP-macOS/releases/tag/v1.0.0",
+            "assets": [
+                {"name": "FLIP_1.0.0_amd64.AppImage", "browser_download_url": "https://example.com/FLIP_1.0.0_amd64.AppImage"},
+                {"name": "SHA256SUMS", "browser_download_url": "https://example.com/SHA256SUMS"}
+            ]
+        }"#;
+        let parsed = parse_github_release_json(release_json, "1.0.0").unwrap();
+        assert_eq!(parsed.latest_tag, "v1.0.0");
+        assert!(!parsed.update_available);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_macos_only_newer_release_is_not_an_update() {
+        // v1.0.0-macos style payload (dmg + SHA256SUMS, no Linux asset):
+        // newer semver core but nothing installable on Linux.
+        let release_json = r#"{
+            "tag_name": "v1.0.1",
+            "name": "FLIP v1.0.1 macOS",
+            "html_url": "https://github.com/mehdizabo/FLIP-macOS/releases/tag/v1.0.1",
+            "assets": [
+                {"name": "FLIP-1.0.1-macOS-arm64.dmg", "browser_download_url": "https://example.com/FLIP-1.0.1-macOS-arm64.dmg"},
+                {"name": "SHA256SUMS", "browser_download_url": "https://example.com/SHA256SUMS"}
+            ]
+        }"#;
+        let parsed = parse_github_release_json(release_json, "1.0.0").unwrap();
+        assert_eq!(parsed.latest_tag, "v1.0.1");
+        assert!(!parsed.update_available);
     }
 }

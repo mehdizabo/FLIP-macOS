@@ -20,7 +20,7 @@ html[data-route="wheel"] body {
   overflow: hidden;
   user-select: none;
   -webkit-user-select: none;
-  font-family: "SF Pro Rounded", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  font-family: "Inter", "Cantarell", "Noto Sans", "SF Pro Rounded", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Helvetica Neue", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
@@ -1985,4 +1985,121 @@ html[data-route="wheel"] body.wheel-browser-preview {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+}
+
+/* =========================================================================
+   Linux readable wheel (no backdrop-filter)
+   =========================================================================
+   The wheel window stays transparent on Linux (overlay over the desktop),
+   but WebKitGTK/Wayland renders backdrop-filter over that transparent
+   surface as an unreadable blur — the "fullscreen blur, wheel never legible"
+   Hyprland symptom. On html[data-platform="linux"] only, every element that
+   today uses var(--apple-glass-blur)/blur(...) keeps its existing dark
+   gradient background (already semi-solid), gets a darker solid fallback
+   where the base fill was too translucent, and loses the blur. Border,
+   shadow, transforms and animations are untouched; macOS is unchanged
+   because every selector below requires data-platform="linux".
+*/
+
+/* Window surface itself stays transparent (overlay), like macOS. */
+html[data-platform="linux"][data-route="wheel"],
+html[data-platform="linux"][data-route="wheel"] body {
+  background: transparent;
+}
+
+/* Glass pills/capsules (base gradients are rgba(18,18,22,0.56)-class). */
+html[data-platform="linux"][data-route="wheel"] .wheel-mode-pill,
+html[data-platform="linux"][data-route="wheel"] .wheel-raw-toggle,
+html[data-platform="linux"][data-route="wheel"] .wheel-group-bar,
+html[data-platform="linux"][data-route="wheel"] .wheel-page-dots {
+  background: linear-gradient(180deg, rgba(28, 28, 32, 0.92) 0%, rgba(18, 18, 22, 0.94) 100%);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Center hub (base gradient rgba(20,20,24,0.6)) and glass puck behind the
+   sector icons (base gradient rgba(18,18,22,0.54)). */
+html[data-platform="linux"][data-route="wheel"] .wheel-hub,
+html[data-platform="linux"][data-route="wheel"] .wheel-glass-puck {
+  background: linear-gradient(180deg, rgba(28, 28, 32, 0.94) 0%, rgba(18, 18, 22, 0.96) 100%);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Active glass puck keeps its accent tint, but over a near-opaque dark base
+   instead of the translucent rgba(28,30,38,0.56) used on macOS. */
+html[data-platform="linux"][data-route="wheel"] .wheel-glass-puck.is-active {
+  background: color-mix(in srgb, var(--sector-accent, #0a84ff) 26%, rgba(24, 24, 28, 0.94));
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-platform="linux"][data-route="wheel"] .wheel-glass-puck.is-nav.is-active {
+  background: color-mix(in srgb, var(--apple-link-blue, #2997ff) 24%, rgba(24, 24, 28, 0.94));
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Tools-face outer sub-ring items (base gradient already 0.78-0.88 alpha). */
+html[data-platform="linux"][data-route="wheel"] .wheel-outer-sub-item {
+  background: linear-gradient(180deg, rgba(32, 34, 42, 0.94) 0%, rgba(18, 20, 26, 0.96) 100%);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-platform="linux"][data-route="wheel"] .wheel-outer-sub-item:hover,
+html[data-platform="linux"][data-route="wheel"] .wheel-outer-sub-item.is-active,
+html[data-platform="linux"][data-route="wheel"] .wheel-outer-sub-item:focus-visible {
+  background: color-mix(in srgb, var(--sector-accent, #ff9f0a) 30%, rgba(24, 24, 28, 0.95));
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Space QuickLook card and manual-crop modal (already 0.84-0.95 alpha). */
+html[data-platform="linux"][data-route="wheel"] .wheel-space-preview,
+html[data-platform="linux"][data-route="wheel"] .wheel-crop-modal {
+  background: linear-gradient(180deg, rgba(28, 30, 38, 0.96) 0%, rgba(18, 20, 26, 0.97) 100%);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Browser-preview dock (never shown in Tauri runtime; listed for completeness
+   because it declares backdrop-filter: blur(18px)). */
+html[data-platform="linux"][data-route="wheel"] .wheel-preview-dock {
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* SVG sector "ears" are fills, not backdrop-filter, but they sit behind the
+   glass pucks: darken the translucent base/accent fills for Linux legibility.
+   The chevron stroke is unchanged. */
+html[data-platform="linux"][data-route="wheel"] .wheel-bubble-ear {
+  fill: rgba(24, 24, 28, 0.92);
+}
+
+html[data-platform="linux"][data-route="wheel"] .wheel-sector-group.is-nav.is-active .wheel-bubble-ear {
+  fill: color-mix(in srgb, var(--apple-link-blue, #2997ff) 26%, rgba(24, 24, 28, 0.94));
+}
+
+/* =========================================================================
+   Linux/Hyprland: no rectangular surface chrome around the wheel
+   =========================================================================
+   The wheel window itself is borderless/undecorated (Tauri flags), and the
+   compositor strip above it was proven to be Omarchy's hyprbars bar plus a
+   leftover compositor shadow (both fixed in host/linux_session.rs). This
+   block is defence-in-depth on the web side only, scoped to Linux wheel:
+   guarantee the toplevel surface paints nothing rectangular — no box-shadow
+   on the stage/shell containers (their children keep their own circular
+   shadows), and no default outline from any focused element leaking a
+   square focus ring. macOS is untouched (data-platform gate). */
+html[data-platform="linux"][data-route="wheel"] .wheel-stage,
+html[data-platform="linux"][data-route="wheel"] .wheel-shell {
+  box-shadow: none !important;
+  outline: none;
+  border: none;
+}
+
+html[data-platform="linux"][data-route="wheel"] body {
+  outline: none;
 }

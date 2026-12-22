@@ -1,5 +1,6 @@
 use crate::core::logging::{global_logger, log_event};
 use crate::core::preferences::{AppPreferences, RecentConversion};
+#[cfg_attr(target_os = "linux", allow(unused_imports))]
 use crate::engines::bridge;
 use crate::engines::create_new::{
     create_new_item, ensure_templates_dir_initialized, scan_user_templates, UserTemplateInfo,
@@ -11,7 +12,6 @@ use crate::host::{
 use serde_json::json;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tauri::image::Image;
@@ -167,12 +167,57 @@ pub fn build_tray_template_icon() -> Image<'static> {
     Image::new_owned(rgba, size as u32, size as u32)
 }
 
+/// Builds a light-stroked RGBA tray icon with a subtle dark halo for Linux system trays
+/// (AppIndicator / StatusNotifierItem) so it remains legible on both light and dark panels.
+pub fn build_tray_linux_icon() -> Image<'static> {
+    let size: usize = 36;
+    let mut rgba = vec![0u8; size * size * 4];
+    let center = (size as f64 - 1.0) / 2.0;
+
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f64 - center;
+            let dy = y as f64 - center;
+            let r = (dx * dx + dy * dy).sqrt();
+
+            let angle_deg = (dy.atan2(dx).to_degrees() + 360.0 + 90.0) % 360.0;
+            let sector_pos = angle_deg % 60.0;
+            let gap_dist = sector_pos.min(60.0 - sector_pos);
+
+            // Foreground wheel ring (r in 8.6..15.2) + center hub (r <= 3.8)
+            let ring_cov = (15.2 - r).clamp(0.0, 1.0).min((r - 8.6).clamp(0.0, 1.0));
+            let angular_cov = ((gap_dist - 4.0) * (r * std::f64::consts::PI / 180.0)).clamp(0.0, 1.0);
+            let hub_cov = (3.8 - r).clamp(0.0, 1.0);
+            let fg_cov = (ring_cov * angular_cov).max(hub_cov);
+
+            // Subtle dark halo around ring & hub
+            let halo_ring = (16.4 - r).clamp(0.0, 1.0).min((r - 7.4).clamp(0.0, 1.0));
+            let halo_ang = ((gap_dist - 2.2) * (r * std::f64::consts::PI / 180.0)).clamp(0.0, 1.0);
+            let halo_hub = (5.0 - r).clamp(0.0, 1.0);
+            let bg_cov = (halo_ring * halo_ang).max(halo_hub) * 0.55;
+
+            let out_a = fg_cov + bg_cov * (1.0 - fg_cov);
+            let idx = (y * size + x) * 4;
+            if out_a <= 0.001 {
+                continue;
+            }
+            let r_ch = (235.0 * fg_cov + 20.0 * bg_cov * (1.0 - fg_cov)) / out_a;
+            let g_ch = (240.0 * fg_cov + 24.0 * bg_cov * (1.0 - fg_cov)) / out_a;
+            let b_ch = (248.0 * fg_cov + 32.0 * bg_cov * (1.0 - fg_cov)) / out_a;
+            rgba[idx] = r_ch.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 1] = g_ch.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 2] = b_ch.round().clamp(0.0, 255.0) as u8;
+            rgba[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+
+    Image::new_owned(rgba, size as u32, size as u32)
+}
+
 pub fn open_templates_folder_in_finder() -> Result<(), String> {
     let dir = AppPreferences::templates_dir();
     ensure_templates_dir_initialized(&dir).map_err(|e| e.to_string())?;
-    Command::new("/usr/bin/open")
-        .arg(&dir)
-        .spawn()
+    crate::host::spawn_open_reaped([dir.as_os_str()])
         .map_err(|e| format!("Failed to open Templates folder: {e}"))?;
     Ok(())
 }
@@ -182,15 +227,27 @@ pub fn reveal_logs_in_finder() -> Result<(), String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let events_file = dir.join("events.jsonl");
     if events_file.is_file() {
-        Command::new("/usr/bin/open")
-            .arg("-R")
-            .arg(&events_file)
-            .spawn()
+        #[cfg(target_os = "macos")]
+        {
+            crate::host::spawn_open_reaped([
+                std::ffi::OsStr::new("-R"),
+                events_file.as_os_str(),
+            ])
             .map_err(|e| format!("Failed to reveal logs: {e}"))?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if let Err(err) = crate::engines::bridge_linux::finder_reveal(&[events_file.as_path()], false) {
+                log_event(
+                    "tray.logs.reveal_error",
+                    Some(json!({ "path": events_file, "error": err.to_string() })),
+                );
+                crate::host::spawn_open_reaped([dir.as_os_str()])
+                    .map_err(|e| format!("Failed to open log directory: {e}"))?;
+            }
+        }
     } else {
-        Command::new("/usr/bin/open")
-            .arg(&dir)
-            .spawn()
+        crate::host::spawn_open_reaped([dir.as_os_str()])
             .map_err(|e| format!("Failed to open log directory: {e}"))?;
     }
     Ok(())
@@ -208,8 +265,13 @@ pub fn build_tray_menu_with_templates(
 ) -> tauri::Result<Menu<Wry>> {
     let open_wheel = MenuItem::with_id(app, "open_wheel", "Open FLIP Wheel", true, None::<&str>)?;
 
+    let new_file_menu_label = if cfg!(target_os = "macos") {
+        "New File in Finder Folder"
+    } else {
+        "New File in Active Folder"
+    };
     let mut new_file_builder =
-        SubmenuBuilder::with_id(app, "new_file_menu", "New File in Finder Folder")
+        SubmenuBuilder::with_id(app, "new_file_menu", new_file_menu_label)
             .item(&MenuItem::with_id(
                 app,
                 "new_file_wheel",
@@ -412,11 +474,14 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
     }
 
     let menu = build_tray_menu_with_templates(app, &recent, &templates)?;
+    #[cfg(target_os = "macos")]
     let icon = build_tray_template_icon();
+    #[cfg(not(target_os = "macos"))]
+    let icon = build_tray_linux_icon();
 
     TrayIconBuilder::with_id("flip-tray")
         .icon(icon)
-        .icon_as_template(true)
+        .icon_as_template(cfg!(target_os = "macos"))
         .tooltip("FLIP — Local File Converter")
         .menu(&menu)
         .show_menu_on_left_click(true)
@@ -432,7 +497,7 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                         Ok(res) => {
                             dispatch_feedback(&state, "success");
                             if prefs.open_after_creating && !Path::new(&res.path).is_dir() {
-                                let _ = Command::new("/usr/bin/open").arg(&res.path).spawn();
+                                let _ = crate::host::spawn_open_reaped([std::path::Path::new(&res.path).as_os_str()]);
                             }
                         }
                         Err(err) => {
@@ -461,15 +526,27 @@ pub fn setup_tray(app: &AppHandle) -> tauri::Result<()> {
                 std::thread::spawn(move || {
                     let p = Path::new(&path_str);
                     if p.exists() || fs::symlink_metadata(p).is_ok() {
-                        if let Err(err) = bridge::finder_reveal(&[p], false) {
+                        #[cfg(target_os = "linux")]
+                        let reveal_result = crate::engines::bridge_linux::finder_reveal(&[p], false);
+                        #[cfg(not(target_os = "linux"))]
+                        let reveal_result = bridge::finder_reveal(&[p], false);
+                        if let Err(err) = reveal_result {
                             log_event(
                                 "tray.recent.reveal_error",
                                 Some(json!({ "path": path_str, "error": err.to_string() })),
                             );
-                            let _ = Command::new("/usr/bin/open").arg("-R").arg(p).spawn();
+                            #[cfg(target_os = "macos")]
+                            let _ = crate::host::spawn_open_reaped([
+                                std::ffi::OsStr::new("-R"),
+                                p.as_os_str(),
+                            ]);
+                            #[cfg(not(target_os = "macos"))]
+                            if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
+                                let _ = crate::host::spawn_open_reaped([parent.as_os_str()]);
+                            }
                         }
                     } else if let Some(parent) = p.parent().filter(|d| d.is_dir()) {
-                        let _ = Command::new("/usr/bin/open").arg(parent).spawn();
+                        let _ = crate::host::spawn_open_reaped([parent.as_os_str()]);
                     } else {
                         log_event("tray.recent.missing", Some(json!({ "path": path_str })));
                         dispatch_feedback(&state, "error");
@@ -622,6 +699,16 @@ mod tests {
         let center_idx = (18 * 36 + 18) * 4;
         assert!(rgba[center_idx + 3] > 200);
         assert_eq!(rgba[center_idx], 0);
+
+        let linux_img = build_tray_linux_icon();
+        assert_eq!(linux_img.width(), 36);
+        assert_eq!(linux_img.height(), 36);
+        let linux_rgba = linux_img.rgba();
+        assert_eq!(linux_rgba[3], 0);
+        assert!(linux_rgba[center_idx + 3] > 200);
+        assert!(linux_rgba[center_idx] >= 220);
+        assert!(linux_rgba[center_idx + 1] >= 225);
+        assert!(linux_rgba[center_idx + 2] >= 235);
     }
 
     #[test]

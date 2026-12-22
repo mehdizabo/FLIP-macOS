@@ -1250,6 +1250,7 @@ function installTauriHarness(win: any, initialPrefs?: Partial<AppPreferences>): 
   };
 
   const defaultEngines: EngineStatus = {
+    platform: "macos",
     ffmpeg: "/opt/homebrew/bin/ffmpeg",
     ffprobe: "/opt/homebrew/bin/ffprobe",
     pandoc: null,
@@ -3146,6 +3147,53 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     });
   });
 
+  test("WheelView: a file dragged in while the wheel is still opening is recognised before the drop", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+    const harness = installTauriHarness(win);
+    cleanups.push(mountWheelView(root));
+    await flushMicrotasks();
+    const shellEl = root.querySelector<HTMLElement>(".wheel-shell")!;
+    const labels = () =>
+      Array.from(root.querySelectorAll(".wheel-sector-label")).map((el) => el.textContent?.trim());
+    const openNew = () =>
+      harness.emitEvent("wheel:state", {
+        mode: "new",
+        files: [],
+        isDrag: false,
+        compatibleFormats: [],
+        batchActions: [],
+        availabilityMessage: "",
+        family: null,
+        targetFolder: "/tmp",
+        originX: 220,
+        originY: 220,
+      });
+
+    // Hidden wheel, as between two uses: the enter comes before the state.
+    openNew();
+    await flushMicrotasks();
+    win.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushMicrotasks();
+    expect(shellEl.classList.contains("is-closing")).toBe(true);
+    harness.emitEvent("tauri://drag-enter", {
+      paths: ["/tmp/photo.png"],
+      position: { x: 220, y: 220 },
+    });
+    openNew();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    expect(labels()).toContain("JPG");
+    expect(harness.calls.some((c) => c.cmd === "execute_conversion")).toBe(false);
+
+    // Once the drag has left, a new opening is a plain New File wheel.
+    harness.emitEvent("tauri://drag-leave", {});
+    openNew();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    expect(labels()).not.toContain("JPG");
+    });
+  });
+
   test("WheelView: back-to-back wheel:pointer-release and tauri://drag-drop on More flips page once without triggering conversion", async () => {
     await withDomEnv(async ({ win, root, cleanups }) => {
     const harness = installTauriHarness(win);
@@ -3619,6 +3667,7 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
         whisper: string | null,
         whisperModel: string | null,
       ): EngineStatus => ({
+        platform: "macos",
         ffmpeg: "/opt/homebrew/bin/ffmpeg",
         ffprobe: "/opt/homebrew/bin/ffprobe",
         pandoc: null,
@@ -3679,6 +3728,7 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
     await withDomEnv(async ({ win, root, cleanups }) => {
       const harness = installTauriHarness(win);
       const engineFixture = (ghostscript: string | null): EngineStatus => ({
+        platform: "macos",
         ffmpeg: "/opt/homebrew/bin/ffmpeg",
         ffprobe: "/opt/homebrew/bin/ffprobe",
         pandoc: null,
@@ -4724,5 +4774,263 @@ describe("DOM E2E Suite for All 4 FLIP Views", () => {
         harness.calls.some((c) => c.cmd === "dismiss_wheel" && c.args.reason === "open-settings"),
       ).toBe(true);
     });
+  });
+
+  test("Linux adaptation: SettingsView, OnboardingView, and WheelView adapt shortcuts, backend status, and Quick Preview", async () => {
+    await withDomEnv(async ({ doc, win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      const linuxEngines: EngineStatus = {
+        platform: "linux",
+        ffmpeg: "/usr/bin/ffmpeg",
+        ffprobe: "/usr/bin/ffprobe",
+        pandoc: "/usr/bin/pandoc",
+        whisper: null,
+        whisperModel: null,
+        ghostscript: "/usr/bin/gs",
+        bridge: "/usr/bin/flip",
+        pages: false,
+        numbers: false,
+        keynote: false,
+        nativeFrameworks: {
+          imageIO: true,
+          pdfKit: true,
+          visionOcr: true,
+          avFoundation: true,
+        },
+      };
+      harness.setCommandOverride("get_engine_status", () => linuxEngines);
+      harness.setCommandOverride("get_quick_actions_status", () => ({
+        servicesDir: "/home/demo/.local/share/nautilus/scripts",
+        convertInstalled: false,
+        newFileInstalled: false,
+        convertPath: "/home/demo/.local/share/nautilus/scripts/Convert with FLIP",
+        newFilePath: "/home/demo/.local/share/nautilus/scripts/New File with FLIP",
+        cliExecutable: null,
+        cliSymlinkPath: null,
+      }));
+
+      // 1. SettingsView on Linux
+      const disposeSettings = mountSettingsView(root);
+      await flushMicrotasks();
+      expect(doc.documentElement.dataset.platform).toBe("linux");
+
+      // Ctrl+2 switches to Shortcuts tab
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "2", ctrlKey: true }));
+      await flushMicrotasks();
+      const idleStatus = root.querySelector("#idle-recorder-status")!.textContent ?? "";
+      expect(idleStatus).toContain("Alt");
+      expect(idleStatus).toContain("Shift");
+      expect(idleStatus).not.toContain("⌥");
+
+      // Shortcut recorder records Super+Alt+S on Linux
+      root.querySelector<HTMLButtonElement>("#btn-record-idle")!.click();
+      await flushMicrotasks();
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "s", code: "KeyS", metaKey: true, altKey: true }));
+      await flushMicrotasks();
+      expect(
+        harness.calls.some(
+          (c) => c.cmd === "save_preferences" && c.args.prefs?.idleShortcut === "Super+Alt+S",
+        ),
+      ).toBe(true);
+
+      // Ctrl+5 switches to Engines tab: macOS TCC & iWork hidden, Linux backend shown
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "5", ctrlKey: true }));
+      await flushMicrotasks();
+      expect(root.querySelector("#btn-grant-ax")).toBeNull();
+      expect(root.querySelector("#btn-open-automation")).toBeNull();
+      const enginesText = root.textContent ?? "";
+      expect(enginesText).toContain("Image Engine");
+      expect(enginesText).toContain("Poppler / QPDF");
+      expect(enginesText).toContain("Tesseract OCR");
+      expect(enginesText).toContain("Desktop Integration (Nautilus/Dolphin)");
+      expect(enginesText).toContain("~/.local/bin/flip");
+      expect(enginesText).not.toContain("Pages.app");
+      expect(enginesText).not.toContain("Keynote.app");
+      disposeSettings();
+
+      // 2. OnboardingView permissions step on Linux
+      // v1.0.0 has a 4-card interactive tutorial (ref 0.6.1 had 3 steps):
+      // advance through every card until the Next button opens permissions.
+      harness.setCommandOverride("get_permissions_status", () => ({
+        accessibility: false,
+        automationFinder: "granted",
+        inputMonitoring: false,
+        backend: "wayland-fallback",
+      }));
+      const disposeOb = mountOnboardingView(root);
+      await flushMicrotasks();
+      expect(root.querySelector("#ob-grant-ax")).toBeNull();
+      root.querySelector<HTMLButtonElement>("#ob-next")!.click();
+      await flushMicrotasks();
+      root.querySelector<HTMLButtonElement>("#ob-next")!.click();
+      await flushMicrotasks();
+      root.querySelector<HTMLButtonElement>("#ob-next")!.click();
+      await flushMicrotasks();
+      root.querySelector<HTMLButtonElement>("#ob-next")!.click();
+      await flushMicrotasks();
+      expect(root.querySelector("#ob-grant-ax")).toBeNull();
+      expect(root.querySelector("#ob-open-auto")).toBeNull();
+      const obText = root.textContent ?? "";
+      expect(obText).toContain("Desktop Shortcuts & Local Tools");
+      expect(obText).toContain("File Manager Integration");
+      // Wayland fallback (backend reported by the monitor): the onboarding
+      // must show the compositor-bind guidance instead of claiming the
+      // shortcuts are actively monitored in-app.
+      expect(obText).toContain("On Wayland the compositor owns global shortcuts");
+      expect(obText).toContain("flip wheel");
+      disposeOb();
+
+      // 3. WheelView uses "Quick Preview" on Linux
+      const disposeWheel = mountWheelView(root);
+      cleanups.push(disposeWheel);
+      await flushMicrotasks();
+      const previewEl = root.querySelector("#wheel-space-preview")!;
+      expect(previewEl.getAttribute("aria-label")).toBe("Quick Preview");
+    });
+  });
+
+  test("Hyprland setup: one button in the tour, an error is shown, success and removal update the row", async () => {
+    await withDomEnv(async ({ win, root, cleanups }) => {
+      const harness = installTauriHarness(win);
+      harness.setCommandOverride("get_engine_status", () => blurTestEngines("linux"));
+      // What Linux really reports: nothing to grant, and still a page to see.
+      harness.setCommandOverride("get_permissions_status", () => ({
+        accessibility: true,
+        automationFinder: "granted",
+        inputMonitoring: true,
+        backend: "wayland-fallback",
+      }));
+      const status = {
+        available: true,
+        installed: false,
+        ownShortcut: false,
+        shortcutTakenBy: null as string | null,
+        dragKeyUnsupported: false,
+        configPath: "/home/demo/.config/hypr/hyprland.lua",
+        backupPath: null as string | null,
+      };
+      harness.setCommandOverride("get_hyprland_setup", () => ({ ...status }));
+      harness.setCommandOverride("install_hyprland_setup", () => {
+        throw new Error("Hyprland did not load it");
+      });
+      harness.setCommandOverride("uninstall_hyprland_setup", () => ({ ...status }));
+
+      cleanups.push(mountOnboardingView(root));
+      await flushMicrotasks();
+      for (let i = 0; i < 4; i++) {
+        root.querySelector<HTMLButtonElement>("#ob-next")!.click();
+        await flushMicrotasks();
+      }
+      const row = () => root.querySelector("#hypr-setup")?.textContent ?? "";
+      const click = async (id: string) => {
+        root.querySelector<HTMLButtonElement>(id)!.click();
+        await flushMicrotasks();
+      };
+      // The button replaces the manual compositor instructions.
+      expect(row()).toContain("Set up Hyprland");
+      expect(root.textContent).not.toContain("On Wayland the compositor owns global shortcuts");
+
+      await click("#hypr-install");
+      expect(row()).toContain("Hyprland did not load it");
+      expect(root.querySelector("#hypr-install")).not.toBeNull();
+
+      harness.setCommandOverride("install_hyprland_setup", () => ({
+        ...status,
+        installed: true,
+        shortcutTakenBy: "Input <method>",
+        backupPath: "/home/demo/.config/hypr/hyprland.lua.bak.1",
+      }));
+      await click("#hypr-install");
+      expect(row()).toContain("already used by “Input <method>”");
+      expect(row()).toContain("hyprland.lua.bak.1");
+      expect(row()).not.toContain("did not load");
+
+      await click("#hypr-remove");
+      expect(root.querySelector("#hypr-install")).not.toBeNull();
+
+      // Settings stays loaded in the background: it catches up on focus.
+      cleanups.push(mountSettingsView(root));
+      await flushMicrotasks();
+      win.dispatchEvent(new KeyboardEvent("keydown", { key: "2", ctrlKey: true }));
+      await flushMicrotasks();
+      expect(row()).toContain("Not set up");
+      harness.setCommandOverride("get_hyprland_setup", () => ({ ...status, installed: true }));
+      win.dispatchEvent({ type: "focus" });
+      await flushMicrotasks();
+      expect(row()).toContain("Remove");
+    });
+  });
+
+  // The wheel window is unfocusable on Linux/Wayland (tauri.linux.conf.json:
+  // "focus": false, "focusable": false), so a window blur there is spurious
+  // and must NOT dismiss the wheel. On macOS the wheel is a real key window,
+  // so blur means "user clicked elsewhere" and still dismisses. Escape must
+  // keep working on both.
+  const blurTestEngines = (platform: "linux" | "macos"): EngineStatus => ({
+    platform,
+    ffmpeg: "/usr/bin/ffmpeg",
+    ffprobe: "/usr/bin/ffprobe",
+    pandoc: null,
+    whisper: null,
+    whisperModel: null,
+    ghostscript: null,
+    bridge: null,
+    pages: false,
+    numbers: false,
+    keynote: false,
+    nativeFrameworks: { imageIO: true, pdfKit: true, visionOcr: true, avFoundation: true },
+  });
+
+  test("WheelView: window blur does NOT dismiss on Linux, still dismisses on macOS, Escape works on both", async () => {
+    const clock = installAdvanceableClock();
+    try {
+      // --- Linux: blur is ignored, Escape still dismisses ---
+      await withDomEnv(async ({ win, root, cleanups }) => {
+        const harness = installTauriHarness(win);
+        harness.setCommandOverride("get_engine_status", () => blurTestEngines("linux"));
+        const dispose = mountWheelView(root);
+        cleanups.push(dispose);
+        await flushMicrotasks();
+        // applyState set openedAtMs at open; move past the 180ms guard.
+        clock.advance(500);
+        win.dispatchEvent({ type: "blur" });
+        await new Promise<void>((r) => globalThis.setTimeout(r, 200));
+        await flushMicrotasks();
+        expect(
+          harness.calls.some(
+            (c) => c.cmd === "dismiss_wheel" && c.args.reason === "window-blur",
+          ),
+        ).toBe(false);
+        // Backdrop/Escape dismissal is untouched on Linux.
+        win.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+        await new Promise<void>((r) => globalThis.setTimeout(r, 200));
+        await flushMicrotasks();
+        expect(
+          harness.calls.some(
+            (c) => c.cmd === "dismiss_wheel" && c.args.reason === "escape-key",
+          ),
+        ).toBe(true);
+      });
+
+      // --- macOS: blur still dismisses (unchanged behaviour) ---
+      await withDomEnv(async ({ win, root, cleanups }) => {
+        const harness = installTauriHarness(win);
+        harness.setCommandOverride("get_engine_status", () => blurTestEngines("macos"));
+        const dispose = mountWheelView(root);
+        cleanups.push(dispose);
+        await flushMicrotasks();
+        clock.advance(500);
+        win.dispatchEvent({ type: "blur" });
+        await new Promise<void>((r) => globalThis.setTimeout(r, 200));
+        await flushMicrotasks();
+        expect(
+          harness.calls.some(
+            (c) => c.cmd === "dismiss_wheel" && c.args.reason === "window-blur",
+          ),
+        ).toBe(true);
+      });
+    } finally {
+      clock.restore();
+    }
   });
 });

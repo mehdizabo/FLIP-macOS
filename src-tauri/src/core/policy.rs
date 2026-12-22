@@ -5,9 +5,11 @@ use crate::core::route_planner::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(target_os = "macos")]
 use std::ffi::CStr;
 use std::fs::{self, File};
 use std::io::Read;
+#[cfg(target_os = "macos")]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -97,8 +99,8 @@ pub const IMAGE_EXTS: &[&str] = &[
     "ico", "svg",
 ];
 pub const DATA_EXTS: &[&str] = &[
-    "json", "yaml", "yml", "toml", "xml", "csv", "xlsx", "xlsm", "xltx", "ods", "xls", "tsv", "jsonl",
-    "ini",
+    "json", "yaml", "yml", "toml", "xml", "csv", "xlsx", "xlsm", "xltx", "ods", "xls", "tsv",
+    "jsonl", "ini",
 ];
 pub const AUDIO_NATIVE_EXTS: &[&str] = &[
     "wav", "aiff", "aif", "m4a", "aac", "alac", "caf", "flac", "mp3",
@@ -203,7 +205,9 @@ fn subtitle_targets() -> Vec<&'static str> {
 /// Wave-1 extended audio targets (containers with a reliable local FFmpeg encoder).
 /// AMR is deliberately absent: this FFmpeg ships no AMR encoder, so it stays read-only.
 fn extended_audio_targets() -> Vec<&'static str> {
-    vec!["AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA", "DTS", "RA", "WMA"]
+    vec![
+        "AC3", "EAC3", "WV", "MP2", "AU", "VOC", "MKA", "DTS", "RA", "WMA",
+    ]
 }
 
 /// Wave-1 extended video targets (containers with a reliable local FFmpeg encoder).
@@ -217,7 +221,9 @@ fn extended_video_targets() -> Vec<&'static str> {
 /// Targets a video-shaped FFmpeg source can reach. Shared by real video extensions and by GIF,
 /// which FFmpeg also treats as a video container.
 fn ffmpeg_video_targets(caps: &EngineCapabilities) -> Vec<&'static str> {
-    let mut out = vec!["MP4", "MOV", "GIF", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V"];
+    let mut out = vec![
+        "MP4", "MOV", "GIF", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V",
+    ];
     out.extend(extended_video_targets());
     // The audio track can be saved into every audio container the engine knows, as the
     // original FLIP offers from a video source.
@@ -234,7 +240,17 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
     match ext {
         e if IMAGE_EXTS.contains(&e) => {
             let mut out = vec![
-                "PNG", "JPG", "WEBP", "HEIC", "PDF", "TIFF", "GIF", "BMP", "ICO", "ICNS", "TXT",
+                "PNG",
+                "JPG",
+                "WEBP",
+                "HEIC",
+                "PDF",
+                "TIFF",
+                "GIF",
+                "BMP",
+                "ICO",
+                "ICNS",
+                "TXT",
                 "REMOVE_BG",
             ];
             // An image can reach PDF/A through an intermediate PDF, so it needs the same
@@ -363,8 +379,8 @@ fn targets_for_single_ext(ext: &str, caps: &EngineCapabilities) -> Vec<&'static 
         e if DOC_PANDOC_ONLY_EXTS.contains(&e) => {
             if caps.pandoc {
                 vec![
-                    "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP",
-                    "HEIC", "EPUB", "FB2", "RST", "ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX",
+                    "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "PNG", "JPG", "WEBP", "HEIC",
+                    "EPUB", "FB2", "RST", "ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX",
                 ]
             } else {
                 vec![]
@@ -510,10 +526,18 @@ fn engine_for_policy_edge(
         {
             return "whisper";
         }
-        return if caps.ffmpeg { "ffmpeg" } else { "native_audio" };
+        return if caps.ffmpeg {
+            "ffmpeg"
+        } else {
+            "native_audio"
+        };
     }
     if SUBTITLE_EXTS.contains(&source) {
-        return if caps.ffmpeg { "ffmpeg" } else { "native_audio" };
+        return if caps.ffmpeg {
+            "ffmpeg"
+        } else {
+            "native_audio"
+        };
     }
     if source == "pdf" {
         return "pdf_builtin";
@@ -525,7 +549,10 @@ fn engine_for_policy_edge(
         return "archive_builtin";
     }
     if DOC_NATIVE_EXTS.contains(&source) || DOC_PANDOC_ONLY_EXTS.contains(&source) {
-        if matches!(target.as_str(), "TEX" | "TYP" | "ADOC" | "ORG" | "IPYNB" | "PPTX") {
+        if matches!(
+            target.as_str(),
+            "TEX" | "TYP" | "ADOC" | "ORG" | "IPYNB" | "PPTX"
+        ) {
             return "pandoc";
         }
         return "document";
@@ -568,7 +595,16 @@ impl FormatCatalog for PolicyCatalog {
             Some(Category::Presentation)
         } else if matches!(
             e,
-            "txt" | "md" | "markdown" | "html" | "htm" | "rst" | "tex" | "typ" | "adoc" | "org"
+            "txt"
+                | "md"
+                | "markdown"
+                | "html"
+                | "htm"
+                | "rst"
+                | "tex"
+                | "typ"
+                | "adoc"
+                | "org"
                 | "ipynb"
         ) {
             Some(Category::TextAndMarkup)
@@ -611,11 +647,12 @@ fn policy_route_edges(caps: &EngineCapabilities) -> Vec<Edge> {
 
 /// Builds the route graph once per capability set; the planner is then queried per source.
 fn planner_for(caps: &EngineCapabilities) -> Arc<RoutePlanner<'static>> {
-    static CACHE: OnceLock<
-        Mutex<HashMap<EngineCapabilities, Arc<RoutePlanner<'static>>>>,
-    > = OnceLock::new();
+    static CACHE: OnceLock<Mutex<HashMap<EngineCapabilities, Arc<RoutePlanner<'static>>>>> =
+        OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut guard = cache
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(planner) = guard.get(caps) {
         return Arc::clone(planner);
     }
@@ -926,9 +963,7 @@ pub fn order_formats(
     prefs: Option<&AppPreferences>,
 ) -> Vec<String> {
     let default_map = default_preferred_formats();
-    let pref_map = prefs
-        .map(|p| &p.preferred_formats)
-        .unwrap_or(&default_map);
+    let pref_map = prefs.map(|p| &p.preferred_formats).unwrap_or(&default_map);
 
     let preferred_list: Vec<&str> = match family {
         Some(FormatFamily::Archive) => vec!["UNZIP", "ZIP"],
@@ -1040,7 +1075,10 @@ pub fn availability_message<P: AsRef<Path>>(paths: &[P], caps: &EngineCapabiliti
     for p in paths {
         let single = [p.as_ref()];
         let label = format_ext_label(p.as_ref());
-        if outputs(&single, caps).is_empty() && !unsupported.contains(&label) && unsupported.len() < 4 {
+        if outputs(&single, caps).is_empty()
+            && !unsupported.contains(&label)
+            && unsupported.len() < 4
+        {
             unsupported.push(label.clone());
         }
         if !listed.contains(&label) && listed.len() < 4 {
@@ -1132,8 +1170,10 @@ fn is_dataless_icloud(path: &Path, meta: &fs::Metadata) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn is_dataless_icloud(_path: &Path, _meta: &fs::Metadata) -> bool {
-    false
+fn is_dataless_icloud(path: &Path, _meta: &fs::Metadata) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with('.') && name.ends_with(".icloud"))
 }
 
 pub fn validate_input_files<P: AsRef<Path>>(paths: &[P]) -> Result<Vec<PathBuf>, PolicyError> {
@@ -1149,7 +1189,8 @@ pub fn validate_input_files<P: AsRef<Path>>(paths: &[P]) -> Result<Vec<PathBuf>,
         if !p.is_absolute() {
             return Err(PolicyError::InvalidPath(p.display().to_string()));
         }
-        let meta = fs::symlink_metadata(p).map_err(|_| PolicyError::MissingFile(p.display().to_string()))?;
+        let meta = fs::symlink_metadata(p)
+            .map_err(|_| PolicyError::MissingFile(p.display().to_string()))?;
         if meta.file_type().is_symlink() {
             return Err(PolicyError::SymlinkRefused(p.display().to_string()));
         }
@@ -1184,7 +1225,10 @@ pub fn validate_input_files<P: AsRef<Path>>(paths: &[P]) -> Result<Vec<PathBuf>,
             return Err(PolicyError::FileTooLarge(p.display().to_string()));
         }
 
-        let dedup_key = match (p.parent().and_then(|d| fs::canonicalize(d).ok()), p.file_name()) {
+        let dedup_key = match (
+            p.parent().and_then(|d| fs::canonicalize(d).ok()),
+            p.file_name(),
+        ) {
             (Some(canon_dir), Some(fname)) => canon_dir.join(fname),
             _ => p.to_path_buf(),
         };
@@ -1288,10 +1332,16 @@ mod tests {
         assert_eq!(outputs(&[&folder], &caps), vec!["ZIP".to_string()]);
         assert_eq!(batch_actions(&[&folder]), vec!["ZIP".to_string()]);
         let dir_msg = availability_message(&[&folder], &caps);
-        assert!(dir_msg.is_empty(), "folder archive must be available, got: {dir_msg}");
+        assert!(
+            dir_msg.is_empty(),
+            "folder archive must be available, got: {dir_msg}"
+        );
 
         // Pure intersection: image + mp4 shares GIF on macOS
-        assert_eq!(outputs(&["image.png", "video.mp4"], &caps), vec!["GIF".to_string()]);
+        assert_eq!(
+            outputs(&["image.png", "video.mp4"], &caps),
+            vec!["GIF".to_string()]
+        );
 
         // Supported image batch keeps intersection & exposes COMBINE_PDF + ANIMATE_GIF + ZIP
         let batch = outputs(&["image.png", "image.webp"], &caps);
@@ -1317,10 +1367,24 @@ mod tests {
         let svg_out = outputs(&["logo.svg"], &caps);
         assert!(!svg_out.contains(&"SVG".to_string()));
         for target in [
-            "PNG", "JPG", "WEBP", "HEIC", "PDF", "BMP", "TIFF", "GIF", "ICO", "ICNS", "TXT",
-            "REMOVE_BG", "ZIP",
+            "PNG",
+            "JPG",
+            "WEBP",
+            "HEIC",
+            "PDF",
+            "BMP",
+            "TIFF",
+            "GIF",
+            "ICO",
+            "ICNS",
+            "TXT",
+            "REMOVE_BG",
+            "ZIP",
         ] {
-            assert!(svg_out.contains(&target.to_string()), "SVG missing target {target}");
+            assert!(
+                svg_out.contains(&target.to_string()),
+                "SVG missing target {target}"
+            );
         }
         let ico_out = outputs(&["favicon.ico"], &caps);
         assert!(!ico_out.contains(&"ICO".to_string()));
@@ -1348,20 +1412,29 @@ mod tests {
         assert_eq!(images.family, Some(FormatFamily::Image));
         assert_eq!(images.label, "Images");
         assert_eq!(images.count, 2);
-        assert_eq!(images.extensions, vec!["jpg".to_string(), "png".to_string()]);
+        assert_eq!(
+            images.extensions,
+            vec!["jpg".to_string(), "png".to_string()]
+        );
         // The group's targets are the intersection of the two images alone:
         // each file drops its own format, so JPG/PNG are absent but WEBP/ICO stay.
         assert!(images.targets.contains(&"WEBP".to_string()), "{images:?}");
         assert!(images.targets.contains(&"ICO".to_string()), "{images:?}");
         assert!(!images.targets.contains(&"PNG".to_string()), "{images:?}");
         assert!(!images.targets.contains(&"JPG".to_string()), "{images:?}");
-        assert!(!images.targets.contains(&"OPTIMIZE_PDF".to_string()), "{images:?}");
+        assert!(
+            !images.targets.contains(&"OPTIMIZE_PDF".to_string()),
+            "{images:?}"
+        );
 
         let pdfs = &groups[1];
         assert_eq!(pdfs.family, Some(FormatFamily::Pdf));
         assert_eq!(pdfs.count, 1);
         assert_eq!(pdfs.extensions, vec!["pdf".to_string()]);
-        assert!(pdfs.targets.contains(&"OPTIMIZE_PDF".to_string()), "{pdfs:?}");
+        assert!(
+            pdfs.targets.contains(&"OPTIMIZE_PDF".to_string()),
+            "{pdfs:?}"
+        );
         assert!(pdfs.targets.contains(&"PNG".to_string()), "{pdfs:?}");
 
         let data = &groups[2];
@@ -1387,7 +1460,9 @@ mod tests {
         assert_eq!(homogeneous.len(), 1, "{homogeneous:?}");
         assert_eq!(homogeneous[0].count, 2);
         assert!(groups_for_paths::<&str>(&[], &caps).is_empty());
-        let too_many: Vec<PathBuf> = (0..129).map(|i| PathBuf::from(format!("/tmp/file_{i}.txt"))).collect();
+        let too_many: Vec<PathBuf> = (0..129)
+            .map(|i| PathBuf::from(format!("/tmp/file_{i}.txt")))
+            .collect();
         assert!(groups_for_paths(&too_many, &caps).is_empty());
     }
 
@@ -1407,7 +1482,10 @@ mod tests {
         assert!(!DOC_PANDOC_ONLY_EXTS.contains(&"rst"));
         // Pandoc-only sources/targets (LaTeX, Typst, AsciiDoc, Org, Jupyter, PowerPoint).
         for ext in ["tex", "typ", "adoc", "org", "ipynb", "pptx"] {
-            assert!(DOC_PANDOC_ONLY_EXTS.contains(&ext), ".{ext} must be a Pandoc-only extension");
+            assert!(
+                DOC_PANDOC_ONLY_EXTS.contains(&ext),
+                ".{ext} must be a Pandoc-only extension"
+            );
             assert!(!DOC_NATIVE_EXTS.contains(&ext), ".{ext} must not be native");
             assert_eq!(
                 family_for_ext(ext),
@@ -1417,7 +1495,10 @@ mod tests {
             // Without Pandoc only ZIP remains; with Pandoc the Pandoc-only targets appear
             // (minus the source's own format).
             let sans = outputs(&[format!("probe.{ext}")], &native);
-            assert!(sans.iter().all(|o| o == "ZIP"), ".{ext} without Pandoc must offer only ZIP, got {sans:?}");
+            assert!(
+                sans.iter().all(|o| o == "ZIP"),
+                ".{ext} without Pandoc must offer only ZIP, got {sans:?}"
+            );
         }
 
         let txt_native = outputs(&["note.txt"], &native);
@@ -1443,30 +1524,39 @@ mod tests {
         let epub_native = outputs(&["book.epub"], &native);
         assert_eq!(family_for_ext("epub"), Some(FormatFamily::Document));
         for needed in [
-            "TXT", "MD", "HTML", "RTF", "DOCX", "ODT", "PDF", "PNG", "JPG", "WEBP", "HEIC",
-            "FB2", "RST",
+            "TXT", "MD", "HTML", "RTF", "DOCX", "ODT", "PDF", "PNG", "JPG", "WEBP", "HEIC", "FB2",
+            "RST",
         ] {
-            assert!(epub_native.contains(&needed.to_string()), "EPUB missing native output {needed}");
+            assert!(
+                epub_native.contains(&needed.to_string()),
+                "EPUB missing native output {needed}"
+            );
         }
         assert!(!epub_native.contains(&"EPUB".to_string()));
 
         let fb2_native = outputs(&["book.fb2"], &native);
         assert_eq!(family_for_ext("fb2"), Some(FormatFamily::Document));
         for needed in [
-            "TXT", "MD", "HTML", "RTF", "DOCX", "ODT", "PDF", "PNG", "JPG", "WEBP", "HEIC",
-            "EPUB", "RST", "ZIP",
+            "TXT", "MD", "HTML", "RTF", "DOCX", "ODT", "PDF", "PNG", "JPG", "WEBP", "HEIC", "EPUB",
+            "RST", "ZIP",
         ] {
-            assert!(fb2_native.contains(&needed.to_string()), "FB2 missing native output {needed}");
+            assert!(
+                fb2_native.contains(&needed.to_string()),
+                "FB2 missing native output {needed}"
+            );
         }
         assert!(!fb2_native.contains(&"FB2".to_string()));
 
         let rst_native = outputs(&["guide.rst"], &native);
         assert_eq!(family_for_ext("rst"), Some(FormatFamily::Document));
         for needed in [
-            "TXT", "MD", "HTML", "RTF", "DOCX", "ODT", "PDF", "PNG", "JPG", "WEBP", "HEIC",
-            "EPUB", "FB2", "ZIP",
+            "TXT", "MD", "HTML", "RTF", "DOCX", "ODT", "PDF", "PNG", "JPG", "WEBP", "HEIC", "EPUB",
+            "FB2", "ZIP",
         ] {
-            assert!(rst_native.contains(&needed.to_string()), "RST missing native output {needed}");
+            assert!(
+                rst_native.contains(&needed.to_string()),
+                "RST missing native output {needed}"
+            );
         }
         assert!(!rst_native.contains(&"RST".to_string()));
         assert!(!outputs(&["note.txt"], &with_pd).contains(&"PAGES".to_string()));
@@ -1480,19 +1570,28 @@ mod tests {
         // FB2, RST) + 6 Pandoc-only targets, minus TXT itself (the source format), plus JSON
         // and CSV (one record per line, FLIP 1.0.4), plus ZIP. = 13 + 6 + 2 + 1 = 22.
         for needed in ["ADOC", "IPYNB", "ORG", "TEX", "TYP", "PPTX", "JSON", "CSV"] {
-            assert!(txt_pd.contains(&needed.to_string()), "TXT with Pandoc missing {needed}: {txt_pd:?}");
+            assert!(
+                txt_pd.contains(&needed.to_string()),
+                "TXT with Pandoc missing {needed}: {txt_pd:?}"
+            );
         }
         assert_eq!(txt_pd.len(), 22);
 
         // A Pandoc-only source offers the full document matrix minus its own format.
         let tex_pd = outputs(&["paper.tex"], &with_pd);
         for needed in [
-            "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "EPUB", "FB2", "RST",
-            "ADOC", "IPYNB", "ORG", "TYP", "PPTX",
+            "PDF", "DOCX", "MD", "HTML", "TXT", "RTF", "ODT", "EPUB", "FB2", "RST", "ADOC",
+            "IPYNB", "ORG", "TYP", "PPTX",
         ] {
-            assert!(tex_pd.contains(&needed.to_string()), "TEX with Pandoc missing {needed}: {tex_pd:?}");
+            assert!(
+                tex_pd.contains(&needed.to_string()),
+                "TEX with Pandoc missing {needed}: {tex_pd:?}"
+            );
         }
-        assert!(!tex_pd.contains(&"TEX".to_string()), "TEX must not target itself: {tex_pd:?}");
+        assert!(
+            !tex_pd.contains(&"TEX".to_string()),
+            "TEX must not target itself: {tex_pd:?}"
+        );
         assert_eq!(tex_pd.len(), 20);
 
         // Order formats preserves set membership
@@ -1507,7 +1606,10 @@ mod tests {
         let native = EngineCapabilities::native_only();
         let has = |p: &str, t: &str| outputs(&[p], &native).contains(&t.to_string());
         for src in ["note.txt", "readme.md", "readme.markdown"] {
-            assert!(has(src, "JSON") && has(src, "CSV"), "{src} must offer JSON and CSV");
+            assert!(
+                has(src, "JSON") && has(src, "CSV"),
+                "{src} must offer JSON and CSV"
+            );
         }
         assert!(!has("letter.rtf", "JSON") && !has("letter.docx", "CSV"));
         assert!(has("scan.pdf", "BMP") && has("scan.pdf", "JSON"));
@@ -1531,22 +1633,22 @@ mod tests {
 
         let json_out: HashSet<String> = outputs(&["data.json"], &native).into_iter().collect();
         let expected: HashSet<String> = [
-            "YAML", "TOML", "XML", "CSV", "JSONL", "TSV", "INI", "XLSX", "TXT", "HTML", "MD", "PDF",
-            "ZIP",
+            "YAML", "TOML", "XML", "CSV", "JSONL", "TSV", "INI", "XLSX", "TXT", "HTML", "MD",
+            "PDF", "ZIP",
         ]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        .into_iter()
+        .map(String::from)
+        .collect();
         assert_eq!(json_out, expected);
 
         let xlsx_out: HashSet<String> = outputs(&["sheet.xlsx"], &native).into_iter().collect();
         let xlsx_expected: HashSet<String> = [
-            "JSON", "YAML", "TOML", "XML", "CSV", "JSONL", "TSV", "INI", "TXT", "HTML", "MD", "PDF",
-            "ZIP",
+            "JSON", "YAML", "TOML", "XML", "CSV", "JSONL", "TSV", "INI", "TXT", "HTML", "MD",
+            "PDF", "ZIP",
         ]
-            .into_iter()
-            .map(String::from)
-            .collect();
+        .into_iter()
+        .map(String::from)
+        .collect();
         assert_eq!(xlsx_out, xlsx_expected);
         assert_eq!(family_for_ext("xlsx"), Some(FormatFamily::Data));
 
@@ -1564,13 +1666,22 @@ mod tests {
             let same = canonical_format_for_ext(ext);
             for target in ["WAV", "AIFF", "M4A", "ALAC", "CAF", "FLAC"] {
                 if target == same {
-                    assert!(!out.contains(&target.to_string()), "{file} should not target self {target}");
+                    assert!(
+                        !out.contains(&target.to_string()),
+                        "{file} should not target self {target}"
+                    );
                 } else {
-                    assert!(out.contains(&target.to_string()), "{file} missing native target {target}");
+                    assert!(
+                        out.contains(&target.to_string()),
+                        "{file} missing native target {target}"
+                    );
                 }
             }
             for gated in ["MP3", "OGG", "OPUS"] {
-                assert!(!out.contains(&gated.to_string()), "{file} unexpectedly exposed {gated} without FFmpeg");
+                assert!(
+                    !out.contains(&gated.to_string()),
+                    "{file} unexpectedly exposed {gated} without FFmpeg"
+                );
             }
         }
 
@@ -1600,20 +1711,23 @@ mod tests {
             );
             for target in ["ZIP", "TAR", "TGZ", "GZ", "7Z"] {
                 if target != canonical_format_for_ext(ext) {
-                    assert!(out.contains(&target.to_string()), "{ext} missing {target}: {out:?}");
+                    assert!(
+                        out.contains(&target.to_string()),
+                        "{ext} missing {target}: {out:?}"
+                    );
                 }
             }
         }
         for ext in ["rar", "cbz"] {
             let out = outputs(&[&format!("bundle.{ext}")], &native);
             for target in ["UNZIP", "ZIP", "TAR", "TGZ", "GZ", "7Z"] {
-                assert!(out.contains(&target.to_string()), "{ext} missing {target}: {out:?}");
+                assert!(
+                    out.contains(&target.to_string()),
+                    "{ext} missing {target}: {out:?}"
+                );
             }
         }
-        assert_eq!(
-            batch_actions(&["a.zip", "b.zip"]),
-            vec!["ZIP".to_string()]
-        );
+        assert_eq!(batch_actions(&["a.zip", "b.zip"]), vec!["ZIP".to_string()]);
         assert_eq!(
             batch_actions(&["a.pdf", "b.pdf"]),
             vec!["MERGE_PDF".to_string(), "ZIP".to_string()]
@@ -1621,7 +1735,9 @@ mod tests {
         assert!(outputs(&["audio.ogg"], &with_ff).contains(&"WAV".to_string()));
 
         let mp4_ff: HashSet<String> = outputs(&["clip.mp4"], &with_ff).into_iter().collect();
-        for needed in ["MOV", "GIF", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V"] {
+        for needed in [
+            "MOV", "GIF", "M4A", "MP3", "WAV", "MKV", "WEBM", "AVI", "M4V",
+        ] {
             assert!(mp4_ff.contains(needed), "missing {needed}");
         }
         assert!(!mp4_ff.contains("MP4"));
@@ -1654,10 +1770,22 @@ mod tests {
             let is_audio = crate::core::policy::AUDIO_ALL_EXTS.contains(&ext);
             if is_audio {
                 // Audio also gains whisper-generated SRT/VTT, and nothing else changes.
-                assert!(!off.contains(&"SRT".to_string()), "{file} offers SRT without whisper: {off:?}");
-                assert!(!off.contains(&"VTT".to_string()), "{file} offers VTT without whisper: {off:?}");
-                assert!(on.contains(&"SRT".to_string()), "{file} misses SRT with whisper: {on:?}");
-                assert!(on.contains(&"VTT".to_string()), "{file} misses VTT with whisper: {on:?}");
+                assert!(
+                    !off.contains(&"SRT".to_string()),
+                    "{file} offers SRT without whisper: {off:?}"
+                );
+                assert!(
+                    !off.contains(&"VTT".to_string()),
+                    "{file} offers VTT without whisper: {off:?}"
+                );
+                assert!(
+                    on.contains(&"SRT".to_string()),
+                    "{file} misses SRT with whisper: {on:?}"
+                );
+                assert!(
+                    on.contains(&"VTT".to_string()),
+                    "{file} misses VTT with whisper: {on:?}"
+                );
                 let mut base = on.clone();
                 base.retain(|f| f != "TRANSCRIBE" && f != "SRT" && f != "VTT");
                 assert_eq!(base, off, "{file} changed its other targets");
@@ -1673,10 +1801,22 @@ mod tests {
             let file = format!("clip.{ext}");
             let off = outputs(&[file.as_str()], &without);
             let on = outputs(&[file.as_str()], &with);
-            assert!(on.contains(&"SRT".to_string()), "{file} misses SRT with whisper: {on:?}");
-            assert!(on.contains(&"VTT".to_string()), "{file} misses VTT with whisper: {on:?}");
-            assert!(!off.contains(&"SRT".to_string()), "{file} offers SRT without whisper: {off:?}");
-            assert!(!off.contains(&"VTT".to_string()), "{file} offers VTT without whisper: {off:?}");
+            assert!(
+                on.contains(&"SRT".to_string()),
+                "{file} misses SRT with whisper: {on:?}"
+            );
+            assert!(
+                on.contains(&"VTT".to_string()),
+                "{file} misses VTT with whisper: {on:?}"
+            );
+            assert!(
+                !off.contains(&"SRT".to_string()),
+                "{file} offers SRT without whisper: {off:?}"
+            );
+            assert!(
+                !off.contains(&"VTT".to_string()),
+                "{file} offers VTT without whisper: {off:?}"
+            );
         }
 
         for ext in ["png", "jpg", "txt", "docx", "pdf", "json", "zip"] {
@@ -1694,8 +1834,9 @@ mod tests {
             "mixed selection offered TRANSCRIBE: {mixed:?}"
         );
 
-        assert!(outputs(&["clip.m4a"], &EngineCapabilities::all())
-            .contains(&"TRANSCRIBE".to_string()));
+        assert!(
+            outputs(&["clip.m4a"], &EngineCapabilities::all()).contains(&"TRANSCRIBE".to_string())
+        );
     }
 
     #[test]
@@ -1728,7 +1869,10 @@ mod tests {
             !off.contains(&"PDFA".to_string()),
             "PDFA offered without Ghostscript: {off:?}"
         );
-        assert!(on.contains(&"PDFA".to_string()), "PDFA missing with Ghostscript: {on:?}");
+        assert!(
+            on.contains(&"PDFA".to_string()),
+            "PDFA missing with Ghostscript: {on:?}"
+        );
         // It sits two slots after OPTIMIZE_PDF (STRIP_METADATA is between them) and changes
         // nothing else once the new token is set aside.
         let optimize = on.iter().position(|f| f == "OPTIMIZE_PDF").unwrap();
@@ -1784,7 +1928,10 @@ mod tests {
         // A PDF and an image: STRIP_METADATA is now dropped too, OPTIMIZE_PDF included. PDFA stays,
         // because images reach it too through an intermediate PDF.
         let mixed = outputs(&["a.pdf", "photo.jpg"], &with);
-        assert!(mixed.contains(&"PDFA".to_string()), "mixed selection missing PDFA: {mixed:?}");
+        assert!(
+            mixed.contains(&"PDFA".to_string()),
+            "mixed selection missing PDFA: {mixed:?}"
+        );
         assert!(
             !mixed.contains(&"OPTIMIZE_PDF".to_string()),
             "mixed selection offered OPTIMIZE_PDF: {mixed:?}"
@@ -1817,7 +1964,10 @@ mod tests {
 
         // The PDF family list from the preferences gives the same relative order.
         let from_family = order_formats(&available, Some(FormatFamily::Pdf), None);
-        let optimize = from_family.iter().position(|f| f == "OPTIMIZE_PDF").unwrap();
+        let optimize = from_family
+            .iter()
+            .position(|f| f == "OPTIMIZE_PDF")
+            .unwrap();
         let pdfa = from_family.iter().position(|f| f == "PDFA").unwrap();
         assert_eq!(pdfa, optimize + 1, "from_family={from_family:?}");
     }
@@ -1891,7 +2041,10 @@ mod tests {
         ));
         // A lone folder validates (it is archived as ZIP); a folder inside a larger
         // selection is still refused.
-        assert_eq!(validate_input_files(&[dir.path()]).unwrap(), vec![dir.path().to_path_buf()]);
+        assert_eq!(
+            validate_input_files(&[dir.path()]).unwrap(),
+            vec![dir.path().to_path_buf()]
+        );
         assert!(matches!(
             validate_input_files(&[&real, dir.path()]),
             Err(PolicyError::DirectoryNotAllowed(_))
@@ -1990,8 +2143,7 @@ mod tests {
     fn direct_targets_keep_their_order_and_chains_are_appended() {
         for caps in [EngineCapabilities::all(), EngineCapabilities::native_only()] {
             for file in [
-                "x.png", "x.docx", "x.epub", "x.pdf", "x.mp3", "x.mp4", "x.dxf", "x.json",
-                "x.cbz",
+                "x.png", "x.docx", "x.epub", "x.pdf", "x.mp3", "x.mp4", "x.dxf", "x.json", "x.cbz",
             ] {
                 let direct = direct_outputs(&[file], &caps);
                 let full = outputs(&[file], &caps);
@@ -2014,7 +2166,8 @@ mod tests {
     #[test]
     fn planned_hops_are_multi_hop_executable_tokens_only() {
         let caps = EngineCapabilities::all();
-        let hops = planned_conversion_hops("docx", "GIF", &caps).expect("docx -> gif is chain-only");
+        let hops =
+            planned_conversion_hops("docx", "GIF", &caps).expect("docx -> gif is chain-only");
         assert_eq!(hops, vec!["HEIC".to_string(), "GIF".to_string()]);
         assert!(hops.len() >= 2 && hops.len() <= MAX_ROUTE_HOPS);
 

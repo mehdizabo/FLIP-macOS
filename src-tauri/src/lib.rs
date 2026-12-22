@@ -12,6 +12,7 @@ use crate::core::logging::log_event;
 use crate::core::preferences::AppPreferences;
 use crate::core::quick_actions::{parse_flip_url, FlipUrlAction};
 use crate::core::startup;
+#[cfg(target_os = "macos")]
 use crate::engines::bridge;
 use crate::engines::convert_files;
 use crate::engines::create_new::{create_new_item, ensure_templates_dir_initialized};
@@ -614,6 +615,11 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
+            // Linux-only: register Hyprland runtime window rules once at startup
+            // (immediate no-op outside Hyprland). No effect on macOS.
+            #[cfg(target_os = "linux")]
+            crate::host::linux_session::hyprland_apply_window_rules();
+
             if let Some(wav) = resolve_wav_path(app.handle()) {
                 if let Ok(mut guard) = state_for_setup.wav_path.lock() {
                     *guard = Some(wav);
@@ -674,6 +680,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
                         .lock()
                         .map(|p| !p.onboarding_completed)
                         .unwrap_or(true);
+                    #[cfg(target_os = "macos")]
                     let missing_perms = tokio::task::spawn_blocking(|| {
                         bridge::permissions(false, false, false)
                             .map(|p| !p.accessibility || p.automation_finder != "granted")
@@ -681,6 +688,8 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
                     })
                     .await
                     .unwrap_or(false);
+                    #[cfg(not(target_os = "macos"))]
+                    let missing_perms = false;
 
                     // Give cold-launched CLI socket handoff a brief window before presenting onboarding.
                     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
@@ -720,6 +729,7 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             host::commands::import_settings_file,
             host::commands::dismiss_engine_advice,
             host::commands::save_preferences,
+            host::commands::app_platform,
             host::commands::get_engine_status,
             host::commands::get_permissions_status,
             host::commands::request_permission,
@@ -734,6 +744,9 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
             host::commands::get_quick_actions_status,
             host::commands::install_finder_quick_actions,
             host::commands::uninstall_finder_quick_actions,
+            host::commands::get_hyprland_setup,
+            host::commands::install_hyprland_setup,
+            host::commands::uninstall_hyprland_setup,
             host::commands::check_for_updates,
             host::commands::open_release_url,
             host::commands::consume_settings_navigation,
@@ -751,6 +764,8 @@ pub fn run_with_options(initial_url: Option<String>, is_login_item: bool) {
         .expect("error while building FLIP tauri application");
 
     app.run(move |app_handle, event| {
+        #[cfg(not(target_os = "macos"))]
+        let _ = &app_handle;
         match event {
             #[cfg(target_os = "macos")]
             RunEvent::Opened { urls } => {

@@ -10,12 +10,14 @@ import {
 import { UI_ICONS } from "../icons";
 import { APP_VERSION } from "../version";
 import {
+  applyRuntimePlatformAttribute,
   basename,
   checkForUpdates,
   consumeSettingsNavigation,
   copyDiagnosticsToClipboard,
   copyTextWithFallback,
   defaultPreferences,
+  detectRuntimePlatform,
   downloadUpdate,
   escapeHtml,
   events,
@@ -25,6 +27,7 @@ import {
   getNewFileKinds,
   getPermissionsStatus,
   getPreferences,
+  getHyprlandSetup,
   getQuickActionsStatus,
   getRecentConversions,
   importSettingsFile,
@@ -57,6 +60,7 @@ import type {
   UserTemplateInfo,
 } from "../types";
 import { moveFormatToIndex, reorderFormatList } from "../wheelGeometry";
+import { bindHyprlandSetupRow, hyprlandSetupRowHtml, newHyprlandSetupState, reloadHyprlandSetup } from "./hyprlandSetup";
 import { createMeshStudioSettings } from "./MeshStudioSettings";
 
 type SettingsTab =
@@ -106,6 +110,7 @@ function renderStatusInline(ok: boolean, label: string): string {
 export function mountSettingsView(root: HTMLElement): () => void {
   document.documentElement.dataset.route = "settings";
   document.documentElement.dataset.tauri = isTauriRuntime() ? "1" : "0";
+  applyRuntimePlatformAttribute();
 
   let disposed = false;
   let activeTab: SettingsTab = "general";
@@ -115,6 +120,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
   let engines: EngineStatus | null = null;
   let permissions: PermissionsStatus | null = null;
   let quickActions: QuickActionsStatus | null = null;
+  const hyprSetup = newHyprlandSetupState();
   let newFileKinds: NewFileKindInfo[] = [];
   let templates: UserTemplateInfo[] = [];
   let clipboardInfo: ClipboardStatusInfo | undefined;
@@ -155,6 +161,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
   > = {};
 
   const lang = () => normalizeLanguage(prefs.language);
+  const isLinux = () => detectRuntimePlatform(engines) === "linux";
 
   root.innerHTML = `
     <div class="settings-shell">
@@ -263,6 +270,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
       mutator(draft);
       try {
         prefs = await savePreferences(draft);
+        void refreshHyprlandSetup();
         if (!disposed) showSavedToast(t(lang(), "common.saved"));
         return true;
       } catch (err) {
@@ -277,11 +285,17 @@ export function mountSettingsView(root: HTMLElement): () => void {
   }
 
   function formatKeycaps(spec: string): string {
-    const pretty = spec
-      .replace(/Command/gi, "⌘")
-      .replace(/Option/gi, "⌥")
-      .replace(/Control/gi, "⌃")
-      .replace(/Shift/gi, "⇧");
+    const pretty = isLinux()
+      ? spec
+          .replace(/Command|Super/gi, "Super")
+          .replace(/Option|Alt/gi, "Alt")
+          .replace(/Control|Ctrl/gi, "Ctrl")
+          .replace(/Shift/gi, "Shift")
+      : spec
+          .replace(/Command/gi, "⌘")
+          .replace(/Option/gi, "⌥")
+          .replace(/Control/gi, "⌃")
+          .replace(/Shift/gi, "⇧");
     return pretty
       .split("+")
       .map((part) => `<span class="kbd-cap">${escapeHtml(part.trim())}</span>`)
@@ -362,6 +376,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
 
   function renderGeneralTab(): string {
     const l = lang();
+    const linux = isLinux();
     return `
       <section class="settings-section">
         <div class="settings-section-header">
@@ -450,7 +465,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <div class="setting-row">
             <div class="setting-row-copy">
               <div class="setting-label">${escapeHtml(t(l, "settings.general.notificationsLabel"))}</div>
-              <div class="setting-desc">${escapeHtml(t(l, "settings.general.notificationsDesc"))}</div>
+              <div class="setting-desc">${escapeHtml(t(l, linux ? "settings.general.notificationsDescLinux" : "settings.general.notificationsDesc"))}</div>
             </div>
             <label class="mac-switch">
               <input type="checkbox" id="pref-notificationsEnabled" ${prefs.notificationsEnabled ? "checked" : ""} />
@@ -468,7 +483,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <div class="setting-row">
             <div class="setting-row-copy">
               <div class="setting-label">${escapeHtml(t(l, "settings.general.autoRenameLabel"))}</div>
-              <div class="setting-desc">${escapeHtml(t(l, "settings.general.autoRenameDesc"))}</div>
+              <div class="setting-desc">${escapeHtml(t(l, linux ? "settings.general.autoRenameDescLinux" : "settings.general.autoRenameDesc"))}</div>
             </div>
             <label class="mac-switch">
               <input type="checkbox" id="pref-autoRenameOnCreate" ${prefs.autoRenameOnCreate ? "checked" : ""} />
@@ -478,7 +493,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <div class="setting-row">
             <div class="setting-row-copy">
               <div class="setting-label">${escapeHtml(t(l, "settings.general.openAfterLabel"))}</div>
-              <div class="setting-desc">${escapeHtml(t(l, "settings.general.openAfterDesc"))}</div>
+              <div class="setting-desc">${escapeHtml(t(l, linux ? "settings.general.openAfterDescLinux" : "settings.general.openAfterDesc"))}</div>
             </div>
             <label class="mac-switch">
               <input type="checkbox" id="pref-openAfterCreating" ${prefs.openAfterCreating ? "checked" : ""} />
@@ -495,7 +510,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <div class="setting-row">
             <div class="setting-row-copy">
               <div class="setting-label">${escapeHtml(t(l, "settings.general.fallbackLabel"))}</div>
-              <div class="setting-desc">${escapeHtml(t(l, "settings.general.fallbackDesc"))}</div>
+              <div class="setting-desc">${escapeHtml(t(l, linux ? "settings.general.fallbackDescLinux" : "settings.general.fallbackDesc"))}</div>
             </div>
             <input type="text" class="mac-input" id="pref-fallbackFolder" placeholder="~/Desktop" value="${escapeHtml(prefs.fallbackFolder ?? "")}" />
           </div>
@@ -511,7 +526,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <div class="setting-row">
             <div class="setting-row-copy">
               <div class="setting-label">${escapeHtml(t(l, "settings.general.logsLabel"))}</div>
-              <div class="setting-desc">${escapeHtml(t(l, "settings.general.logsDesc"))}</div>
+              <div class="setting-desc">${escapeHtml(t(l, linux ? "settings.general.logsDescLinux" : "settings.general.logsDesc"))}</div>
             </div>
             <button type="button" class="btn btn-sm" id="btn-reveal-logs">${UI_ICONS.finder}<span>${escapeHtml(t(l, "settings.general.revealLogs"))}</span></button>
           </div>
@@ -549,9 +564,24 @@ export function mountSettingsView(root: HTMLElement): () => void {
 
   function renderShortcutsTab(): string {
     const l = lang();
+    const linux = isLinux();
+    // Wayland runs command-only (`flip wheel` via compositor bind): show the
+    // bind note. X11-XInput2 captures shortcuts in-app, so no note there.
+    const waylandFallback =
+      linux && (permissions?.backend === "wayland-fallback" || permissions?.inputMonitoring === false);
+    const hyprRow = linux ? hyprlandSetupRowHtml(l, hyprSetup, prefs) : "";
+    const waylandNote = hyprRow
+      ? `<section class="settings-section"><div class="settings-group">${hyprRow}</div></section>`
+      : waylandFallback
+      ? `<div class="setting-row-block"><p class="setting-desc">${t(l, "settings.shortcuts.waylandBindNote", {
+          idleCombo: prefs.idleShortcut,
+        })}</p></div>`
+      : "";
     const mouseVal = prefs.mouseTriggerButton === null ? "" : String(prefs.mouseTriggerButton);
     const feedbackMsg = recorderFeedbackKey ? t(l, recorderFeedbackKey, recorderFeedbackVars) : "";
+    const presets = DRAG_PRESETS.filter((p) => !linux || p.id !== "Fn");
     return `
+      ${waylandNote}
       <section class="settings-section">
         <div class="settings-section-header">
           <h2 class="settings-section-title">${escapeHtml(t(l, "settings.shortcuts.dragTitle"))}</h2>
@@ -560,7 +590,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <div class="setting-row">
             <div class="setting-row-copy">
               <div class="setting-label">${escapeHtml(t(l, "settings.shortcuts.dragLabel"))}</div>
-              <div class="setting-desc">${escapeHtml(t(l, "settings.shortcuts.dragSub"))}</div>
+              <div class="setting-desc">${escapeHtml(t(l, linux ? "settings.shortcuts.dragSubLinux" : "settings.shortcuts.dragSub"))}</div>
             </div>
             <div class="recorder-pill ${recordingTarget === "drag" ? "is-recording" : ""}" id="drag-recorder-status">
               ${
@@ -572,7 +602,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           </div>
           <div class="setting-row shortcut-actions-row">
             <div class="preset-row">
-              ${DRAG_PRESETS.map(
+              ${presets.map(
                 (p) =>
                   `<button type="button" class="btn btn-sm ${prefs.dragTrigger.toLowerCase() === p.id.toLowerCase() ? "btn-primary" : ""}" data-drag-preset="${escapeHtml(p.id)}">${escapeHtml(t(l, p.key))}</button>`,
               ).join("")}
@@ -597,7 +627,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
           <div class="setting-row">
             <div class="setting-row-copy">
               <div class="setting-label">${escapeHtml(t(l, "settings.shortcuts.idleLabel"))}</div>
-              <div class="setting-desc">${escapeHtml(t(l, "settings.shortcuts.idleSub"))}</div>
+              <div class="setting-desc">${escapeHtml(t(l, linux ? "settings.shortcuts.idleSubLinux" : "settings.shortcuts.idleSub"))}</div>
             </div>
             <div class="recorder-pill ${recordingTarget === "idle" ? "is-recording" : ""}" id="idle-recorder-status">
               ${
@@ -611,7 +641,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
             <button type="button" class="btn btn-sm" id="btn-record-idle">
               ${escapeHtml(recordingTarget === "idle" ? t(l, "common.cancel") : t(l, "settings.shortcuts.recordIdle"))}
             </button>
-            <button type="button" class="btn btn-sm" id="btn-reset-idle">${escapeHtml(t(l, "settings.shortcuts.resetIdle"))}</button>
+            <button type="button" class="btn btn-sm" id="btn-reset-idle">${escapeHtml(t(l, linux ? "settings.shortcuts.resetIdleLinux" : "settings.shortcuts.resetIdle"))}</button>
           </div>
           ${
             feedbackMsg && recorderFeedbackTarget === "idle"
@@ -874,6 +904,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
 
   function renderNewFileTab(): string {
     const l = lang();
+    const linux = isLinux();
     const clipBadge = clipboardInfo?.available
       ? renderStatusInline(true, t(l, "settings.newfile.clipReady", { ext: clipboardInfo.extension || "txt" }))
       : renderStatusInline(false, t(l, "settings.newfile.clipEmpty"));
@@ -896,7 +927,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
             }
           </p>
         </div>
-        <p class="settings-group-footer">${escapeHtml(t(l, "settings.newfile.clipSub"))}</p>
+        <p class="settings-group-footer">${escapeHtml(t(l, linux ? "settings.newfile.clipSubLinux" : "settings.newfile.clipSub"))}</p>
       </section>
 
       <section class="settings-section">
@@ -959,13 +990,14 @@ export function mountSettingsView(root: HTMLElement): () => void {
                 </div>`
           }
         </div>
-        <p class="settings-group-footer">${t(l, "settings.newfile.templatesSub")} · ${t(l, "settings.newfile.templatesHint")}</p>
+        <p class="settings-group-footer">${t(l, linux ? "settings.newfile.templatesSubLinux" : "settings.newfile.templatesSub")} · ${t(l, "settings.newfile.templatesHint")}</p>
       </section>
     `;
   }
 
   function renderEnginesTab(): string {
     const l = lang();
+    const linux = isLinux();
     const axOk = permissions?.accessibility ?? false;
     const autoState = permissions?.automationFinder ?? "unknown";
     const autoOk = autoState === "granted";
@@ -989,7 +1021,9 @@ export function mountSettingsView(root: HTMLElement): () => void {
         ? t(l, "settings.engines.qaPartial")
         : t(l, "settings.engines.qaNotInstalled");
     const cliLinked = Boolean(quickActions?.cliSymlinkPath);
-    const cliExe = quickActions?.cliExecutable ?? "/Applications/FLIP.app/Contents/MacOS/flip";
+    const cliExe =
+      quickActions?.cliExecutable ??
+      (linux ? "~/.local/bin/flip" : "/Applications/FLIP.app/Contents/MacOS/flip");
     const whisperBin = engines?.whisper ?? null;
     const whisperModel = engines?.whisperModel ?? null;
     const whisperReady = whisperBin !== null && whisperModel !== null;
@@ -1000,12 +1034,12 @@ export function mountSettingsView(root: HTMLElement): () => void {
           ? t(l, "settings.engines.whisperModelMissing")
           : whisperModel !== null
             ? t(l, "settings.engines.whisperBinaryMissing")
-            : t(l, "settings.engines.installWhisper");
+            : t(l, linux ? "settings.engines.installWhisperLinux" : "settings.engines.installWhisper");
     const ghostscriptBin = engines?.ghostscript ?? null;
     const ghostscriptDesc =
       ghostscriptBin !== null
         ? escapeHtml(ghostscriptBin)
-        : t(l, "settings.engines.installGhostscript");
+        : t(l, linux ? "settings.engines.installGhostscriptLinux" : "settings.engines.installGhostscript");
     const installableEngines: Array<{
       engine: InstallableEngine;
       name: string;
@@ -1075,7 +1109,9 @@ export function mountSettingsView(root: HTMLElement): () => void {
       })
       .join("");
 
-    return `
+    const permissionsSectionHtml = linux
+      ? ""
+      : `
       <section class="settings-section">
         <div class="settings-section-header">
           <h2 class="settings-section-title">${escapeHtml(t(l, "settings.engines.permsTitle"))}</h2>
@@ -1113,28 +1149,42 @@ export function mountSettingsView(root: HTMLElement): () => void {
           </div>
         </div>
         <p class="settings-group-footer">${escapeHtml(t(l, "settings.engines.permsSub"))}</p>
-      </section>
+      </section>`;
+
+    const backendCells = linux
+      ? [
+          { name: t(l, "settings.engines.linuxImage"), ok: engines?.nativeFrameworks?.imageIO ?? true },
+          { name: t(l, "settings.engines.linuxPdf"), ok: engines?.nativeFrameworks?.pdfKit ?? false },
+          { name: t(l, "settings.engines.linuxOcr"), ok: engines?.nativeFrameworks?.visionOcr ?? false },
+          { name: "FFmpeg", ok: Boolean(engines?.ffmpeg) },
+          { name: t(l, "settings.engines.linuxDesktop"), ok: Boolean(engines?.bridge) },
+        ]
+      : [
+          { name: "ImageIO", ok: engines?.nativeFrameworks?.imageIO ?? true },
+          { name: "PDFKit", ok: engines?.nativeFrameworks?.pdfKit ?? true },
+          { name: "Vision OCR", ok: engines?.nativeFrameworks?.visionOcr ?? true },
+          { name: "AVFoundation", ok: engines?.nativeFrameworks?.avFoundation ?? true },
+          { name: "Swift Bridge", ok: Boolean(engines?.bridge) },
+          { name: "Pages.app", ok: Boolean(engines?.pages) },
+          { name: "Numbers.app", ok: Boolean(engines?.numbers) },
+          { name: "Keynote.app", ok: Boolean(engines?.keynote) },
+        ];
+
+    return `
+      ${permissionsSectionHtml}
 
       <section class="settings-section">
         <div class="settings-section-header">
-          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.engines.nativeTitle"))}</h2>
+          <h2 class="settings-section-title">${escapeHtml(t(l, linux ? "settings.engines.linuxTitle" : "settings.engines.nativeTitle"))}</h2>
+          ${linux ? `<button type="button" class="btn btn-sm" id="btn-refresh-diagnostics">${UI_ICONS.refresh}<span>${escapeHtml(t(l, "common.refresh"))}</span></button>` : ""}
         </div>
         <div class="settings-group">
           <div class="native-frameworks-grid">
-            ${[
-              { name: "ImageIO", ok: engines?.nativeFrameworks?.imageIO ?? true },
-              { name: "PDFKit", ok: engines?.nativeFrameworks?.pdfKit ?? true },
-              { name: "Vision OCR", ok: engines?.nativeFrameworks?.visionOcr ?? true },
-              { name: "AVFoundation", ok: engines?.nativeFrameworks?.avFoundation ?? true },
-              { name: "Swift Bridge", ok: Boolean(engines?.bridge) },
-              { name: "Pages.app", ok: Boolean(engines?.pages) },
-              { name: "Numbers.app", ok: Boolean(engines?.numbers) },
-              { name: "Keynote.app", ok: Boolean(engines?.keynote) },
-            ]
+            ${backendCells
               .map(
                 (item) => `
               <div class="native-framework-cell">
-                <span class="native-framework-name">${item.name}</span>
+                <span class="native-framework-name">${escapeHtml(item.name)}</span>
                 ${renderStatusInline(item.ok, item.ok ? t(l, "settings.engines.ready") : t(l, "settings.engines.missing"))}
               </div>
             `,
@@ -1142,7 +1192,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
               .join("")}
           </div>
         </div>
-        <p class="settings-group-footer">${escapeHtml(t(l, "settings.engines.nativeSub"))}</p>
+        <p class="settings-group-footer">${escapeHtml(t(l, linux ? "settings.engines.linuxSub" : "settings.engines.nativeSub"))}</p>
       </section>
 
       <section class="settings-section">
@@ -1166,7 +1216,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
                 <span>FFmpeg</span>
                 ${renderStatusInline(Boolean(engines?.ffmpeg), engines?.ffmpeg ? t(l, "settings.engines.detected") : t(l, "settings.engines.notFound"))}
               </div>
-              <div class="setting-desc">${engines?.ffmpeg ? escapeHtml(engines.ffmpeg) : t(l, "settings.engines.installFfmpeg")}</div>
+              <div class="setting-desc">${engines?.ffmpeg ? escapeHtml(engines?.ffmpeg ?? "") : t(l, linux ? "settings.engines.installFfmpegLinux" : "settings.engines.installFfmpeg")}</div>
             </div>
             <input type="text" class="mac-input" id="pref-ffmpegPath" placeholder="${escapeHtml(t(l, "settings.engines.autoDetect"))}" value="${escapeHtml(prefs.ffmpegPath ?? "")}" />
           </div>
@@ -1176,7 +1226,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
                 <span>Pandoc</span>
                 ${renderStatusInline(Boolean(engines?.pandoc), engines?.pandoc ? t(l, "settings.engines.detected") : t(l, "settings.engines.notFound"))}
               </div>
-              <div class="setting-desc">${engines?.pandoc ? escapeHtml(engines.pandoc) : t(l, "settings.engines.installPandoc")}</div>
+              <div class="setting-desc">${engines?.pandoc ? escapeHtml(engines?.pandoc ?? "") : t(l, linux ? "settings.engines.installPandocLinux" : "settings.engines.installPandoc")}</div>
             </div>
             <input type="text" class="mac-input" id="pref-pandocPath" placeholder="${escapeHtml(t(l, "settings.engines.autoDetect"))}" value="${escapeHtml(prefs.pandocPath ?? "")}" />
           </div>
@@ -1204,16 +1254,16 @@ export function mountSettingsView(root: HTMLElement): () => void {
 
       <section class="settings-section">
         <div class="settings-section-header">
-          <h2 class="settings-section-title">${escapeHtml(t(l, "settings.engines.qaTitle"))}</h2>
+          <h2 class="settings-section-title">${escapeHtml(t(l, linux ? "settings.engines.linuxQaTitle" : "settings.engines.qaTitle"))}</h2>
         </div>
         <div class="settings-group">
           <div class="setting-row">
             <div class="setting-row-copy">
               <div class="setting-label">
-                <span>${escapeHtml(t(l, "settings.engines.qaLabel"))}</span>
+                <span>${escapeHtml(t(l, linux ? "settings.engines.linuxQaLabel" : "settings.engines.qaLabel"))}</span>
                 ${renderStatusInline(qaAllInstalled, qaLabel)}
               </div>
-              <div class="setting-desc">${t(l, "settings.engines.qaDesc")}</div>
+              <div class="setting-desc">${t(l, linux ? "settings.engines.linuxQaDesc" : "settings.engines.qaDesc")}</div>
             </div>
             <div class="setting-row-actions">
               <button type="button" class="btn btn-primary btn-sm" id="btn-install-quick-actions">
@@ -1238,7 +1288,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
                     ? t(l, "settings.engines.cliLinkedDesc", {
                         path: escapeHtml(quickActions?.cliSymlinkPath ?? ""),
                       })
-                    : t(l, "settings.engines.cliUnlinkedDesc", { exe: escapeHtml(cliExe) })
+                    : t(l, linux ? "settings.engines.linuxCliUnlinkedDesc" : "settings.engines.cliUnlinkedDesc", { exe: escapeHtml(cliExe) })
                 }
               </div>
             </div>
@@ -1249,13 +1299,14 @@ export function mountSettingsView(root: HTMLElement): () => void {
             </div>
           </div>
         </div>
-        <p class="settings-group-footer">${t(l, "settings.engines.qaSub")}</p>
+        <p class="settings-group-footer">${t(l, linux ? "settings.engines.linuxQaSub" : "settings.engines.qaSub")}</p>
       </section>
     `;
   }
 
   function renderAboutTab(): string {
     const l = lang();
+    const linux = isLinux();
     let updateDownloadHtml = "";
     if (updateDownloading) {
       updateDownloadHtml = `<div class="update-status-inline update-download-status">${renderStatusInline(false, t(l, "settings.update.downloading"))}</div>`;
@@ -1343,14 +1394,14 @@ export function mountSettingsView(root: HTMLElement): () => void {
             <div class="about-brand-lockup">
               <span class="brand-mark-svg">${UI_ICONS.flipMark}</span>
               <div>
-                <h2 class="about-brand-title">${escapeHtml(t(l, "settings.about.appTitle"))}</h2>
-                <p class="about-brand-sub">${escapeHtml(t(l, "settings.about.appSub", { version: APP_VERSION }))}</p>
+                <h2 class="about-brand-title">${escapeHtml(t(l, linux ? "settings.about.appTitleLinux" : "settings.about.appTitle"))}</h2>
+                <p class="about-brand-sub">${escapeHtml(t(l, linux ? "settings.about.appSubLinux" : "settings.about.appSub", { version: APP_VERSION }))}</p>
               </div>
             </div>
             <span class="about-studio-name">The Tiny Foundry</span>
           </div>
           <div class="about-desc-row">
-            <p class="about-desc">${escapeHtml(t(l, "settings.about.appDesc"))}</p>
+            <p class="about-desc">${escapeHtml(t(l, linux ? "settings.about.appDescLinux" : "settings.about.appDesc"))}</p>
             <div class="preset-row">
               <button type="button" class="btn btn-primary btn-sm" id="btn-about-wheel">${escapeHtml(t(l, "settings.about.previewWheel"))}</button>
               <button type="button" class="btn btn-sm" id="btn-about-batch">${escapeHtml(t(l, "nav.batchConverter"))}</button>
@@ -1400,7 +1451,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
                         <div class="batch-result-title">${escapeHtml(item.sourceName)} → ${escapeHtml(item.targetFormat)}</div>
                         <div class="setting-desc" title="${escapeHtml(item.outputPath)}">${escapeHtml(basename(item.outputPath))}</div>
                       </div>
-                      <button type="button" class="btn btn-sm" data-reveal-recent="${idx}">${UI_ICONS.finder}<span>${escapeHtml(t(l, "common.showInFinder"))}</span></button>
+                      <button type="button" class="btn btn-sm" data-reveal-recent="${idx}">${UI_ICONS.finder}<span>${escapeHtml(t(l, linux ? "common.showInFileManager" : "common.showInFinder"))}</span></button>
                     </div>
                   `,
                     )
@@ -1408,7 +1459,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
                 </div>`
           }
         </div>
-        <p class="settings-group-footer">${escapeHtml(t(l, "settings.about.recentSub"))}</p>
+        <p class="settings-group-footer">${escapeHtml(t(l, linux ? "settings.about.recentSubLinux" : "settings.about.recentSub"))}</p>
       </section>
     `;
   }
@@ -1544,7 +1595,11 @@ export function mountSettingsView(root: HTMLElement): () => void {
     mainEl.querySelector("#btn-record-idle")?.addEventListener("click", () => {
       recordingTarget = recordingTarget === "idle" ? null : "idle";
       recorderFeedbackTarget = recordingTarget;
-      recorderFeedbackKey = recordingTarget ? "settings.shortcuts.hintIdle" : null;
+      recorderFeedbackKey = recordingTarget
+        ? isLinux()
+          ? "settings.shortcuts.hintIdleLinux"
+          : "settings.shortcuts.hintIdle"
+        : null;
       recorderFeedbackVars = undefined;
       renderMain("#btn-record-idle");
     });
@@ -1783,6 +1838,9 @@ export function mountSettingsView(root: HTMLElement): () => void {
         const engine = btn.dataset.installEngine as InstallableEngine | undefined;
         if (engine) void runEngineInstall(engine);
       });
+    });
+    bindHyprlandSetupRow(mainEl, hyprSetup, () => {
+      if (!disposed) renderMain();
     });
     mainEl.querySelector("#btn-install-quick-actions")?.addEventListener("click", async () => {
       try {
@@ -2102,7 +2160,9 @@ export function mountSettingsView(root: HTMLElement): () => void {
       if (activeTarget === "drag") {
         if (ev.metaKey || ev.altKey || ev.ctrlKey || ev.shiftKey) {
           recorderFeedbackTarget = "drag";
-          recorderFeedbackKey = "settings.shortcuts.recDragNoMods";
+          recorderFeedbackKey = isLinux()
+            ? "settings.shortcuts.recDragNoModsLinux"
+            : "settings.shortcuts.recDragNoMods";
           recorderFeedbackVars = undefined;
           renderMain();
           return;
@@ -2123,16 +2183,19 @@ export function mountSettingsView(root: HTMLElement): () => void {
       const isFn = /^F([1-9]|1[0-2])$/.test(token);
       if (!ev.metaKey && !ev.altKey && !ev.ctrlKey && !ev.shiftKey && !isFn) {
         recorderFeedbackTarget = "idle";
-        recorderFeedbackKey = "settings.shortcuts.recIdleNeedMod";
+        recorderFeedbackKey = isLinux()
+          ? "settings.shortcuts.recIdleNeedModLinux"
+          : "settings.shortcuts.recIdleNeedMod";
         recorderFeedbackVars = undefined;
         renderMain();
         return;
       }
 
+      const linux = isLinux();
       const parts: string[] = [];
-      if (ev.metaKey) parts.push("Command");
-      if (ev.altKey) parts.push("Option");
-      if (ev.ctrlKey) parts.push("Control");
+      if (ev.metaKey) parts.push(linux ? "Super" : "Command");
+      if (ev.altKey) parts.push(linux ? "Alt" : "Option");
+      if (ev.ctrlKey) parts.push(linux ? "Ctrl" : "Control");
       if (ev.shiftKey) parts.push("Shift");
       parts.push(token);
 
@@ -2148,8 +2211,11 @@ export function mountSettingsView(root: HTMLElement): () => void {
       return;
     }
 
-    // Cmd+1..Cmd+6 switches Settings tabs when not typing in a field
-    if (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+    // Cmd+1..Cmd+6 (or Ctrl+1..Ctrl+6) switches Settings tabs when not typing in a field
+    if (
+      (ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) ||
+      (ev.ctrlKey && !ev.metaKey && !ev.altKey && !ev.shiftKey)
+    ) {
       const idx = Number(ev.key) - 1;
       if (idx >= 0 && idx < SETTINGS_TABS.length) {
         const targetEl = ev.target;
@@ -2317,8 +2383,16 @@ export function mountSettingsView(root: HTMLElement): () => void {
     if (!disposed && activeTab === "engines") renderMain();
   }
 
+  /** The tour may have set Hyprland up, or a new shortcut may be taken. */
+  async function refreshHyprlandSetup(): Promise<void> {
+    const changed = await reloadHyprlandSetup(hyprSetup);
+    if (changed && !disposed && activeTab === "shortcuts" && !recordingTarget) renderMain();
+  }
+  const onWindowFocus = () => void refreshHyprlandSetup();
+  window.addEventListener("focus", onWindowFocus);
+
   async function refreshDiagnostics(): Promise<void> {
-    const [eng, perms, qa, kindsResp, rec] = await Promise.all([
+    const [eng, perms, qa, kindsResp, rec, hypr] = await Promise.all([
       getEngineStatus().catch(() => null),
       getPermissionsStatus().catch(() => null),
       getQuickActionsStatus().catch(() => null),
@@ -2326,11 +2400,16 @@ export function mountSettingsView(root: HTMLElement): () => void {
         (): NewFileKindsResponse => ({ kinds: [], templates: [] }),
       ),
       getRecentConversions().catch(() => []),
+      getHyprlandSetup().catch(() => null),
     ]);
     if (disposed) return;
-    if (eng) engines = eng;
+    if (eng) {
+      engines = eng;
+      applyRuntimePlatformAttribute(detectRuntimePlatform(engines));
+    }
     if (perms) permissions = perms;
     if (qa) quickActions = qa;
+    if (hypr && !hyprSetup.busy) hyprSetup.status = hypr;
     newFileKinds = kindsResp.kinds;
     templates = kindsResp.templates;
     clipboardInfo = kindsResp.clipboard;
@@ -2383,6 +2462,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
         if (disposed) return;
         const langChanged = normalizeLanguage(updated.language) !== lang();
         prefs = updated;
+        void refreshHyprlandSetup();
         if (!recordingTarget && (langChanged || !mainEl.contains(document.activeElement))) {
           renderMain();
         } else {
@@ -2424,6 +2504,7 @@ export function mountSettingsView(root: HTMLElement): () => void {
     if (unlistenTemplates) unlistenTemplates();
     if (unlistenPrefs) unlistenPrefs();
     window.removeEventListener("keydown", onWindowKeyDown, true);
+    window.removeEventListener("focus", onWindowFocus);
   };
 }
 

@@ -5875,7 +5875,7 @@ pub fn convert(
             Err(err) => Some(err),
         };
         let has_content = fs::read_to_string(&output)
-            .map(|s| !s.trim().is_empty())
+            .map(|s| !s.trim_start_matches('\u{feff}').trim().is_empty())
             .unwrap_or(false);
         if bridge_err.is_none() && has_content {
             return Ok(vec![output]);

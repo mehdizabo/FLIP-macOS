@@ -118,6 +118,11 @@ pub struct AppPreferences {
     pub dismissed_engine_advice: Vec<String>,
 }
 
+#[cfg(target_os = "linux")]
+const DEFAULT_IDLE_SHORTCUT: &str = "Alt+Shift+Space";
+#[cfg(not(target_os = "linux"))]
+const DEFAULT_IDLE_SHORTCUT: &str = "Option+Shift+Space";
+
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
@@ -128,7 +133,7 @@ impl Default for AppPreferences {
             aura_enabled: true,
             notifications_enabled: true,
             drag_trigger: "Down".to_string(),
-            idle_shortcut: "Option+Shift+Space".to_string(),
+            idle_shortcut: DEFAULT_IDLE_SHORTCUT.to_string(),
             mouse_trigger_button: None,
             auto_rename_on_create: true,
             open_after_creating: false,
@@ -346,6 +351,7 @@ pub fn expand_tilde_path(raw: &str) -> PathBuf {
 }
 
 impl AppPreferences {
+    #[cfg(target_os = "macos")]
     pub fn app_support_dir() -> PathBuf {
         dirs::home_dir()
             .unwrap_or_else(std::env::temp_dir)
@@ -354,8 +360,58 @@ impl AppPreferences {
             .join("FLIP")
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn app_support_dir() -> PathBuf {
+        dirs::data_local_dir()
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".local")
+                    .join("share")
+            })
+            .join("flip")
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    pub fn app_support_dir() -> PathBuf {
+        dirs::home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Library")
+            .join("Application Support")
+            .join("FLIP")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn settings_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| {
+                dirs::home_dir()
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join(".config")
+            })
+            .join("flip")
+            .join("settings.json")
+    }
+
+    #[cfg(not(target_os = "linux"))]
     pub fn settings_path() -> PathBuf {
         Self::app_support_dir().join("settings.json")
+    }
+
+    pub fn runtime_dir() -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            dirs::runtime_dir()
+                .map(|d| d.join("flip"))
+                .unwrap_or_else(|| {
+                    let uid = unsafe { libc::geteuid() };
+                    std::env::temp_dir().join(format!("flip-{uid}"))
+                })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Self::app_support_dir()
+        }
     }
 
     pub fn templates_dir() -> PathBuf {

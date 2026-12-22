@@ -6,6 +6,8 @@
 
 pub mod read;
 pub mod render;
+#[cfg(target_os = "linux")]
+pub mod render_linux;
 pub mod write;
 
 use crate::core::preferences::AppPreferences;

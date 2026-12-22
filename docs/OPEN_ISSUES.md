@@ -1,8 +1,36 @@
 # Open Issues
 
-<!-- open-issues-ledger next=7 · managed by the plugin, entries are never deleted -->
+<!-- open-issues-ledger next=17 · managed by the plugin, entries are never deleted -->
 
 ## Open
+
+### ISSUE-016 · problem · Due test di engines_integration falliscono a volte se la macchina è carica
+- Date: 2026-12-22
+- Status: open
+- Context: `create_new_builtin_office_ooxml_user_templates_and_readonly_guard` (LibreOffice) e `regression_fixes_pdf_rotation_lock_exif_html_utf8_media_gif_cancel_and_iwork` (annullamento di FFmpeg dopo 80 ms) dipendono dai tempi. Visti fallire su Linux con più suite in parallelo; da soli passano.
+- Location: src-tauri/tests/engines_integration.rs
+- Impact: Un fallimento della suite completa può essere un falso allarme: rilanciare il singolo test prima di cercare un difetto
+
+### ISSUE-015 · limitation · Linux: parti non ancora provate dal vivo
+- Date: 2026-12-22
+- Status: open
+- Context: Guida, configurazione Hyprland, trascinamento da Folio e conversione sono stati provati in una sessione Hyprland isolata con mouse e tastiera simulati. NON provati: più monitor, mouse e tastiera reali, combinazione della ruota già usata da un'altra app (solo test), file manager diversi da Folio, GNOME/KDE/Sway/X11. Dopo le modifiche Linux il codice compila su macOS, ma le funzioni dell'app Mac non sono state riprovate.
+- Location: src-tauri/src/core/hyprland_setup.rs, src-tauri/src/host/{linux_session.rs,monitor_linux.rs}, src-tauri/src/engines/bridge_linux.rs
+- Impact: Possibili difetti in queste situazioni; provarle a mano prima di una release Linux
+
+### ISSUE-014 · limitation · Linux: Folio non espone i file selezionati
+- Date: 2026-12-22
+- Status: open
+- Context: Folio non offre un modo per leggere la selezione, quindi la scorciatoia apre sempre New File
+- Location: src-tauri/src/engines/bridge_linux.rs, src-tauri/src/core/quick_actions.rs
+- Impact: Per convertire si usa "Convert with FLIP" nel menu del clic destro o si trascina il file sulla ruota
+
+### ISSUE-013 · limitation · Linux su Wayland: configurazione automatica e Drag + Down solo in parte
+- Date: 2026-12-22
+- Status: open
+- Context: "Set up Hyprland" richiede hyprland.lua; con hyprland.conf, GNOME, KDE e Sway la scorciatoia va aggiunta a mano. Drag + Down esiste solo su Hyprland, solo per trascinamenti partiti da un file manager e solo premendo il tasto durante il trascinamento. "Remove" toglie le scorciatoie ma non le voci di menu (si tolgono da Settings → Engines & Permissions).
+- Location: src-tauri/src/core/hyprland_setup.rs, src-tauri/resources/hyprland/flip.lua
+- Impact: Fuori da Hyprland con configurazione Lua serve un passaggio manuale, e il trascinamento con tasto non è disponibile
 
 ### ISSUE-012 · limitation · Wave 7 (file impostazioni, aggiornamento verificato, hotkey appunti, tutorial) provata con test, non nell'app
 - Date: 2026-12-16

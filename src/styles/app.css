@@ -3,8 +3,8 @@
 html[data-route="settings"],
 html[data-route="batch"],
 html[data-route="onboarding"] {
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
-  --font-display: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", sans-serif;
+  --font-sans: "Inter", "Cantarell", "Noto Sans", -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", system-ui, sans-serif;
+  --font-display: "Inter", "Cantarell", "Noto Sans", -apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", system-ui, sans-serif;
   --font-mono: ui-monospace, "SF Mono", Menlo, Monaco, monospace;
 
   --radius-xs: 4px;
@@ -132,6 +132,20 @@ html[data-route="batch"][data-tauri="1"] body,
 html[data-route="onboarding"][data-tauri="1"],
 html[data-route="onboarding"][data-tauri="1"] body {
   background: transparent;
+}
+
+/* Native solid/tinted Linux desktop surfaces (no NSVisualEffectView on X11/Wayland) */
+html[data-platform="linux"][data-route="settings"],
+html[data-platform="linux"][data-route="settings"] body,
+html[data-platform="linux"][data-route="batch"],
+html[data-platform="linux"][data-route="batch"] body,
+html[data-platform="linux"][data-route="onboarding"],
+html[data-platform="linux"][data-route="onboarding"] body {
+  background: var(--bg-content);
+}
+
+html[data-platform="linux"][data-route="settings"] .settings-sidebar {
+  background: var(--bg-sidebar-solid);
 }
 
 html[data-route="settings"],
@@ -1944,4 +1958,43 @@ html[data-tauri="1"] .onboarding-shell {
     --text-muted: rgba(255, 255, 255, 0.68);
     --focus-ring: #66b2ff;
   }
+}
+
+/* =========================================================================
+   Linux solid surfaces (no NSVisualEffectView / backdrop-filter)
+   =========================================================================
+   On Linux (Wayland GNOME/KDE/Sway/Hyprland and X11 alike) these routes are
+   opaque windows (see tauri.linux.conf.json: transparent:false). WebKitGTK
+   renders backdrop-filter on a transparent surface as an unreadable blur, so
+   only the specific elements that inherit macOS glass blur are neutralized;
+   layout/animations are untouched. Scoped to html[data-platform="linux"] so
+   macOS vibrancy (transparent html/body + NSVisualEffectView) is unchanged.
+   The shells (.settings-shell/.batch-shell/.onboarding-shell) have no
+   background of their own and sit directly on html/body, so painting
+   html/body opaque is what makes them solid.
+*/
+
+/* Solid window background (reinforces the rule at ~line 138; this block sits
+   later in the file so it also wins over the macOS data-tauri rule at ~128). */
+html[data-platform="linux"][data-route="settings"],
+html[data-platform="linux"][data-route="settings"] body,
+html[data-platform="linux"][data-route="batch"],
+html[data-platform="linux"][data-route="batch"] body,
+html[data-platform="linux"][data-route="onboarding"],
+html[data-platform="linux"][data-route="onboarding"] body {
+  background: var(--bg-content);
+}
+
+/* Sticky settings header: blur over an opaque window is pure cost/artifact. */
+html[data-platform="linux"][data-route="settings"] .pane-header {
+  background: var(--bg-header-sticky);
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Hero Studio overlay can be mounted over any of these routes; its scrim blur
+   gets the same Linux treatment (the panel itself stays opaque). */
+html[data-platform="linux"] .hero-studio-overlay {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
 }

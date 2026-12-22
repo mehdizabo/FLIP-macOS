@@ -20,6 +20,7 @@ import {
   type ToolGroupId,
 } from "../imageTools";
 import {
+  applyRuntimePlatformAttribute,
   cancelConversion,
   copyDiagnosticsToClipboard,
   copyTextWithFallback,
@@ -31,6 +32,8 @@ import {
   executeCreateNew,
   executeManualCrop,
   formatError,
+  detectRuntimePlatform,
+  getEngineStatus,
   getNewFileKinds,
   getPreferences,
   getTextPreview,
@@ -57,6 +60,7 @@ import type {
   AppPreferences,
   ConversionCompletePayload,
   ConversionResult,
+  EngineStatus,
   EngineAdvice,
   FileGroup,
   NewFileKindInfo,
@@ -301,6 +305,7 @@ export function formatAudioDuration(seconds: number): string {
 
 export function mountWheelView(root: HTMLElement): () => void {
   document.documentElement.dataset.route = "wheel";
+  applyRuntimePlatformAttribute();
   if (!isTauriRuntime()) {
     document.body.classList.add("wheel-browser-preview");
   } else {
@@ -309,6 +314,7 @@ export function mountWheelView(root: HTMLElement): () => void {
 
   let disposed = false;
   let prefs: AppPreferences | null = null;
+  let engines: EngineStatus | null = null;
   let builtInKinds: NewFileKindInfo[] = [];
   let userTemplates: UserTemplateInfo[] = [];
 
@@ -340,6 +346,12 @@ export function mountWheelView(root: HTMLElement): () => void {
   let phase: WheelPhase = "idle";
   let closing = false;
   let isDragHovering = false;
+  // Files of the drag now over the wheel. The compositor names them once, on
+  // enter, which can come before the wheel has finished opening.
+  let hoveredDragPaths: string[] = [];
+  let hoveredDragAttempts = 0;
+  let hoveredDragAt = 0;
+  let adoptingHoveredDrag = false;
   let stateEpoch = 0;
 
   // Progress animation state
@@ -362,6 +374,7 @@ export function mountWheelView(root: HTMLElement): () => void {
   let openedAtMs = 0;
 
   const lang = () => normalizeLanguage(prefs?.language);
+  const isLinux = () => detectRuntimePlatform(engines) === "linux";
 
   // QuickLook thumbnail cache for current primary file
   let thumbnailPath = "";
@@ -500,7 +513,7 @@ export function mountWheelView(root: HTMLElement): () => void {
         <div class="wheel-page-dots" id="wheel-page-dots" style="display:none"></div>
       </div>
       <div class="wheel-availability-notice" id="wheel-availability-notice" role="status" aria-live="polite" style="display:none"></div>
-      <div class="wheel-space-preview" id="wheel-space-preview" style="display:none" role="dialog" aria-label="QuickLook Preview"></div>
+      <div class="wheel-space-preview" id="wheel-space-preview" style="display:none" role="dialog" aria-label="${escapeHtml(isLinux() ? t(lang(), "wheel.quickPreviewAria") : "QuickLook Preview")}"></div>
       <div class="wheel-crop-modal" id="wheel-crop-modal" style="display:none" role="dialog" aria-modal="true"></div>
       ${
         isTauriRuntime()
@@ -918,6 +931,10 @@ export function mountWheelView(root: HTMLElement): () => void {
     shellEl.classList.toggle("is-drag-mode", Boolean(state.isDrag));
     stageEl.setAttribute("aria-label", t(l, "wheel.ariaLabel"));
     root.querySelector(".wheel-mode-pill")?.setAttribute("aria-label", t(l, "wheel.modeListLabel"));
+    spacePreviewEl.setAttribute(
+      "aria-label",
+      isLinux() ? t(l, "wheel.quickPreviewAria") : "QuickLook Preview",
+    );
 
 
     const previewDockEl = root.querySelector<HTMLElement>("#wheel-preview-dock");
@@ -3469,6 +3486,20 @@ export function mountWheelView(root: HTMLElement): () => void {
     return true;
   }
 
+  /** Turns the wheel to the hovering drag's files, unless it shows them already. */
+  async function adoptHoveredDrag(): Promise<void> {
+    if (disposed || closing || phase !== "idle" || conversionInFlight) return;
+    if (adoptingHoveredDrag || hoveredDragPaths.length === 0 || hoveredDragAttempts >= 3) return;
+    if (state.mode === "convert" && sameFileList(hoveredDragPaths, state.files)) return;
+    adoptingHoveredDrag = true;
+    hoveredDragAttempts += 1;
+    try {
+      await handleIncomingFiles(hoveredDragPaths);
+    } finally {
+      adoptingHoveredDrag = false;
+    }
+  }
+
   async function toggleMode(requested?: WheelMode): Promise<void> {
     if (phase !== "idle") return;
     const target: WheelMode =
@@ -3849,6 +3880,12 @@ export function mountWheelView(root: HTMLElement): () => void {
   stageEl.addEventListener("click", onBackdropClick);
 
   const onWindowBlur = () => {
+    // Linux/Wayland: the wheel window is created unfocusable/non-key
+    // (`"focus": false, "focusable": false` in tauri.linux.conf.json), so on
+    // Hyprland a blur fires spuriously right after the window is shown and
+    // means nothing. Blur dismissal is a macOS concept (real key window):
+    // keep Escape / backdrop-click / pointer-leave dismissal on Linux.
+    if (isLinux()) return;
     if (
       isTauriRuntime() &&
       phase === "idle" &&
@@ -4204,7 +4241,12 @@ export function mountWheelView(root: HTMLElement): () => void {
       events.onWheelState((payload) => {
         if (disposed) return;
         receivedLiveState = true;
-        void applyState(payload);
+        void applyState(payload).then(() => {
+          // Opened under a drag that had already entered: no further enter comes.
+          if (payload.files.length === 0 && performance.now() - hoveredDragAt < 3000) {
+            void adoptHoveredDrag();
+          }
+        });
       }),
       events.onWheelDragFiles((payload) => {
         if (!disposed && payload.files.length > 0) {
@@ -4362,6 +4404,9 @@ export function mountWheelView(root: HTMLElement): () => void {
       }),
       subscribeNativeDragDrop({
         onEnter: (paths, lx, ly) => {
+          hoveredDragPaths = paths;
+          hoveredDragAttempts = 0;
+          hoveredDragAt = performance.now();
           if (disposed || closing || phase !== "idle") return;
           isDragHovering = true;
           lastDragCoords = { x: lx, y: ly };
@@ -4371,7 +4416,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           if (!needInspect && monitorActive) return;
           void (async () => {
             if (needInspect) {
-              await handleIncomingFiles(paths);
+              await adoptHoveredDrag();
             }
             if (
               disposed ||
@@ -4392,6 +4437,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           if (disposed || closing || phase !== "idle" || slots.length === 0) return;
           isDragHovering = true;
           lastDragCoords = { x: lx, y: ly };
+          void adoptHoveredDrag();
           if (state.isDrag || performance.now() - lastMonitorPointerMoveAt < 800) {
             return;
           }
@@ -4399,6 +4445,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           handleCanvasPointerMove(pt, true);
         },
         onDrop: (paths, lx, ly) => {
+          hoveredDragPaths = [];
           if (disposed || closing || phase !== "idle" || conversionInFlight) return;
           if (lastReleaseHandledAt > 0 && performance.now() - lastReleaseHandledAt < 250) return;
           lastReleaseHandledAt = performance.now();
@@ -4448,6 +4495,7 @@ export function mountWheelView(root: HTMLElement): () => void {
           })();
         },
         onLeave: () => {
+          hoveredDragPaths = [];
           if (disposed || state.isDrag) return;
           isDragHovering = false;
           lastDragCoords = null;
@@ -4464,13 +4512,18 @@ export function mountWheelView(root: HTMLElement): () => void {
     }
     unlistenFns.push(...subs);
 
-    const [loadedPrefs, kindsResp, initialState] = await Promise.all([
+    const [loadedPrefs, kindsResp, initialState, eng] = await Promise.all([
       getPreferences().catch(() => null),
       getNewFileKinds().catch(() => ({ kinds: [], templates: [] })),
       getWheelState().catch(() => state),
+      getEngineStatus().catch(() => null),
     ]);
     if (disposed) return;
     if (loadedPrefs) prefs = loadedPrefs;
+    if (eng) {
+      engines = eng;
+      applyRuntimePlatformAttribute(detectRuntimePlatform(engines));
+    }
     builtInKinds = kindsResp.kinds;
     userTemplates = kindsResp.templates;
     if (!receivedLiveState) {

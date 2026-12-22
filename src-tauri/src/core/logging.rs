@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "linux"))]
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
 
@@ -24,11 +25,27 @@ impl DiagnosticLogger {
     }
 
     pub fn default_log_dir() -> PathBuf {
-        dirs::home_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("Library")
-            .join("Logs")
-            .join("FLIP")
+        #[cfg(target_os = "linux")]
+        {
+            dirs::state_dir()
+                .or_else(dirs::data_local_dir)
+                .unwrap_or_else(|| {
+                    dirs::home_dir()
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join(".local")
+                        .join("state")
+                })
+                .join("flip")
+                .join("logs")
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            dirs::home_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join("Library")
+                .join("Logs")
+                .join("FLIP")
+        }
     }
 
     pub fn set_directory(&self, new_dir: PathBuf) {
@@ -179,6 +196,8 @@ fn match_users_prefix(tail: &str) -> Option<usize> {
         "/private/Users/".len()
     } else if tail.starts_with("/Users/") {
         "/Users/".len()
+    } else if tail.starts_with("/home/") {
+        "/home/".len()
     } else {
         return None;
     };
@@ -188,6 +207,16 @@ fn match_users_prefix(tail: &str) -> Option<usize> {
         return None;
     }
     Some(prefix_len + user_len)
+}
+
+fn match_run_user_prefix(tail: &str) -> Option<usize> {
+    let prefix = "/run/user/";
+    let after = tail.strip_prefix(prefix)?;
+    let uid_len = scan_segment_len(after);
+    if uid_len == 0 {
+        return None;
+    }
+    Some(prefix.len() + uid_len)
 }
 
 fn match_exact_home(tail: &str, home_candidates: &[String]) -> Option<usize> {
@@ -247,7 +276,12 @@ fn scan_encoded_segment_len(rest: &str) -> usize {
 }
 
 fn match_percent_encoded_user_path(tail: &str) -> Option<usize> {
-    for prefix in ["%2Fprivate%2FUsers%2F", "%2FUsers%2F"] {
+    for prefix in [
+        "%2Fprivate%2FUsers%2F",
+        "%2FUsers%2F",
+        "%2Fhome%2F",
+        "%2Frun%2Fuser%2F",
+    ] {
         if let Some(after) = strip_ascii_ci_prefix(tail, prefix) {
             let user_len = scan_encoded_segment_len(after);
             if user_len > 0 {
@@ -323,6 +357,7 @@ pub fn redact_paths_with_home(input: &str, home_dir: Option<&Path>) -> String {
         if at_boundary && tail.starts_with('/') {
             let matched_len = match_exact_home(tail, &home_candidates)
                 .or_else(|| match_users_prefix(tail))
+                .or_else(|| match_run_user_prefix(tail))
                 .or_else(|| match_var_folders_prefix(tail))
                 .or_else(|| match_system_user_var(tail));
 
@@ -352,39 +387,73 @@ pub fn redact_paths_with_home(input: &str, home_dir: Option<&Path>) -> String {
     out
 }
 
-pub fn collect_macos_sw_vers() -> String {
-    let sw_vers = Path::new("/usr/bin/sw_vers");
-    if !sw_vers.is_file() {
-        return format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
-    }
-    let Ok(output) = Command::new(sw_vers).stdin(Stdio::null()).output() else {
-        return "macOS (sw_vers failed)".to_string();
-    };
-    if !output.status.success() {
-        return "macOS (sw_vers unavailable)".to_string();
-    }
-    let raw = String::from_utf8_lossy(&output.stdout);
-    let mut name = String::new();
-    let mut version = String::new();
-    let mut build = String::new();
+#[cfg(any(target_os = "linux", test))]
+fn parse_os_release_pretty_name(raw: &str) -> Option<String> {
     for line in raw.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            let val = v.trim();
-            match k.trim() {
-                "ProductName" => name = val.to_string(),
-                "ProductVersion" => version = val.to_string(),
-                "BuildVersion" => build = val.to_string(),
-                _ => {}
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("PRETTY_NAME=") {
+            let v = val.trim();
+            let unquoted = v
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| v.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(v)
+                .replace(r#"\""#, "\"")
+                .replace(r"\\", "\\");
+            let clean = unquoted.trim();
+            if !clean.is_empty() {
+                return Some(clean.to_string());
             }
         }
     }
-    if name.is_empty() && version.is_empty() {
-        return "macOS (unknown version)".to_string();
+    None
+}
+
+pub fn collect_macos_sw_vers() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = fs::read_to_string("/etc/os-release") {
+            if let Some(pretty) = parse_os_release_pretty_name(&raw) {
+                return pretty;
+            }
+        }
+        format!("Linux ({})", std::env::consts::ARCH)
     }
-    if build.is_empty() {
-        format!("{name} {version}").trim().to_string()
-    } else {
-        format!("{name} {version} ({build})").trim().to_string()
+    #[cfg(not(target_os = "linux"))]
+    {
+        let sw_vers = Path::new("/usr/bin/sw_vers");
+        if !sw_vers.is_file() {
+            return format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH);
+        }
+        let Ok(output) = Command::new(sw_vers).stdin(Stdio::null()).output() else {
+            return "macOS (sw_vers failed)".to_string();
+        };
+        if !output.status.success() {
+            return "macOS (sw_vers unavailable)".to_string();
+        }
+        let raw = String::from_utf8_lossy(&output.stdout);
+        let mut name = String::new();
+        let mut version = String::new();
+        let mut build = String::new();
+        for line in raw.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                let val = v.trim();
+                match k.trim() {
+                    "ProductName" => name = val.to_string(),
+                    "ProductVersion" => version = val.to_string(),
+                    "BuildVersion" => build = val.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        if name.is_empty() && version.is_empty() {
+            return "macOS (unknown version)".to_string();
+        }
+        if build.is_empty() {
+            format!("{name} {version}").trim().to_string()
+        } else {
+            format!("{name} {version} ({build})").trim().to_string()
+        }
     }
 }
 
@@ -410,22 +479,114 @@ pub fn format_diagnostics_markdown(input: &DiagnosticsReportInput<'_>) -> String
         Some(b) => format!("Button {b}"),
         None => "Disabled".to_string(),
     };
-    let perms_section = match input.permissions {
-        Ok(p) => format!(
-            "- **Accessibility**: {}\n- **Finder Automation**: {}\n- **Input Monitoring**: {}",
-            if p.accessibility {
-                "Granted"
+    #[cfg(target_os = "linux")]
+    let (app_id, os_label, engines_section, perms_heading, perms_section) = {
+        let session_type =
+            std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "unknown".to_string());
+        let desktop =
+            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "unknown".to_string());
+        let session_status = match input.permissions {
+            Ok(p) => format!(
+                "- **Session Type**: {session_type}\n\
+                 - **Desktop Environment**: {desktop}\n\
+                 - **Global Input Hook**: {}\n\
+                 - **File Manager Integration**: {}",
+                if p.input_monitoring {
+                    "Ready"
+                } else {
+                    "Unavailable"
+                },
+                p.automation_finder
+            ),
+            Err(err) => format!(
+                "- **Session Type**: {session_type}\n\
+                 - **Desktop Environment**: {desktop}\n\
+                 - **Status**: Unavailable ({err})"
+            ),
+        };
+        let engines = format!(
+            "- **Native Rust Engines**: image, lopdf, pulldown-cmark, quick-xml, csv, zip (Ready)\n\
+             - **FFmpeg**: {}\n\
+             - **FFprobe**: {}\n\
+             - **Pandoc**: {}\n\
+             - **Whisper**: {}\n\
+             - **Whisper Model**: {}\n\
+             - **Ghostscript**: {}",
+            fmt_opt_path(input.tools.ffmpeg.as_deref()),
+            fmt_opt_path(input.tools.ffprobe.as_deref()),
+            fmt_opt_path(input.tools.pandoc.as_deref()),
+            fmt_opt_path(input.tools.whisper.as_deref()),
+            fmt_opt_path(input.tools.whisper_model.as_deref()),
+            fmt_opt_path(input.tools.ghostscript.as_deref()),
+        );
+        (
+            "com.thetinyfoundry.flip.linux",
+            "OS",
+            engines,
+            "Linux Session & Desktop",
+            session_status,
+        )
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let (app_id, os_label, engines_section, perms_heading, perms_section) = {
+        let mac_perms = match input.permissions {
+            Ok(p) => format!(
+                "- **Accessibility**: {}\n- **Finder Automation**: {}\n- **Input Monitoring**: {}",
+                if p.accessibility {
+                    "Granted"
+                } else {
+                    "Not Granted"
+                },
+                p.automation_finder,
+                if p.input_monitoring {
+                    "Granted"
+                } else {
+                    "Not Granted"
+                }
+            ),
+            Err(err) => format!("- **Status**: Unavailable ({err})"),
+        };
+        let engines = format!(
+            "- **Swift Bridge**: {}\n\
+             - **Native Apple Frameworks**: ImageIO, PDFKit, Vision OCR, AVFoundation (Ready)\n\
+             - **FFmpeg**: {}\n\
+             - **FFprobe**: {}\n\
+             - **Pandoc**: {}\n\
+             - **Whisper**: {}\n\
+             - **Whisper Model**: {}\n\
+             - **Ghostscript**: {}\n\
+             - **Apple iWork**: Pages ({}), Numbers ({}), Keynote ({})",
+            fmt_opt_path(input.tools.bridge.as_deref()),
+            fmt_opt_path(input.tools.ffmpeg.as_deref()),
+            fmt_opt_path(input.tools.ffprobe.as_deref()),
+            fmt_opt_path(input.tools.pandoc.as_deref()),
+            fmt_opt_path(input.tools.whisper.as_deref()),
+            fmt_opt_path(input.tools.whisper_model.as_deref()),
+            fmt_opt_path(input.tools.ghostscript.as_deref()),
+            if input.tools.pages {
+                "Installed"
             } else {
-                "Not Granted"
+                "Missing"
             },
-            p.automation_finder,
-            if p.input_monitoring {
-                "Granted"
+            if input.tools.numbers {
+                "Installed"
             } else {
-                "Not Granted"
-            }
-        ),
-        Err(err) => format!("- **Status**: Unavailable ({err})"),
+                "Missing"
+            },
+            if input.tools.keynote {
+                "Installed"
+            } else {
+                "Missing"
+            },
+        );
+        (
+            "com.thetinyfoundry.flip.mac",
+            "macOS",
+            engines,
+            "macOS Permissions",
+            mac_perms,
+        )
     };
 
     let events_section = if input.log_lines.is_empty() {
@@ -439,16 +600,11 @@ pub fn format_diagnostics_markdown(input: &DiagnosticsReportInput<'_>) -> String
         "# FLIP Diagnostics Report\n\n\
         Generated (UTC): {}\n\n\
         ## App & System\n\
-        - **FLIP Version**: {} (`com.thetinyfoundry.flip.mac`, {})\n\
-        - **macOS**: {}\n\n\
+        - **FLIP Version**: {} (`{}`, {})\n\
+        - **{}**: {}\n\n\
         ## Engines & Frameworks\n\
-        - **Swift Bridge**: {}\n\
-        - **Native Apple Frameworks**: ImageIO, PDFKit, Vision OCR, AVFoundation (Ready)\n\
-        - **FFmpeg**: {}\n\
-        - **FFprobe**: {}\n\
-        - **Pandoc**: {}\n\
-        - **Apple iWork**: Pages ({}), Numbers ({}), Keynote ({})\n\n\
-        ## macOS Permissions\n\
+        {}\n\n\
+        ## {}\n\
         {}\n\n\
         ## Preferences Summary\n\
         - **Drag Trigger**: {}\n\
@@ -467,27 +623,12 @@ pub fn format_diagnostics_markdown(input: &DiagnosticsReportInput<'_>) -> String
         {}\n",
         Utc::now().to_rfc3339(),
         input.app_version,
+        app_id,
         std::env::consts::ARCH,
+        os_label,
         input.macos_version,
-        fmt_opt_path(input.tools.bridge.as_deref()),
-        fmt_opt_path(input.tools.ffmpeg.as_deref()),
-        fmt_opt_path(input.tools.ffprobe.as_deref()),
-        fmt_opt_path(input.tools.pandoc.as_deref()),
-        if input.tools.pages {
-            "Installed"
-        } else {
-            "Missing"
-        },
-        if input.tools.numbers {
-            "Installed"
-        } else {
-            "Missing"
-        },
-        if input.tools.keynote {
-            "Installed"
-        } else {
-            "Missing"
-        },
+        engines_section,
+        perms_heading,
         perms_section,
         input.prefs.drag_trigger,
         input.prefs.idle_shortcut,
@@ -682,6 +823,7 @@ mod tests {
             accessibility: true,
             automation_finder: "granted".to_string(),
             input_monitoring: true,
+            backend: None,
         };
         let md = format_diagnostics_markdown(&DiagnosticsReportInput {
             app_version: "0.6.1",
@@ -696,7 +838,18 @@ mod tests {
         assert!(md.contains("# FLIP Diagnostics Report"));
         assert!(md.contains("macOS 27.2.1 (26B131)"));
         assert!(md.contains("/opt/homebrew/bin/ffmpeg"));
+        assert!(md.contains("/opt/homebrew/bin/whisper-cli"));
+        assert!(md.contains("/opt/homebrew/var/models/ggml-small.bin"));
+        assert!(md.contains("/opt/homebrew/bin/gs"));
+        #[cfg(not(target_os = "linux"))]
         assert!(md.contains("~/Applications/FLIP.app/Contents/Resources/flip-macos-bridge"));
+        #[cfg(target_os = "linux")]
+        {
+            assert!(md.contains("com.thetinyfoundry.flip.linux"));
+            assert!(md.contains("Native Rust Engines"));
+            assert!(!md.contains("Swift Bridge"));
+            assert!(!md.contains("Apple iWork"));
+        }
         assert!(md.contains("~/Inbox"));
         assert!(
             !md.contains("secretuser"),
@@ -725,5 +878,48 @@ mod tests {
             None,
         );
         assert_eq!(enc, "url=flip://open?p=~%2FT%2Fa.png");
+    }
+
+    #[test]
+    fn redacts_linux_home_and_run_user_paths_and_parses_os_release() {
+        let sample = concat!(
+            "src=/home/alice/Documents/tax.pdf\n",
+            "sock=/run/user/1000/flip/flip-instance.sock\n",
+            "enc_home=flip://convert?file=%2Fhome%2Fbob%2FDesktop%2Fnote.md\n",
+            "enc_run=flip://open?p=%2Frun%2Fuser%2F1000%2Fflip%2Ftmp.png\n",
+            "web=https://example.com/home/guide\n",
+        );
+        let redacted = redact_paths_with_home(sample, Some(Path::new("/home/alice")));
+        assert!(!redacted.contains("alice"), "{redacted}");
+        assert!(!redacted.contains("bob"), "{redacted}");
+        assert!(!redacted.contains("/run/user/1000"), "{redacted}");
+        assert!(redacted.contains("src=~/Documents/tax.pdf"), "{redacted}");
+        assert!(
+            redacted.contains("sock=~/flip/flip-instance.sock"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("enc_home=flip://convert?file=~%2FDesktop%2Fnote.md"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("enc_run=flip://open?p=~%2Fflip%2Ftmp.png"),
+            "{redacted}"
+        );
+        assert!(
+            redacted.contains("web=https://example.com/home/guide"),
+            "{redacted}"
+        );
+
+        let os_rel = "NAME=\"Ubuntu\"\nPRETTY_NAME=\"Ubuntu 24.04.1 LTS\"\nID=ubuntu\n";
+        assert_eq!(
+            parse_os_release_pretty_name(os_rel).as_deref(),
+            Some("Ubuntu 24.04.1 LTS")
+        );
+        let os_rel_unquoted = "PRETTY_NAME=Arch Linux\n";
+        assert_eq!(
+            parse_os_release_pretty_name(os_rel_unquoted).as_deref(),
+            Some("Arch Linux")
+        );
     }
 }

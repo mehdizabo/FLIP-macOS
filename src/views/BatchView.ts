@@ -1,17 +1,20 @@
 import { localizeAvailabilityMessage, normalizeLanguage, t } from "../i18n";
 import { getFormatMeta, UI_ICONS } from "../icons";
 import {
+  applyRuntimePlatformAttribute,
   basename,
   cancelConversion,
   consumeBatchHandoff,
   copyDiagnosticsToClipboard,
   defaultPreferences,
+  detectRuntimePlatform,
   dirname,
   escapeHtml,
   events,
   executeConversion,
   extLower,
   formatError,
+  getEngineStatus,
   getPreferences,
   getWheelState,
   inspectFiles,
@@ -21,7 +24,7 @@ import {
   revealInFinder,
   subscribeNativeDragDrop,
 } from "../ipc";
-import type { AppPreferences, ConversionResult, InspectFilesResult } from "../types";
+import type { AppPreferences, ConversionResult, EngineStatus, InspectFilesResult } from "../types";
 
 type BatchStatusMode =
   | { kind: "prompt" }
@@ -39,9 +42,11 @@ type BatchStatusMode =
 export function mountBatchView(root: HTMLElement): () => void {
   document.documentElement.dataset.route = "batch";
   document.documentElement.dataset.tauri = isTauriRuntime() ? "1" : "0";
+  applyRuntimePlatformAttribute();
 
   let disposed = false;
   let prefs: AppPreferences = defaultPreferences();
+  let engines: EngineStatus | null = null;
   let files: string[] = [];
   let inspection: InspectFilesResult = {
     files: [],
@@ -62,6 +67,7 @@ export function mountBatchView(root: HTMLElement): () => void {
   let diagResetTimer: number | null = null;
 
   const lang = () => normalizeLanguage(prefs.language);
+  const isLinux = () => detectRuntimePlatform(engines) === "linux";
 
   function resolveStatusText(): string {
     const l = lang();
@@ -216,12 +222,12 @@ export function mountBatchView(root: HTMLElement): () => void {
     root.querySelector("#batch-title")!.textContent = t(l, "batch.title");
     root.querySelector("#batch-subtitle")!.textContent = t(l, "batch.subtitle");
     root.querySelector("#batch-open-settings-label")!.textContent = t(l, "nav.settings");
-    root.querySelector("#batch-drop-title")!.textContent = t(l, "batch.dropTitle");
-    root.querySelector("#batch-drop-desc")!.textContent = t(l, "batch.dropDesc");
-    root.querySelector("#batch-load-wheel")!.textContent = t(l, "batch.loadWheel");
+    root.querySelector("#batch-drop-title")!.textContent = t(l, isLinux() ? "batch.dropTitleLinux" : "batch.dropTitle");
+    root.querySelector("#batch-drop-desc")!.textContent = t(l, isLinux() ? "batch.dropDescLinux" : "batch.dropDesc");
+    root.querySelector("#batch-load-wheel")!.textContent = t(l, isLinux() ? "batch.loadWheelLinux" : "batch.loadWheel");
     root.querySelector("#batch-choose-files-label")!.textContent = t(l, "batch.chooseFiles");
     root.querySelector("#batch-clear-files")!.textContent = t(l, "batch.clearList");
-    pathInput.placeholder = t(l, "batch.pathPlaceholder");
+    pathInput.placeholder = t(l, isLinux() ? "batch.pathPlaceholderLinux" : "batch.pathPlaceholder");
     root.querySelector("#batch-add-path")!.textContent = t(l, "batch.addPath");
     root.querySelector("#batch-selected-title")!.innerHTML = t(l, "batch.selectedFiles", { count: files.length });
     root.querySelector("#batch-selected-sub")!.textContent = t(l, "batch.selectedSub");
@@ -398,7 +404,7 @@ export function mountBatchView(root: HTMLElement): () => void {
               </div>
               ${
                 !hasErr && r.outputs.length > 0
-                  ? `<button type="button" class="btn btn-sm" data-reveal-result="${idx}">${UI_ICONS.finder}<span>${escapeHtml(t(l, "common.showInFinder"))}</span></button>`
+                  ? `<button type="button" class="btn btn-sm" data-reveal-result="${idx}">${UI_ICONS.finder}<span>${escapeHtml(t(l, isLinux() ? "common.showInFileManager" : "common.showInFinder"))}</span></button>`
                   : ""
               }
             </div>
@@ -684,8 +690,9 @@ export function mountBatchView(root: HTMLElement): () => void {
   const unlistenFns: Array<() => void> = [];
 
   void (async () => {
-    const [loadedPrefs, subs] = await Promise.all([
+    const [loadedPrefs, eng, subs] = await Promise.all([
       getPreferences().catch(() => defaultPreferences()),
+      getEngineStatus().catch(() => null),
       Promise.all([
         events.onPrefsChanged((updated) => {
           if (disposed) return;
@@ -734,6 +741,10 @@ export function mountBatchView(root: HTMLElement): () => void {
       return;
     }
     prefs = loadedPrefs;
+    if (eng) {
+      engines = eng;
+      applyRuntimePlatformAttribute(detectRuntimePlatform(engines));
+    }
     unlistenFns.push(...subs);
 
     const handoff = consumeBatchHandoff();

@@ -1,4 +1,5 @@
 pub mod engine_advice;
+pub mod hyprland_setup;
 pub mod input_gate;
 pub mod ipc_socket;
 pub mod logging;

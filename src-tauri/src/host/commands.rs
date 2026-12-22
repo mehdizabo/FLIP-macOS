@@ -5,6 +5,7 @@ use crate::core::logging::{
 };
 use crate::core::naming::conversion_stem;
 use crate::core::preferences::{AppPreferences, RecentConversion};
+use crate::core::hyprland_setup::{self, HyprlandSetupStatus};
 use crate::core::quick_actions::{self, QuickActionsStatus};
 use crate::core::settings_io;
 use crate::core::startup;
@@ -44,9 +45,39 @@ pub struct NativeFrameworksStatus {
     pub av_foundation: bool,
 }
 
+fn default_platform() -> String {
+    if cfg!(target_os = "linux") {
+        "linux".to_string()
+    } else {
+        "macos".to_string()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_cli_tool(binary_name: &str) -> bool {
+    for candidate in [
+        format!("/usr/local/bin/{binary_name}"),
+        format!("/usr/bin/{binary_name}"),
+    ] {
+        if Path::new(&candidate).is_file() {
+            return true;
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(binary_name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EngineStatusPayload {
+    #[serde(default = "default_platform")]
+    pub platform: String,
     pub ffmpeg: Option<PathBuf>,
     pub ffprobe: Option<PathBuf>,
     pub pandoc: Option<PathBuf>,
@@ -61,6 +92,13 @@ pub struct EngineStatusPayload {
     /// The Ghostscript binary used for PDF/A, or null when it is not installed.
     pub ghostscript: Option<PathBuf>,
     pub native_frameworks: NativeFrameworksStatus,
+}
+
+/// Frontend platform detection: returns `"linux"` on Linux, `"macos"` otherwise.
+/// Registered in `lib.rs` and consumed via `appPlatform()` in `src/ipc.ts`.
+#[tauri::command]
+pub fn app_platform() -> String {
+    default_platform()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1164,12 +1202,15 @@ pub fn save_preferences(
     app: AppHandle,
     state: State<'_, Arc<HostState>>,
 ) -> Result<AppPreferences, String> {
+    let shortcuts_changed;
     let saved = {
         let mut guard = state
             .prefs
             .lock()
             .map_err(|_| "Preferences lock poisoned".to_string())?;
         let merged = merge_and_validate_preferences(prefs, &guard)?;
+        shortcuts_changed = merged.idle_shortcut != guard.idle_shortcut
+            || merged.drag_trigger != guard.drag_trigger;
         let desired_login = merged.launch_at_login;
         let actual_login = startup::is_launch_at_login_enabled();
         if desired_login != guard.launch_at_login || desired_login != actual_login {
@@ -1182,6 +1223,10 @@ pub fn save_preferences(
 
     state.sync_monitor_config();
     let _ = app.emit("prefs:changed", &saved);
+    if shortcuts_changed {
+        let prefs = saved.clone();
+        std::thread::spawn(move || hyprland_setup::refresh_hyprland_setup(&prefs));
+    }
     Ok(saved)
 }
 
@@ -1192,7 +1237,37 @@ pub async fn get_engine_status(state: State<'_, Arc<HostState>>) -> Result<Engin
         .await
         .map_err(|e| e.to_string())?;
 
+    #[cfg(target_os = "linux")]
+    {
+        let pdf_kit =
+            has_cli_tool("pdftoppm") || has_cli_tool("qpdf") || tools.ghostscript.is_some();
+        let vision_ocr = has_cli_tool("tesseract");
+        let av_foundation = tools.ffmpeg.is_some();
+        let bridge = tools.bridge.or_else(|| std::env::current_exe().ok());
+        Ok(EngineStatusPayload {
+            platform: default_platform(),
+            ffmpeg: tools.ffmpeg,
+            ffprobe: tools.ffprobe,
+            pandoc: tools.pandoc,
+            bridge,
+            pages: false,
+            numbers: false,
+            keynote: false,
+            whisper: tools.whisper,
+            whisper_model: tools.whisper_model,
+            ghostscript: tools.ghostscript,
+            native_frameworks: NativeFrameworksStatus {
+                image_io: true,
+                pdf_kit,
+                vision_ocr,
+                av_foundation,
+            },
+        })
+    }
+
+    #[cfg(not(target_os = "linux"))]
     Ok(EngineStatusPayload {
+        platform: default_platform(),
         ffmpeg: tools.ffmpeg,
         ffprobe: tools.ffprobe,
         pandoc: tools.pandoc,
@@ -1213,11 +1288,29 @@ pub async fn get_engine_status(state: State<'_, Arc<HostState>>) -> Result<Engin
 }
 
 #[tauri::command]
-pub async fn get_permissions_status() -> Result<PermissionsStatus, String> {
-    tokio::task::spawn_blocking(|| bridge::permissions(false, false, false))
+pub async fn get_permissions_status(
+    state: State<'_, Arc<HostState>>,
+) -> Result<PermissionsStatus, String> {
+    let backend = state
+        .monitor_backend
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let mut status = tokio::task::spawn_blocking(|| bridge::permissions(false, false, false))
         .await
         .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // The bridge has no window into the live monitor, so reflect what the
+    // monitor actually reported: on Wayland fallback the command-only loop
+    // cannot observe global input, and the UI must say so.
+    if let Some(backend) = backend {
+        status.backend = Some(backend.clone());
+        if backend == "wayland-fallback" {
+            status.accessibility = false;
+            status.input_monitoring = false;
+        }
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1292,31 +1385,55 @@ pub fn dispatch_feedback(state: &HostState, kind: &str) {
         return;
     };
 
-    let has_monitor = state
-        .monitor_tx
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false);
-    if has_monitor {
-        state.send_monitor_command(json!({
-            "cmd": "feedback",
-            "kind": effective_kind,
-            "intensity": haptic_intensity,
-        }));
-        return;
+    #[cfg(target_os = "linux")]
+    {
+        let wav = state.wav_path.lock().ok().and_then(|g| g.clone()).or_else(|| {
+            let current_exe = std::env::current_exe().ok();
+            crate::host::resolve_wav_path_from(
+                &[],
+                current_exe.as_deref(),
+                bridge::dev_checkout_dir(),
+            )
+        });
+        let kind_owned = effective_kind.to_string();
+        let intensity_owned = haptic_intensity.clone();
+        std::thread::spawn(move || {
+            crate::engines::audio_linux::play_feedback(
+                &kind_owned,
+                wav.as_deref(),
+                Some(&intensity_owned),
+            );
+        });
     }
 
-    let wav = state.wav_path.lock().ok().and_then(|g| g.clone()).or_else(|| {
-        let current_exe = std::env::current_exe().ok();
-        crate::host::resolve_wav_path_from(&[], current_exe.as_deref(), bridge::dev_checkout_dir())
-    });
-    std::thread::spawn(move || {
-        let _ = bridge::feedback_with_intensity(
-            effective_kind,
-            wav.as_deref(),
-            Some(&haptic_intensity),
-        );
-    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let has_monitor = state
+            .monitor_tx
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
+        if has_monitor {
+            state.send_monitor_command(json!({
+                "cmd": "feedback",
+                "kind": effective_kind,
+                "intensity": haptic_intensity,
+            }));
+            return;
+        }
+
+        let wav = state.wav_path.lock().ok().and_then(|g| g.clone()).or_else(|| {
+            let current_exe = std::env::current_exe().ok();
+            crate::host::resolve_wav_path_from(&[], current_exe.as_deref(), bridge::dev_checkout_dir())
+        });
+        std::thread::spawn(move || {
+            let _ = bridge::feedback_with_intensity(
+                effective_kind,
+                wav.as_deref(),
+                Some(&haptic_intensity),
+            );
+        });
+    }
 }
 
 #[tauri::command]
@@ -1437,6 +1554,46 @@ pub async fn uninstall_finder_quick_actions(
 ) -> Result<QuickActionsStatus, String> {
     let with_cli = remove_cli.unwrap_or(false);
     tokio::task::spawn_blocking(move || quick_actions::uninstall_quick_actions(with_cli))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn current_prefs(state: &State<'_, Arc<HostState>>) -> AppPreferences {
+    state.prefs.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+pub async fn get_hyprland_setup(
+    state: State<'_, Arc<HostState>>,
+) -> Result<HyprlandSetupStatus, String> {
+    let prefs = current_prefs(&state);
+    tokio::task::spawn_blocking(move || hyprland_setup::hyprland_setup_status(&prefs))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Sets up everything Hyprland needs in one go: the wheel shortcut, the drag
+/// trigger and the file manager's context menu.
+#[tauri::command]
+pub async fn install_hyprland_setup(
+    state: State<'_, Arc<HostState>>,
+) -> Result<HyprlandSetupStatus, String> {
+    let prefs = current_prefs(&state);
+    tokio::task::spawn_blocking(move || {
+        let status = hyprland_setup::install_hyprland_setup(&prefs)?;
+        quick_actions::install_quick_actions(false)?;
+        Ok(status)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn uninstall_hyprland_setup(
+    state: State<'_, Arc<HostState>>,
+) -> Result<HyprlandSetupStatus, String> {
+    let prefs = current_prefs(&state);
+    tokio::task::spawn_blocking(move || hyprland_setup::uninstall_hyprland_setup(&prefs))
         .await
         .map_err(|e| e.to_string())?
 }

@@ -2,11 +2,15 @@
 //! the turntable GIF. The mesh crosses the bridge as a small binary buffer.
 
 use super::Mesh;
+#[cfg(target_os = "macos")]
 use crate::engines::bridge::{self, BridgeError};
 use crate::engines::EngineError;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+
+#[cfg(target_os = "linux")]
+use super::render_linux;
 
 pub const BUFFER_MAGIC: &[u8; 8] = b"FLIPMESH";
 
@@ -25,8 +29,10 @@ pub fn write_buffer(mesh: &Mesh, path: &Path) -> Result<(), EngineError> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 /// Pulls the bridge's `{"ok":false,"error":"..."}` message out of a failed command's detail,
 /// falling back to the raw detail when it is not JSON.
+#[cfg(target_os = "macos")]
 fn bridge_failure_message(detail: &str) -> String {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(detail) {
         if let Some(message) = value.get("error").and_then(|v| v.as_str()) {
@@ -38,6 +44,7 @@ fn bridge_failure_message(detail: &str) -> String {
     detail.to_string()
 }
 
+#[cfg(target_os = "macos")]
 fn render_via_bridge(
     mesh: &Mesh,
     staging_dir: &Path,
@@ -110,7 +117,28 @@ pub fn blueprint_png(
     cancel: &Arc<AtomicBool>,
     label: &str,
 ) -> Result<(), EngineError> {
-    render_via_bridge(mesh, staging_dir, out, cancel, "mesh-blueprint", 180, label)
+    #[cfg(target_os = "linux")]
+    {
+        let _ = staging_dir;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        if mesh.triangles() == 0 {
+            return Err(EngineError::ConversionFailed(
+                "Mesh contains no triangles to render".to_string(),
+            ));
+        }
+        render_linux::blueprint_png_impl(mesh, out, cancel, label)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        render_via_bridge(mesh, staging_dir, out, cancel, "mesh-blueprint", 180, label)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (mesh, staging_dir, out, cancel, label);
+        Err(EngineError::ConversionFailed("Mesh rendering is not supported on this platform".to_string()))
+    }
 }
 
 pub fn blueprint_pdf(
@@ -120,7 +148,28 @@ pub fn blueprint_pdf(
     cancel: &Arc<AtomicBool>,
     label: &str,
 ) -> Result<(), EngineError> {
-    render_via_bridge(mesh, staging_dir, out, cancel, "mesh-blueprint", 180, label)
+    #[cfg(target_os = "linux")]
+    {
+        let _ = staging_dir;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        if mesh.triangles() == 0 {
+            return Err(EngineError::ConversionFailed(
+                "Mesh contains no triangles to render".to_string(),
+            ));
+        }
+        render_linux::blueprint_pdf_impl(mesh, out, cancel, label)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        render_via_bridge(mesh, staging_dir, out, cancel, "mesh-blueprint", 180, label)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (mesh, staging_dir, out, cancel, label);
+        Err(EngineError::ConversionFailed("Mesh rendering is not supported on this platform".to_string()))
+    }
 }
 
 pub fn turntable_gif(
@@ -129,12 +178,34 @@ pub fn turntable_gif(
     out: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<(), EngineError> {
-    render_via_bridge(mesh, staging_dir, out, cancel, "mesh-turntable", 300, "")
+    #[cfg(target_os = "linux")]
+    {
+        let _ = staging_dir;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        if mesh.triangles() == 0 {
+            return Err(EngineError::ConversionFailed(
+                "Mesh contains no triangles to render".to_string(),
+            ));
+        }
+        render_linux::turntable_gif_impl(mesh, out, cancel)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        render_via_bridge(mesh, staging_dir, out, cancel, "mesh-turntable", 300, "")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (mesh, staging_dir, out, cancel);
+        Err(EngineError::ConversionFailed("Mesh rendering is not supported on this platform".to_string()))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
     use crate::engines::bridge::resolve_bridge_binary;
     use crate::engines::validate_output;
     use std::path::PathBuf;
@@ -166,6 +237,7 @@ mod tests {
 
     #[test]
     fn renders_blueprint_and_turntable_through_the_bridge() {
+        #[cfg(target_os = "macos")]
         if resolve_bridge_binary().is_err() {
             eprintln!("skipping mesh render test: native bridge binary not available");
             return;
@@ -178,6 +250,7 @@ mod tests {
         blueprint_png(&mesh, &dir, &png, &cancel, "cube.stl").expect("blueprint PNG renders");
         assert!(png.is_file() && png.metadata().map(|m| m.len() >= 1).unwrap_or(false));
         validate_output(&png, "PNG").expect("PNG validates");
+        #[cfg(target_os = "macos")]
         assert!(!dir.join("mesh-blueprint-mesh.buffer").exists());
 
         let pdf = dir.join("output.pdf");

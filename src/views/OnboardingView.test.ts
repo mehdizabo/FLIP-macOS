@@ -70,6 +70,7 @@ describe("OnboardingView interactive tutorial", () => {
     expect(tutorialPrimaryAction(3, pending)).toBe("permissions");
     expect(tutorialPrimaryAction(3, partial)).toBe("permissions");
     expect(tutorialPrimaryAction(3, granted)).toBe("finish");
+    expect(tutorialPrimaryAction(3, granted, undefined, true)).toBe("permissions");
     // Clamps out-of-range indices before deciding
     expect(tutorialPrimaryAction(-1, granted)).toBe("next");
     expect(tutorialPrimaryAction(9, granted)).toBe("finish");

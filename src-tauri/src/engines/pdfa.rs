@@ -106,17 +106,34 @@ pub fn srgb_profile_for(ghostscript: &Path) -> Option<PathBuf> {
     }
 
     // Versioned layout: share/ghostscript/<version>/iccprofiles/srgb.icc, first match in sorted order.
-    let mut version_dirs: Vec<PathBuf> = fs::read_dir(&share)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
-    version_dirs.sort();
-    version_dirs
-        .into_iter()
-        .map(|dir| dir.join("iccprofiles").join("srgb.icc"))
-        .find(|candidate| candidate.is_file())
+    if let Ok(entries) = fs::read_dir(&share) {
+        let mut version_dirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        version_dirs.sort();
+        if let Some(found) = version_dirs
+            .into_iter()
+            .map(|dir| dir.join("iccprofiles").join("srgb.icc"))
+            .find(|candidate| candidate.is_file())
+        {
+            return Some(found);
+        }
+    }
+
+    // Debian / Ubuntu / Fedora packaged Ghostscript ICC profile layout under `<prefix>/share/color/icc/ghostscript/srgb.icc`.
+    let distro_icc = install_prefix
+        .join("share")
+        .join("color")
+        .join("icc")
+        .join("ghostscript")
+        .join("srgb.icc");
+    if distro_icc.is_file() {
+        return Some(distro_icc);
+    }
+
+    None
 }
 
 /// Convert `source` to PDF/A-2b at `out_pdf` (must not exist yet). Never leaves a partial `out_pdf`; every failure is an `EngineError`.
@@ -403,6 +420,366 @@ fn escape_postscript_string(text: &str) -> String {
     escaped
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintableOutcome {
+    pub annotations: usize,
+    pub changed: usize,
+    pub written: bool,
+}
+
+#[cfg(target_os = "linux")]
+pub fn ensure_printable_annotations(
+    source: &Path,
+    printable: &Path,
+) -> Result<PrintableOutcome, String> {
+    let mut doc = lopdf::Document::load(source).map_err(|e| {
+        let low = e.to_string().to_ascii_lowercase();
+        if low.contains("encrypt") || low.contains("decrypt") || low.contains("password") {
+            "The PDF is protected by a password.".to_string()
+        } else {
+            format!("Failed to open PDF: {e}")
+        }
+    })?;
+    if doc.is_encrypted() && doc.decrypt("").is_err() {
+        return Err("The PDF is protected by a password.".to_string());
+    }
+
+    let page_ids: Vec<lopdf::ObjectId> = doc.get_pages().into_values().collect();
+    let mut total_annots = 0usize;
+    let mut annot_ids_to_update: Vec<lopdf::ObjectId> = Vec::new();
+    let mut pages_with_inline_updates: Vec<lopdf::ObjectId> = Vec::new();
+
+    for page_id in page_ids {
+        let annots_obj = {
+            let Ok(page_dict) = doc.get_dictionary(page_id) else {
+                continue;
+            };
+            page_dict.get(b"Annots").ok().cloned()
+        };
+        let Some(annots_obj) = annots_obj else {
+            continue;
+        };
+
+        let items: Vec<lopdf::Object> = match annots_obj {
+            lopdf::Object::Array(arr) => arr,
+            lopdf::Object::Reference(arr_id) => match doc.get_object(arr_id) {
+                Ok(lopdf::Object::Array(arr)) => arr.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+
+        let mut has_inline_update = false;
+        for item in items {
+            match item {
+                lopdf::Object::Reference(annot_id) => {
+                    let Ok(annot_dict) = doc.get_dictionary(annot_id) else {
+                        continue;
+                    };
+                    total_annots += 1;
+                    let flags = annot_dict
+                        .get(b"F")
+                        .ok()
+                        .and_then(|o| o.as_i64().ok())
+                        .unwrap_or(0);
+                    if (flags & 0x04) == 0 {
+                        annot_ids_to_update.push(annot_id);
+                    }
+                }
+                lopdf::Object::Dictionary(dict) => {
+                    total_annots += 1;
+                    let flags = dict
+                        .get(b"F")
+                        .ok()
+                        .and_then(|o| o.as_i64().ok())
+                        .unwrap_or(0);
+                    if (flags & 0x04) == 0 {
+                        has_inline_update = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if has_inline_update {
+            pages_with_inline_updates.push(page_id);
+        }
+    }
+
+    let mut changed = annot_ids_to_update.len();
+    if changed == 0 && pages_with_inline_updates.is_empty() {
+        return Ok(PrintableOutcome {
+            annotations: total_annots,
+            changed: 0,
+            written: false,
+        });
+    }
+
+    if printable.symlink_metadata().is_ok() {
+        return Err(format!(
+            "Refusing to overwrite existing output PDF: {}",
+            printable.display()
+        ));
+    }
+
+    for annot_id in annot_ids_to_update {
+        if let Ok(lopdf::Object::Dictionary(dict)) = doc.get_object_mut(annot_id) {
+            let old_f = dict
+                .get(b"F")
+                .ok()
+                .and_then(|o| o.as_i64().ok())
+                .unwrap_or(0);
+            dict.set("F", lopdf::Object::Integer(old_f | 0x04));
+        }
+    }
+
+    for page_id in pages_with_inline_updates {
+        if let Ok(lopdf::Object::Dictionary(page_dict)) = doc.get_object_mut(page_id) {
+            if let Ok(lopdf::Object::Array(arr)) = page_dict.get_mut(b"Annots") {
+                for item in arr.iter_mut() {
+                    if let lopdf::Object::Dictionary(dict) = item {
+                        let old_f = dict
+                            .get(b"F")
+                            .ok()
+                            .and_then(|o| o.as_i64().ok())
+                            .unwrap_or(0);
+                        if (old_f & 0x04) == 0 {
+                            dict.set("F", lopdf::Object::Integer(old_f | 0x04));
+                            changed += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Err(err) = doc.save(printable) {
+        let _ = fs::remove_file(printable);
+        return Err(format!("Failed to write the PDF: {err}"));
+    }
+
+    Ok(PrintableOutcome {
+        annotations: total_annots,
+        changed,
+        written: true,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn extract_xmp_tag_or_attr(xmp: &str, name: &str) -> Option<String> {
+    let open = format!("<{name}");
+    let close = format!("</{name}");
+    if let Some(pos) = xmp.find(&open) {
+        if let Some(gt) = xmp[pos..].find('>') {
+            let body_start = pos + gt + 1;
+            if let Some(end) = xmp[body_start..].find(&close) {
+                let val = xmp[body_start..body_start + end].trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    let attr_eq = format!("{name}=");
+    let mut search = 0usize;
+    while let Some(rel) = xmp[search..].find(&attr_eq) {
+        let after = search + rel + attr_eq.len();
+        let rest = xmp[after..].trim_start();
+        if let Some(q) = rest.chars().next() {
+            if q == '"' || q == '\'' {
+                if let Some(end) = rest[1..].find(q) {
+                    let val = rest[1..1 + end].trim();
+                    if !val.is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
+            }
+        }
+        search = after;
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn find_pdftotext_binary() -> Option<PathBuf> {
+    for prefix in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        let p = Path::new(prefix).join("pdftotext");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    std::env::var("PATH").ok().and_then(|pv| {
+        std::env::split_paths(&pv)
+            .map(|d| d.join("pdftotext"))
+            .find(|p| p.is_file())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn count_non_whitespace_pdf_chars(doc: &lopdf::Document, pdf: &Path) -> u64 {
+    if let Some(pdftotext) = find_pdftotext_binary() {
+        let args = vec![pdf.to_string_lossy().into_owned(), "-".to_string()];
+        if let Ok((stdout, _)) = bridge::run_external_command(&pdftotext, &args, None, 120, None) {
+            return stdout.chars().filter(|c| !c.is_whitespace()).count() as u64;
+        }
+    }
+    let nums: Vec<u32> = doc.get_pages().keys().copied().collect();
+    doc.extract_text(&nums)
+        .map(|s| s.chars().filter(|c| !c.is_whitespace()).count() as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+pub fn inspect_pdf(pdf: &Path) -> Result<PdfInspection, String> {
+    if !pdf.is_file() {
+        return Err(format!("Failed to open PDF: {}", pdf.display()));
+    }
+    let mut doc = match lopdf::Document::load(pdf) {
+        Ok(d) => d,
+        Err(err) => {
+            let low = err.to_string().to_ascii_lowercase();
+            if low.contains("encrypt") || low.contains("decrypt") || low.contains("password") {
+                return Ok(PdfInspection {
+                    pages: 0,
+                    characters: 0,
+                    locked: true,
+                    signals: PdfaSignals {
+                        part: None,
+                        conformance: None,
+                        has_output_intent: false,
+                    },
+                    exposed_metadata: Vec::new(),
+                    has_piece_info: false,
+                });
+            }
+            return Err(format!("Failed to open PDF: {err}"));
+        }
+    };
+
+    if doc.is_encrypted() && doc.decrypt("").is_err() {
+        return Ok(PdfInspection {
+            pages: 0,
+            characters: 0,
+            locked: true,
+            signals: PdfaSignals {
+                part: None,
+                conformance: None,
+                has_output_intent: false,
+            },
+            exposed_metadata: Vec::new(),
+            has_piece_info: false,
+        });
+    }
+
+    let pages = u32::try_from(doc.get_pages().len())
+        .map_err(|_| "the page count is out of range".to_string())?;
+    let characters = count_non_whitespace_pdf_chars(&doc, pdf);
+
+    let mut has_output_intent = false;
+    let mut part: Option<u8> = None;
+    let mut conformance: Option<char> = None;
+
+    if let Ok(catalog) = doc.catalog() {
+        if let Ok(intents_obj) = catalog.get(b"OutputIntents") {
+            let resolved = match intents_obj {
+                lopdf::Object::Reference(id) => doc.get_object(*id).ok(),
+                other => Some(other),
+            };
+            if let Some(lopdf::Object::Array(arr)) = resolved {
+                has_output_intent = !arr.is_empty();
+            }
+        }
+
+        if let Ok(meta_obj) = catalog.get(b"Metadata") {
+            let resolved = match meta_obj {
+                lopdf::Object::Reference(id) => doc.get_object(*id).ok(),
+                other => Some(other),
+            };
+            if let Some(lopdf::Object::Stream(stream)) = resolved {
+                let bytes = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                let xmp = String::from_utf8_lossy(&bytes);
+                part = extract_xmp_tag_or_attr(&xmp, "pdfaid:part")
+                    .and_then(|s| s.parse::<u8>().ok());
+                conformance = extract_xmp_tag_or_attr(&xmp, "pdfaid:conformance").and_then(|s| {
+                    let mut chars = s.chars();
+                    match (chars.next(), chars.next()) {
+                        (Some(ch), None) if ch.is_ascii_alphabetic() => {
+                            Some(ch.to_ascii_uppercase())
+                        }
+                        _ => None,
+                    }
+                });
+            }
+        }
+    }
+
+    let exposed_metadata = exposed_docinfo_metadata(&doc);
+    let has_piece_info = pdf_has_piece_info(&doc);
+
+    Ok(PdfInspection {
+        pages,
+        characters,
+        locked: false,
+        signals: PdfaSignals {
+            part,
+            conformance,
+            has_output_intent,
+        },
+        exposed_metadata,
+        has_piece_info,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn lopdf_string_text(object: &lopdf::Object) -> Option<String> {
+    match object {
+        lopdf::Object::String(bytes, _) => Some(String::from_utf8_lossy(bytes).into_owned()),
+        lopdf::Object::Reference(_) => None,
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn exposed_docinfo_metadata(doc: &lopdf::Document) -> Vec<String> {
+    let Ok(Some(info_ref)) = doc.trailer.get(b"Info").map(|o| match o {
+        lopdf::Object::Reference(id) => Some(*id),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    let Ok(lopdf::Object::Dictionary(info)) = doc.get_object(info_ref) else {
+        return Vec::new();
+    };
+    let mut exposed = Vec::new();
+    for field in FORBIDDEN_METADATA_FIELDS {
+        if let Ok(obj) = info.get(field.as_bytes()) {
+            if lopdf_string_text(obj).is_some_and(|t| !t.trim().is_empty()) {
+                exposed.push(field.to_string());
+            }
+        }
+    }
+    exposed
+}
+
+#[cfg(target_os = "linux")]
+fn pdf_has_piece_info(doc: &lopdf::Document) -> bool {
+    if let Ok(catalog) = doc.catalog() {
+        if catalog.get(b"PieceInfo").is_ok() {
+            return true;
+        }
+    }
+    for page_id in doc.get_pages().values() {
+        if let Ok(page) = doc.get_object(*page_id).and_then(lopdf::Object::as_dict) {
+            if page.get(b"PieceInfo").is_ok() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+
 /// Runs `pdf-printable`. `Ok(true)`: `printable` was written and is the better Ghostscript input.
 /// `Ok(false)`: nothing changed or the step failed, so the original is used (only a cancel is an error).
 fn mark_annotations_printable(
@@ -411,6 +788,17 @@ fn mark_annotations_printable(
     printable: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<bool, EngineError> {
+    #[cfg(target_os = "linux")]
+    if bridge_exe.as_os_str().is_empty() || !bridge_exe.is_file() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(EngineError::Cancelled);
+        }
+        return match ensure_printable_annotations(source, printable) {
+            Ok(outcome) => Ok(outcome.written && printable.is_file()),
+            Err(_) => Ok(false),
+        };
+    }
+
     let args = vec![
         "pdf-printable".to_string(),
         source.to_string_lossy().into_owned(),
@@ -438,6 +826,14 @@ fn inspect(
     pdf: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> Result<PdfInspection, InspectFailure> {
+    #[cfg(target_os = "linux")]
+    if bridge_exe.as_os_str().is_empty() || !bridge_exe.is_file() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(InspectFailure::Cancelled);
+        }
+        return inspect_pdf(pdf).map_err(InspectFailure::Failed);
+    }
+
     let args = vec![
         "pdfa-inspect".to_string(),
         pdf.to_string_lossy().into_owned(),
@@ -1483,6 +1879,17 @@ esac
             "{found:?}"
         );
         assert_eq!(srgb_profile_for(&gs), Some(found), "deterministic");
+    }
+
+    #[test]
+    fn srgb_profile_is_found_in_linux_distro_color_icc_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let gs = install_tree(dir.path(), Some("share/color/icc/ghostscript/srgb.icc"));
+        let found = srgb_profile_for(&gs).expect("distro color icc layout");
+        assert!(
+            found.ends_with("share/color/icc/ghostscript/srgb.icc"),
+            "{found:?}"
+        );
     }
 
     #[test]

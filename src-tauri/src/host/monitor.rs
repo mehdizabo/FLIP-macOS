@@ -1,5 +1,6 @@
 use crate::core::input_gate::{clamp_wheel_placement, ScreenRect};
 use crate::core::logging::log_event;
+#[cfg(not(target_os = "linux"))]
 use crate::engines::bridge;
 use crate::host::{
     hide_wheel, inspect_paths_with_prefs, present_wheel_at, query_finder_context_or_fallback,
@@ -7,10 +8,14 @@ use crate::host::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+#[cfg(not(target_os = "linux"))]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(not(target_os = "linux"))]
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
-use std::sync::{mpsc, Arc};
+#[cfg(not(target_os = "linux"))]
+use std::sync::mpsc;
+use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
@@ -95,7 +100,7 @@ fn resync_monitor_wheel_state(state: &HostState) {
     state.send_monitor_command(json!({ "cmd": "wheel_state", "open": cur_open }));
 }
 
-fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
+pub(crate) fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return;
     };
@@ -105,6 +110,13 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
 
     match ev {
         "ready" => {
+            // Record the Linux monitor backend (if any) so
+            // `get_permissions_status` can report it honestly.
+            if let Some(backend) = val.get("backend").and_then(|v| v.as_str()) {
+                if let Ok(mut guard) = state.monitor_backend.lock() {
+                    *guard = Some(backend.to_string());
+                }
+            }
             log_event("monitor.ready", Some(val));
             state.sync_monitor_config();
         }
@@ -401,7 +413,11 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
             let app_h = app.clone();
             let state_arc = Arc::clone(state);
             std::thread::spawn(move || {
-                let inspect = match bridge::clipboard_inspect() {
+                #[cfg(target_os = "linux")]
+                let inspect_result = crate::engines::bridge_linux::clipboard_inspect();
+                #[cfg(not(target_os = "linux"))]
+                let inspect_result = bridge::clipboard_inspect();
+                let inspect = match inspect_result {
                     Ok(inspect) if inspect.available && !inspect.extension.is_empty() => inspect,
                     _ => {
                         log_event("clipboard.hotkey.empty", None);
@@ -418,7 +434,11 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
                     .map(|d| d.as_millis())
                     .unwrap_or(0);
                 let dest = dir.join(format!("clipboard-{stamp}.{}", inspect.extension));
-                if let Err(err) = bridge::clipboard_save(&dest) {
+                #[cfg(target_os = "linux")]
+                let save_result = crate::engines::bridge_linux::clipboard_save(&dest);
+                #[cfg(not(target_os = "linux"))]
+                let save_result = bridge::clipboard_save(&dest);
+                if let Err(err) = save_result {
                     log_event(
                         "clipboard.hotkey.save_failed",
                         Some(json!({ "error": err.to_string() })),
@@ -529,7 +549,14 @@ fn handle_monitor_event(app: &AppHandle, state: &Arc<HostState>, raw: &str) {
 }
 
 pub fn start_monitor_supervisor(app: AppHandle, state: Arc<HostState>) {
-    std::thread::spawn(move || {
+    #[cfg(target_os = "linux")]
+    {
+        crate::host::monitor_linux::start_linux_monitor(app, state);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::thread::spawn(move || {
         let mut backoff_ms = 500u64;
         while !state.shutting_down.load(Ordering::Relaxed) {
             let bin = match bridge::resolve_bridge_binary() {
@@ -626,7 +653,8 @@ pub fn start_monitor_supervisor(app: AppHandle, state: Arc<HostState>) {
                 backoff_ms = (backoff_ms * 2).min(5000);
             }
         }
-    });
+        });
+    }
 }
 
 #[cfg(test)]

@@ -35,9 +35,51 @@ pub const SUPPORTED_IMAGE_EXTS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// Blender executable the mesh pipeline bakes with (see `pipeline.py`).
 const BLENDER_EXECUTABLE: &str = "/Applications/Blender.app/Contents/MacOS/Blender";
 
+/// Resolve the Blender executable for this platform (same pattern as Hero Studio):
+/// macOS uses the app bundle path; Linux checks `BLENDER_EXECUTABLE` env →
+/// `/usr/bin/blender` → `/usr/local/bin/blender` → `PATH` lookup, falling back to
+/// the bundle path so status reporting stays meaningful when Blender is absent.
+fn resolve_blender_executable() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(BLENDER_EXECUTABLE)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(override_path) = std::env::var("BLENDER_EXECUTABLE") {
+            let trimmed = override_path.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        for candidate in ["/usr/bin/blender", "/usr/local/bin/blender"] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return path;
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("blender");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from(BLENDER_EXECUTABLE)
+    }
+}
+
 /// External command line tools the setup scripts and the launcher need, in the
 /// order they are reported. Only these names can ever appear in `missingTools`.
+/// `swiftc` is macOS-only (the SwiftUI interface); Linux has no Swift compiler.
+#[cfg(target_os = "macos")]
 pub const REQUIRED_TOOLS: [&str; 4] = ["uv", "swiftc", "cargo", "git"];
+#[cfg(not(target_os = "macos"))]
+pub const REQUIRED_TOOLS: [&str; 3] = ["uv", "cargo", "git"];
 
 /// Maximum number of characters kept from an installer log in an error.
 const DIAGNOSTIC_CHARS: usize = 4000;
@@ -254,7 +296,7 @@ fn collect_status(root: &Path, installing: Option<MeshStudioComponent>) -> MeshS
         multiview: component_ready(root, MeshStudioComponent::Multiview),
         upscale: component_ready(root, MeshStudioComponent::Upscale),
         trellis: component_ready(root, MeshStudioComponent::Trellis),
-        blender: is_executable_file(Path::new(BLENDER_EXECUTABLE)),
+        blender: is_executable_file(&resolve_blender_executable()),
         missing_tools: missing_tools(gui_search_path().as_deref()),
         installing,
     }
@@ -542,10 +584,14 @@ fn open_images_args(images: &[PathBuf]) -> Vec<OsString> {
 /// Builds the launcher invocation. Arguments are separate argv entries and the
 /// launcher forwards them unchanged (`exec "$BIN" "$@"`), so nothing is ever
 /// interpolated into a shell string.
+///
+/// macOS keeps the `Mesh Studio.command` bash launcher. Linux has no such
+/// script, so the Python package entry point is invoked directly:
+/// `python3 -m mesh_studio` (with `--open-images <paths>` at the end when a
+/// selection was forwarded).
 fn launch_command(root: &Path, images: &[PathBuf]) -> Command {
-    let mut command = Command::new("/bin/bash");
+    let mut command = launch_program(root);
     command
-        .arg("Mesh Studio.command")
         .args(open_images_args(images))
         .current_dir(root)
         .stdin(Stdio::null())
@@ -555,10 +601,29 @@ fn launch_command(root: &Path, images: &[PathBuf]) -> Command {
     command
 }
 
-/// Starts `Mesh Studio.command` from the runtime root and returns at once.
+#[cfg(target_os = "macos")]
+fn launch_program(root: &Path) -> Command {
+    let mut command = Command::new("/bin/bash");
+    command.arg("Mesh Studio.command").current_dir(root);
+    command
+}
+
+#[cfg(not(target_os = "macos"))]
+fn launch_program(root: &Path) -> Command {
+    let mut command = Command::new("python3");
+    command.arg("-m").arg("mesh_studio").current_dir(root);
+    command
+}
+
+/// Starts Mesh Studio from the runtime root and returns at once.
 fn launch_mesh_studio(root: &Path, images: &[PathBuf]) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
     if !root.join("Mesh Studio.command").is_file() {
         return Err("Mesh Studio launcher is missing from the runtime".to_string());
+    }
+    #[cfg(not(target_os = "macos"))]
+    if !root.join("mesh_studio").join("__main__.py").is_file() {
+        return Err("Mesh Studio launcher is missing from the runtime directory".to_string());
     }
 
     let mut child = launch_command(root, images)
@@ -844,10 +909,13 @@ mod tests {
         write_executable(&dir.path().join("not-a-tool"));
 
         let path = OsString::from(dir.path());
+        #[cfg(target_os = "macos")]
         assert_eq!(
             missing_tools(Some(path.as_os_str())),
             ["swiftc", "cargo", "git"]
         );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(missing_tools(Some(path.as_os_str())), ["cargo", "git"]);
         assert_eq!(missing_tools(None), REQUIRED_TOOLS);
     }
 
@@ -1019,10 +1087,22 @@ mod tests {
         ];
         let command = launch_command(root.path(), &images);
         let args: Vec<&OsStr> = command.get_args().collect();
+        #[cfg(target_os = "macos")]
         assert_eq!(
             args,
             [
                 OsStr::new("Mesh Studio.command"),
+                OsStr::new("--open-images"),
+                OsStr::new("/tmp/photo one.png"),
+                OsStr::new("/tmp/photo-two.jpg"),
+            ]
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            args,
+            [
+                OsStr::new("-m"),
+                OsStr::new("mesh_studio"),
                 OsStr::new("--open-images"),
                 OsStr::new("/tmp/photo one.png"),
                 OsStr::new("/tmp/photo-two.jpg"),
@@ -1035,7 +1115,10 @@ mod tests {
         let root = tempdir().unwrap();
         let command = launch_command(root.path(), &[]);
         let args: Vec<&OsStr> = command.get_args().collect();
+        #[cfg(target_os = "macos")]
         assert_eq!(args, [OsStr::new("Mesh Studio.command")]);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(args, [OsStr::new("-m"), OsStr::new("mesh_studio")]);
     }
 
     #[test]

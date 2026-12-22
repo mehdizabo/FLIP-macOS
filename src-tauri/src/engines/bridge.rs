@@ -8,6 +8,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
+#[cfg(target_os = "linux")]
+use super::bridge_linux;
+
 #[derive(Debug, Error)]
 pub enum BridgeError {
     #[error("Native bridge binary flip-macos-bridge not found")]
@@ -30,6 +33,11 @@ pub struct PermissionsStatus {
     pub accessibility: bool,
     pub automation_finder: String,
     pub input_monitoring: bool,
+    /// Linux input-monitor backend (`"x11-xinput2"` / `"wayland-fallback"`),
+    /// when the host reports one. `None` on macOS and until the Linux monitor
+    /// has reported its backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -387,6 +395,10 @@ pub fn run_bridge_json(
 }
 
 pub fn permissions(prompt_ax: bool, open_ax: bool, open_automation: bool) -> Result<PermissionsStatus, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::permissions(prompt_ax, open_ax, open_automation);
+    #[cfg(target_os = "macos")]
+    {
     let mut args = vec!["permissions".to_string()];
     if prompt_ax {
         args.push("--prompt-ax".to_string());
@@ -399,14 +411,26 @@ pub fn permissions(prompt_ax: bool, open_ax: bool, open_automation: bool) -> Res
     }
     let val = run_bridge_json(&args, 15, None)?;
     serde_json::from_value(val).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
+
+    }
 }
 
 pub fn finder_context() -> Result<FinderContext, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::finder_context();
+    #[cfg(target_os = "macos")]
+    {
     let val = run_bridge_json(&["finder-context".to_string()], 10, None)?;
     serde_json::from_value(val).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
+
+    }
 }
 
 pub fn finder_reveal(paths: &[&Path], rename: bool) -> Result<RevealResult, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::finder_reveal(paths, rename);
+    #[cfg(target_os = "macos")]
+    {
     let mut args = vec!["finder-reveal".to_string()];
     if rename {
         args.push("--rename".to_string());
@@ -416,6 +440,8 @@ pub fn finder_reveal(paths: &[&Path], rename: bool) -> Result<RevealResult, Brid
     }
     let val = run_bridge_json(&args, 10, None)?;
     serde_json::from_value(val).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
+
+    }
 }
 
 /// A native open/save panel run by the bridge; `cancelled` is true when the user closed it.
@@ -435,6 +461,10 @@ pub fn pick_file(
     title: Option<&str>,
     default_name: Option<&str>,
 ) -> Result<PickFileResult, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::pick_file(mode, title, default_name);
+    #[cfg(target_os = "macos")]
+    {
     let mut args = vec!["pick-file".to_string(), mode.to_string()];
     if let Some(title) = title {
         args.push("--title".to_string());
@@ -446,22 +476,60 @@ pub fn pick_file(
     }
     let value = run_bridge_json(&args, 600, None)?;
     serde_json::from_value(value).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
+
+    }
+}
+
+
+/// Shows a Hero Studio panel (`subcommand` = "character" | "output") and returns the chosen path.
+pub fn pick_hero(subcommand: &str) -> Result<PickFileResult, BridgeError> {
+    #[cfg(target_os = "linux")]
+    {
+        bridge_linux::pick_hero(subcommand)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let args = vec!["pick-hero".to_string(), subcommand.to_string()];
+        let value = run_bridge_json(&args, 600, None)?;
+        serde_json::from_value(value).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = subcommand;
+        Err(BridgeError::BridgeNotFound)
+    }
 }
 
 pub fn clipboard_inspect() -> Result<ClipboardInspect, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::clipboard_inspect();
+    #[cfg(target_os = "macos")]
+    {
     let val = run_bridge_json(&["clipboard-inspect".to_string()], 10, None)?;
     serde_json::from_value(val).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
+
+    }
 }
 
 pub fn clipboard_save(output_path: &Path) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::clipboard_save(output_path);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "clipboard-save".to_string(),
         output_path.to_string_lossy().into_owned(),
     ];
     run_bridge_json(&args, 15, None)
+
+    }
 }
 
 pub fn thumbnail(path: &Path, size: u32) -> Result<ThumbnailResult, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::thumbnail(path, size);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "thumbnail".to_string(),
         path.to_string_lossy().into_owned(),
@@ -469,9 +537,15 @@ pub fn thumbnail(path: &Path, size: u32) -> Result<ThumbnailResult, BridgeError>
     ];
     let val = run_bridge_json(&args, 15, None)?;
     serde_json::from_value(val).map_err(|e| BridgeError::InvalidOutput(e.to_string()))
+
+    }
 }
 
 pub fn audio_peaks(path: &Path, buckets: u32) -> Result<AudioPeaksResult, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::audio_peaks(path, buckets);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "audio-peaks".to_string(),
         path.to_string_lossy().into_owned(),
@@ -479,6 +553,8 @@ pub fn audio_peaks(path: &Path, buckets: u32) -> Result<AudioPeaksResult, Bridge
     ];
     let val = run_bridge_json(&args, 15, None)?;
     parse_audio_peaks(&val)
+
+    }
 }
 
 pub fn ocr(
@@ -486,18 +562,30 @@ pub fn ocr(
     out_txt_path: Option<&Path>,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::ocr(image_path, out_txt_path, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let mut args = vec!["ocr".to_string(), image_path.to_string_lossy().into_owned()];
     if let Some(out) = out_txt_path {
         args.push(out.to_string_lossy().into_owned());
     }
     // Cold first-run E5/Vision initialization on macOS can take ~28s; subsequent calls take <0.4s.
     run_bridge_json(&args, 90, cancel)
+
+    }
 }
 
 pub fn ocr_boxes(image: &Path, cancel: Option<&Arc<AtomicBool>>) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::ocr_boxes(image, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec!["ocr-boxes".to_string(), image.to_string_lossy().into_owned()];
     // Same cold-start allowance as `ocr`: the first Vision initialisation can take ~30s.
     run_bridge_json(&args, 90, cancel)
+
+    }
 }
 
 pub fn convert_image(
@@ -509,6 +597,10 @@ pub fn convert_image(
     strip_gps: bool,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::convert_image(input, format, output, quality_01, preserve_exif, strip_gps, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "convert-image".to_string(),
         input.to_string_lossy().into_owned(),
@@ -519,6 +611,8 @@ pub fn convert_image(
         if strip_gps { "true" } else { "false" }.to_string(),
     ];
     run_bridge_json(&args, 60, cancel)
+
+    }
 }
 
 pub fn remove_bg(
@@ -526,12 +620,18 @@ pub fn remove_bg(
     output_png: &Path,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::remove_bg(input, output_png, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "remove-bg".to_string(),
         input.to_string_lossy().into_owned(),
         output_png.to_string_lossy().into_owned(),
     ];
     run_bridge_json(&args, 60, cancel)
+
+    }
 }
 
 pub fn optimize_pdf(
@@ -539,12 +639,18 @@ pub fn optimize_pdf(
     output_pdf: &Path,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::optimize_pdf(input, output_pdf, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "optimize-pdf".to_string(),
         input.to_string_lossy().into_owned(),
         output_pdf.to_string_lossy().into_owned(),
     ];
     run_bridge_json(&args, 120, cancel)
+
+    }
 }
 
 pub fn strip_pdf_metadata(
@@ -552,12 +658,18 @@ pub fn strip_pdf_metadata(
     output_pdf: &Path,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::strip_pdf_metadata(input, output_pdf, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "strip-metadata".to_string(),
         input.to_string_lossy().into_owned(),
         output_pdf.to_string_lossy().into_owned(),
     ];
     run_bridge_json(&args, 120, cancel)
+
+    }
 }
 
 /// Draws an audio file's waveform into a transparent PNG (the wheel's "waveform" quick tool).
@@ -568,6 +680,10 @@ pub fn waveform_png(
     height: u32,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::waveform_png(input, output_png, width, height, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "waveform-png".to_string(),
         input.to_string_lossy().into_owned(),
@@ -578,15 +694,23 @@ pub fn waveform_png(
         height.to_string(),
     ];
     run_bridge_json(&args, 120, cancel)
+
+    }
 }
 
 pub fn create_iwork(kind: &str, output: &Path) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::create_iwork(kind, output);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "create-iwork".to_string(),
         kind.to_string(),
         output.to_string_lossy().into_owned(),
     ];
     run_bridge_json(&args, 30, None)
+
+    }
 }
 
 pub fn convert_pdf_render(
@@ -596,6 +720,10 @@ pub fn convert_pdf_render(
     dpi: u16,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Vec<PathBuf>, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::convert_pdf_render(pdf, out_dir, format, dpi, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "convert-pdf".to_string(),
         "render".to_string(),
@@ -613,6 +741,8 @@ pub fn convert_pdf_render(
         .iter()
         .filter_map(|v| v.as_str().map(PathBuf::from))
         .collect())
+
+    }
 }
 
 pub fn convert_pdf_extract_text(
@@ -620,6 +750,10 @@ pub fn convert_pdf_extract_text(
     out_txt: &Path,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::convert_pdf_extract_text(pdf, out_txt, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "convert-pdf".to_string(),
         "extract-text".to_string(),
@@ -627,6 +761,8 @@ pub fn convert_pdf_extract_text(
         out_txt.to_string_lossy().into_owned(),
     ];
     run_bridge_json(&args, 120, cancel)
+
+    }
 }
 
 pub fn convert_pdf_from_images(
@@ -634,6 +770,10 @@ pub fn convert_pdf_from_images(
     images: &[PathBuf],
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::convert_pdf_from_images(out_pdf, images, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let mut args = vec![
         "convert-pdf".to_string(),
         "from-images".to_string(),
@@ -643,6 +783,8 @@ pub fn convert_pdf_from_images(
         args.push(img.to_string_lossy().into_owned());
     }
     run_bridge_json(&args, 90, cancel)
+
+    }
 }
 
 pub fn convert_pdf_merge(
@@ -652,10 +794,17 @@ pub fn convert_pdf_merge(
     orientation: Option<&str>,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::convert_pdf_merge(out_pdf, pdfs, page_size, orientation, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = build_convert_pdf_merge_args(out_pdf, pdfs, page_size, orientation);
     run_bridge_json(&args, 90, cancel)
+
+    }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn build_convert_pdf_merge_args(
     out_pdf: &Path,
     pdfs: &[PathBuf],
@@ -688,6 +837,10 @@ pub fn convert_doc(
     page_size: &str,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::convert_doc(input, format, output, page_size, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "convert-doc".to_string(),
         input.to_string_lossy().into_owned(),
@@ -697,6 +850,8 @@ pub fn convert_doc(
         page_size.to_string(),
     ];
     run_bridge_json(&args, 120, cancel)
+
+    }
 }
 
 pub fn convert_av(
@@ -705,6 +860,10 @@ pub fn convert_av(
     output: &Path,
     cancel: Option<&Arc<AtomicBool>>,
 ) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::convert_av(input, format, output, cancel);
+    #[cfg(target_os = "macos")]
+    {
     let args = vec![
         "convert-av".to_string(),
         input.to_string_lossy().into_owned(),
@@ -712,6 +871,8 @@ pub fn convert_av(
         output.to_string_lossy().into_owned(),
     ];
     run_bridge_json(&args, 300, cancel)
+
+    }
 }
 
 pub fn feedback(kind: &str, wav_path: Option<&Path>) -> Result<(), BridgeError> {
@@ -723,6 +884,10 @@ pub fn feedback_with_intensity(
     wav_path: Option<&Path>,
     intensity: Option<&str>,
 ) -> Result<(), BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::feedback_with_intensity(kind, wav_path, intensity);
+    #[cfg(target_os = "macos")]
+    {
     let mut args = vec!["feedback".to_string(), kind.to_string()];
     if let Some(w) = wav_path {
         args.push(w.to_string_lossy().into_owned());
@@ -733,9 +898,15 @@ pub fn feedback_with_intensity(
     }
     let _ = run_bridge_json(&args, 5, None)?;
     Ok(())
+
+    }
 }
 
 pub fn notify(title: &str, body: &str, reveal_path: Option<&Path>) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::notify(title, body, reveal_path);
+    #[cfg(target_os = "macos")]
+    {
     let mut args = vec![
         "notify".to_string(),
         title.to_string(),
@@ -745,17 +916,29 @@ pub fn notify(title: &str, body: &str, reveal_path: Option<&Path>) -> Result<Val
         args.push(path.to_string_lossy().into_owned());
     }
     run_bridge_json(&args, 8, None)
+
+    }
 }
 
 /// Moves files to the user's Trash. Returns the JSON payload with `trashed` paths.
 pub fn trash_paths(paths: &[String]) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::trash_paths(paths);
+    #[cfg(target_os = "macos")]
+    {
     let mut args = vec!["trash".to_string()];
     args.extend(paths.iter().cloned());
     run_bridge_json(&args, 15, None)
+
+    }
 }
 
 /// Restores files from the Trash. `items` must be JSON objects with `trashed`/`original` keys.
 pub fn restore_from_trash(items: &serde_json::Value) -> Result<Value, BridgeError> {
+    #[cfg(target_os = "linux")]
+    return bridge_linux::restore_from_trash(items);
+    #[cfg(target_os = "macos")]
+    {
     let payload = items.to_string();
     run_bridge_json(
         &[
@@ -765,6 +948,8 @@ pub fn restore_from_trash(items: &serde_json::Value) -> Result<Value, BridgeErro
         15,
         None,
     )
+
+    }
 }
 
 #[cfg(test)]

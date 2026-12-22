@@ -26,8 +26,10 @@ import type {
   NewFileKindsResponse,
   PermissionRequestKind,
   PermissionsStatus,
+  HyprlandSetupStatus,
   QuickActionsStatus,
   RecentConversion,
+  RuntimePlatform,
   SettingsNavigatePayload,
   ThumbnailResult,
   UpdateCheckResult,
@@ -50,6 +52,79 @@ export function isTauriRuntime(): boolean {
   } catch {
     return false;
   }
+}
+
+export function detectRuntimePlatform(
+  status?: Pick<EngineStatus, "platform"> | null,
+): RuntimePlatform {
+  if (status?.platform === "linux" || status?.platform === "macos") {
+    return status.platform;
+  }
+  if (typeof navigator !== "undefined") {
+    const ua = `${navigator.userAgent ?? ""} ${navigator.platform ?? ""}`;
+    if (/\bLinux\b/i.test(ua)) {
+      return "linux";
+    }
+    // Tauri's Linux WebView (WebKitGTK) may report an empty or generic platform
+    // string; the UA still carries the engine/app hints AppWebKitGTK/Tauri, so
+    // treat those spellings as Linux too. "macos" stays the default outside
+    // Tauri (existing tests/preview rely on it) — no plugin-os dependency is
+    // added (package.json only ships @tauri-apps/api).
+    if (/\b(WebKitGTK|Tauri)\b/i.test(ua)) {
+      return "linux";
+    }
+  }
+  return "macos";
+}
+
+/**
+ * Async platform detection via the `app_platform` Tauri command (registered in `lib.rs`,
+ * implemented in `host/commands.rs`). Falls back to UA/engine detection outside Tauri.
+ * The resolved value is cached so repeated callers stay synchronous-cheap after first call.
+ */
+let cachedAppPlatform: RuntimePlatform | null = null;
+
+export async function appPlatform(): Promise<RuntimePlatform> {
+  if (cachedAppPlatform) return cachedAppPlatform;
+  if (isTauriRuntime()) {
+    try {
+      const raw = await invoke<string>("app_platform");
+      if (raw === "linux" || raw === "macos") {
+        cachedAppPlatform = raw;
+        applyRuntimePlatformAttribute(raw);
+        return raw;
+      }
+    } catch {
+      // fall through to heuristic detection
+    }
+  }
+  cachedAppPlatform = detectRuntimePlatform();
+  applyRuntimePlatformAttribute(cachedAppPlatform);
+  return cachedAppPlatform;
+}
+
+export function applyRuntimePlatformAttribute(
+  platform?: RuntimePlatform,
+): RuntimePlatform {
+  // Synchronous UA detect first: on a real Linux WebView this is "linux" from
+  // the first paint, so the Linux-solid CSS applies without waiting for the
+  // async getEngineStatus()/app_platform round-trip. Once an attribute is set,
+  // a later heuristic "macos" must never downgrade a confirmed "linux" (one
+  // render can only learn more, never less); an explicit argument, however,
+  // is authoritative — engine status is the ground truth (see callers in
+  // Views' refreshPerms, which pass detectRuntimePlatform(engines)).
+  const detected = detectRuntimePlatform();
+  const current =
+    typeof document !== "undefined" && document.documentElement
+      ? document.documentElement.dataset.platform
+      : undefined;
+  const resolved =
+    platform ??
+    (current === "linux" || detected === "linux" ? "linux" : detected);
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.dataset.platform = resolved;
+  }
+  return resolved;
 }
 
 export function escapeHtml(raw: string): string {
@@ -1337,7 +1412,10 @@ export async function savePreferences(prefs: AppPreferences): Promise<AppPrefere
 
 export async function getEngineStatus(): Promise<EngineStatus> {
   if (!isTauriRuntime()) {
+    const platform: RuntimePlatform = "macos";
+    applyRuntimePlatformAttribute(platform);
     return {
+      platform,
       ffmpeg: "/opt/homebrew/bin/ffmpeg",
       ffprobe: "/opt/homebrew/bin/ffprobe",
       pandoc: null,
@@ -1357,6 +1435,11 @@ export async function getEngineStatus(): Promise<EngineStatus> {
     };
   }
   const raw = await invoke<Partial<EngineStatus> & { tools?: DetectedTools }>("get_engine_status");
+  const platform: RuntimePlatform =
+    raw.platform === "linux" || raw.platform === "macos"
+      ? raw.platform
+      : detectRuntimePlatform();
+  applyRuntimePlatformAttribute(platform);
   const base: DetectedTools = raw.tools
     ? {
         ...raw.tools,
@@ -1378,6 +1461,7 @@ export async function getEngineStatus(): Promise<EngineStatus> {
       };
   return {
     ...base,
+    platform,
     nativeFrameworks: raw.nativeFrameworks ?? {
       imageIO: true,
       pdfKit: true,
@@ -1469,6 +1553,31 @@ export async function undoLastConversion(): Promise<UndoLastPayload> {
     return { undone: false, movedToTrash: 0, restoredOriginals: 0, message: "No files from the last conversion to undo." };
   }
   return invoke<UndoLastPayload>("undo_last_conversion");
+}
+
+const NO_HYPRLAND_SETUP: HyprlandSetupStatus = {
+  available: false,
+  installed: false,
+  ownShortcut: false,
+  shortcutTakenBy: null,
+  dragKeyUnsupported: false,
+  configPath: null,
+  backupPath: null,
+};
+
+export async function getHyprlandSetup(): Promise<HyprlandSetupStatus> {
+  if (!isTauriRuntime()) return { ...NO_HYPRLAND_SETUP };
+  return (await invoke<HyprlandSetupStatus | null>("get_hyprland_setup")) ?? { ...NO_HYPRLAND_SETUP };
+}
+
+export async function installHyprlandSetup(): Promise<HyprlandSetupStatus> {
+  if (!isTauriRuntime()) return { ...NO_HYPRLAND_SETUP };
+  return invoke<HyprlandSetupStatus>("install_hyprland_setup");
+}
+
+export async function uninstallHyprlandSetup(): Promise<HyprlandSetupStatus> {
+  if (!isTauriRuntime()) return { ...NO_HYPRLAND_SETUP };
+  return invoke<HyprlandSetupStatus>("uninstall_hyprland_setup");
 }
 
 export async function getQuickActionsStatus(): Promise<QuickActionsStatus> {

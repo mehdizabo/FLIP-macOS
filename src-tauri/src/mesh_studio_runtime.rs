@@ -157,6 +157,42 @@ fn gui_path() -> String {
 /// wins over the system one, while `/usr/bin` stays available for the `swiftc`
 /// shim installed by the Xcode command line tools. Entries are deduplicated.
 fn gui_path_for_home(home: Option<&Path>) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        linux_gui_search_path(home)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        macos_gui_search_path(home)
+    }
+}
+
+/// Linux GUI PATH for child processes: user bins first (`uv`, cargo, mise shims),
+/// then the system directories. No Homebrew/Xcode entries.
+#[cfg(target_os = "linux")]
+fn linux_gui_search_path(home: Option<&Path>) -> String {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    if let Some(home) = home {
+        entries.push(home.join(".local/bin"));
+        entries.push(home.join(".cargo/bin"));
+        entries.push(home.join(".local/share/mise/shims"));
+    }
+    for system in ["/usr/local/bin", "/usr/bin", "/bin"] {
+        entries.push(PathBuf::from(system));
+    }
+
+    let mut unique: Vec<String> = Vec::new();
+    for entry in entries {
+        let text = entry.to_string_lossy().into_owned();
+        if !text.is_empty() && !unique.contains(&text) {
+            unique.push(text);
+        }
+    }
+    unique.join(":")
+}
+
+#[cfg(not(target_os = "linux"))]
+fn macos_gui_search_path(home: Option<&Path>) -> String {
     let mut entries: Vec<PathBuf> = vec![
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/opt/homebrew/sbin"),
@@ -753,23 +789,37 @@ mod tests {
         let path = gui_path_for_home(Some(home));
         let entries: Vec<&str> = path.split(':').collect();
 
-        assert_eq!(entries.first().copied(), Some("/opt/homebrew/bin"));
-        let cargo = entries
-            .iter()
-            .position(|entry| *entry == "/Users/example/.cargo/bin")
-            .expect("cargo bin");
-        let local = entries
-            .iter()
-            .position(|entry| *entry == "/Users/example/.local/bin")
-            .expect("local bin");
-        let system = entries
-            .iter()
-            .position(|entry| *entry == "/usr/bin")
-            .expect("system bin");
-        assert!(cargo < system && local < system);
-        assert_eq!(entries.last().copied(), Some("/sbin"));
-        // swiftc from the Xcode command line tools lives in /usr/bin.
-        assert!(entries.contains(&"/usr/bin"));
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(entries.first().copied(), Some("/Users/example/.local/bin"));
+            assert!(entries.contains(&"/Users/example/.cargo/bin"));
+            assert!(entries.contains(&"/Users/example/.local/share/mise/shims"));
+            assert!(entries.contains(&"/usr/local/bin"));
+            assert!(entries.contains(&"/usr/bin"));
+            assert!(entries.contains(&"/bin"));
+            assert!(!entries.contains(&"/opt/homebrew/bin"));
+            assert_eq!(entries.last().copied(), Some("/bin"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(entries.first().copied(), Some("/opt/homebrew/bin"));
+            let cargo = entries
+                .iter()
+                .position(|entry| *entry == "/Users/example/.cargo/bin")
+                .expect("cargo bin");
+            let local = entries
+                .iter()
+                .position(|entry| *entry == "/Users/example/.local/bin")
+                .expect("local bin");
+            let system = entries
+                .iter()
+                .position(|entry| *entry == "/usr/bin")
+                .expect("system bin");
+            assert!(cargo < system && local < system);
+            assert_eq!(entries.last().copied(), Some("/sbin"));
+            // swiftc from the Xcode command line tools lives in /usr/bin.
+            assert!(entries.contains(&"/usr/bin"));
+        }
 
         let mut sorted = entries.clone();
         sorted.sort_unstable();
@@ -780,14 +830,18 @@ mod tests {
     #[test]
     fn gui_path_without_home_still_has_system_and_brew_dirs() {
         let path = gui_path_for_home(None);
-        for expected in [
+        #[cfg(target_os = "linux")]
+        let expected = ["/usr/local/bin", "/usr/bin", "/bin"];
+        #[cfg(not(target_os = "linux"))]
+        let expected = [
             "/opt/homebrew/bin",
             "/usr/local/bin",
             "/usr/bin",
             "/bin",
             "/usr/sbin",
             "/sbin",
-        ] {
+        ];
+        for expected in expected {
             assert!(
                 path.split(':').any(|entry| entry == expected),
                 "{expected} missing from {path}"
@@ -814,7 +868,11 @@ mod tests {
             .expect("PATH is set")
             .to_string_lossy()
             .into_owned();
-        for expected in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        #[cfg(target_os = "macos")]
+        let expected_dirs = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+        #[cfg(not(target_os = "macos"))]
+        let expected_dirs = ["/usr/local/bin", "/usr/bin", "/bin"];
+        for expected in expected_dirs {
             assert!(path.split(':').any(|entry| entry == expected), "{expected}");
         }
         if let Some(home) = std::env::var_os("HOME") {

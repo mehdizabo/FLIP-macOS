@@ -31,6 +31,46 @@ use tauri::{AppHandle, Emitter, Manager, State};
 /// Blender executable used to run the worker script.
 pub const BLENDER_EXECUTABLE: &str = "/Applications/Blender.app/Contents/MacOS/Blender";
 
+/// Resolve the Blender executable for this platform.
+///
+/// macOS: the app bundle path ([`BLENDER_EXECUTABLE`]). Linux:
+/// `BLENDER_EXECUTABLE` env override → `/usr/bin/blender` → `/usr/local/bin/blender`
+/// → `PATH` lookup. Falls back to the macOS bundle path when nothing is found, so
+/// callers can still report it (and the run fails with a clear "not found" error).
+pub fn resolve_blender_executable() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    {
+        PathBuf::from(BLENDER_EXECUTABLE)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok(override_path) = std::env::var("BLENDER_EXECUTABLE") {
+            let trimmed = override_path.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed);
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        for candidate in ["/usr/bin/blender", "/usr/local/bin/blender"] {
+            let path = PathBuf::from(candidate);
+            if path.is_file() {
+                return path;
+            }
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("blender");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
+        PathBuf::from(BLENDER_EXECUTABLE)
+    }
+}
+
 /// Worker script inside the bundle resources (`hero-studio/worker.py`).
 pub const WORKER_RESOURCE: &str = "hero-studio/worker.py";
 
@@ -227,7 +267,7 @@ pub async fn hero_run(
         run_job_blocking(
             &prepared,
             &worker,
-            Path::new(BLENDER_EXECUTABLE),
+            &resolve_blender_executable(),
             &handle,
             &|progress| {
                 let _ = app_for_emit.emit(HERO_PROGRESS_EVENT, progress);

@@ -1,5 +1,9 @@
 pub mod commands;
+#[cfg(target_os = "linux")]
+pub mod linux_session;
 pub mod monitor;
+#[cfg(target_os = "linux")]
+pub mod monitor_linux;
 pub mod tray;
 pub mod watch;
 
@@ -22,6 +26,86 @@ use tauri::path::BaseDirectory;
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewWindow, WebviewWindowBuilder, WindowEvent};
 
 pub const WHEEL_WINDOW_SIZE: i32 = 440;
+
+/// Spawns `/usr/bin/open` (on macOS) or `xdg-open` (on Linux) with `args` and reaps the child
+/// process on a background thread so exited children never remain as zombies.
+/// On Linux, macOS-only flags (`-R`, `-a <app>`) are filtered out before invoking `xdg-open`.
+pub fn spawn_open_reaped<I, S>(args: I) -> Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    #[cfg(target_os = "macos")]
+    let (program, cmd_args): (&str, Vec<std::ffi::OsString>) = (
+        "/usr/bin/open",
+        args.into_iter().map(|s| s.as_ref().to_os_string()).collect(),
+    );
+
+    #[cfg(not(target_os = "macos"))]
+    let (program, cmd_args): (&str, Vec<std::ffi::OsString>) = {
+        let mut filtered = Vec::new();
+        let mut skip_next = false;
+        for arg in args {
+            let os = arg.as_ref();
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if os == "-R" {
+                continue;
+            }
+            if os == "-a" {
+                skip_next = true;
+                continue;
+            }
+            filtered.push(os.to_os_string());
+        }
+        if filtered.is_empty() {
+            return Err("No target passed to xdg-open".to_string());
+        }
+        ("xdg-open", filtered)
+    };
+
+    let child = std::process::Command::new(program)
+        .args(&cmd_args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to invoke {program}: {e}"))?;
+
+    let _ = std::thread::Builder::new()
+        .name("flip-open-reaper".to_string())
+        .spawn(move || {
+            match child.wait_with_output() {
+                Ok(out) if !out.status.success() => {
+                    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    eprintln!(
+                        "{program} exited with status {:?}: {}",
+                        out.status.code(),
+                        stderr
+                    );
+                    log_event(
+                        "host.open.failed",
+                        Some(json!({
+                            "program": program,
+                            "status": out.status.code(),
+                            "stderr": stderr,
+                        })),
+                    );
+                }
+                Err(err) => {
+                    eprintln!("Failed waiting for {program}: {err}");
+                    log_event(
+                        "host.open.wait_error",
+                        Some(json!({ "program": program, "error": err.to_string() })),
+                    );
+                }
+                Ok(_) => {}
+            }
+        });
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WheelOverlayConfig {
@@ -64,17 +148,19 @@ pub fn configure_wheel_overlay_with_sync(
     configure_wheel_overlay_internal(win, cfg, sync_target, None);
 }
 
+// cursor_x/cursor_y are read only by the macOS overlay sync path.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 struct WheelInitialEmit {
     cursor_x: f64,
     cursor_y: f64,
     fallback_payload: WheelStatePayload,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn configure_wheel_overlay_internal(
     win: &WebviewWindow,
     cfg: WheelOverlayConfig,
-    sync_target: Option<(Arc<HostState>, u64)>,
+    _sync_target: Option<(Arc<HostState>, u64)>,
     initial_emit: Option<WheelInitialEmit>,
 ) {
     let _ = win.set_visible_on_all_workspaces(cfg.can_join_all_spaces);
@@ -144,7 +230,7 @@ fn configure_wheel_overlay_internal(
                         let actual_y = (primary_height
                             - (actual_frame.origin.y + actual_frame.size.height))
                             .round() as i32;
-                        if let Some((ref host_state, expected_epoch)) = sync_target {
+                        if let Some((ref host_state, expected_epoch)) = _sync_target {
                             if let Ok(mut guard) = host_state.wheel.lock() {
                                 if guard.is_open && guard.open_epoch == expected_epoch {
                                     guard.window_x = actual_x;
@@ -180,7 +266,7 @@ fn configure_wheel_overlay_internal(
             }
 
             if let Some(init) = initial_emit {
-                let synced_payload = if let Some((ref host_state, expected_epoch)) = sync_target {
+                let synced_payload = if let Some((ref host_state, expected_epoch)) = _sync_target {
                     host_state.wheel.lock().ok().and_then(|guard| {
                         if guard.is_open && guard.open_epoch == expected_epoch {
                             Some(guard.payload.clone())
@@ -219,9 +305,44 @@ fn configure_wheel_overlay_internal(
 
     #[cfg(not(target_os = "macos"))]
     {
+        let _ = win.set_always_on_top(true);
+        let _ = win.set_skip_taskbar(true);
+        let _ = win.set_decorations(false);
+        let _ = win.set_shadow(false);
+        let _ = win.set_resizable(false);
+        let _ = win.set_size(Size::Logical(LogicalSize::new(
+            WHEEL_WINDOW_SIZE as f64,
+            WHEEL_WINDOW_SIZE as f64,
+        )));
+        if let Some((x, y, width, height)) = cfg.logical_bounds {
+            let _ = win.set_size(Size::Logical(LogicalSize::new(width, height)));
+            let _ = win.set_position(Position::Logical(LogicalPosition::new(x, y)));
+        }
         if cfg.order_front {
             let _ = win.show();
+            // Linux-only: some compositors (Hyprland included) map a floating
+            // toplevel ignoring the pre-show position and center it instead.
+            // Re-assert the requested bounds now that the surface is mapped;
+            // no-op on macOS (this whole branch is `not(macOS)`).
+            #[cfg(target_os = "linux")]
+            if let Some((x, y, width, height)) = cfg.logical_bounds {
+                let _ = win.set_size(Size::Logical(LogicalSize::new(
+                    WHEEL_WINDOW_SIZE as f64,
+                    WHEEL_WINDOW_SIZE as f64,
+                )));
+                let _ = win.set_size(Size::Logical(LogicalSize::new(width, height)));
+                let _ = win.set_position(Position::Logical(LogicalPosition::new(x, y)));
+            }
+            #[cfg(target_os = "linux")]
+            crate::engines::audio_linux::set_wheel_open(true);
+            if cfg.make_key {
+                let _ = win.set_focus();
+            }
         }
+        // Linux-only, Hyprland-only runtime hints (no-op on X11/GNOME/KDE/Sway/other
+        // Wayland). The macOS-only branch above is untouched.
+        #[cfg(target_os = "linux")]
+        crate::host::linux_session::apply_runtime_window_hints(win, "wheel");
         if let Some(init) = initial_emit {
             let _ = win.emit("wheel:state", &init.fallback_payload);
             let _ = win.emit(
@@ -352,6 +473,12 @@ pub struct HostState {
     pub last_trashed_originals: Mutex<Vec<serde_json::Value>>,
     /// Format tokens (paths) created by watch folders, so the watcher never converts its own output.
     pub watch_generated: Mutex<Vec<String>>,
+    /// Linux input-monitor backend reported by the monitor's `ready` event
+    /// (`"x11-xinput2"` / `"wayland-fallback"`). `None` until the monitor
+    /// reports, and always `None` on macOS (no such backend concept there).
+    /// Surfaced through `PermissionsStatus.backend` so the UI can explain
+    /// Wayland compositor binds instead of claiming global input monitoring.
+    pub monitor_backend: Mutex<Option<String>>,
 }
 
 impl HostState {
@@ -400,6 +527,7 @@ impl HostState {
             last_outputs: Mutex::new(Vec::new()),
             last_trashed_originals: Mutex::new(Vec::new()),
             watch_generated: Mutex::new(Vec::new()),
+            monitor_backend: Mutex::new(None),
         }
     }
 
@@ -716,9 +844,27 @@ pub fn show_standard_window(
         }
     }
     let win = ensure_window(app, state, label)?;
-    let _ = win.unminimize();
+    // Linux-only: some Wayland compositors ignore the configured onboarding
+    // size and maximise the floating window (620x480 -> full height at y=0).
+    // Re-assert the declared size and center before showing; no-op on macOS.
+    #[cfg(target_os = "linux")]
+    if label == "onboarding" {
+        let _ = win.set_size(Size::Logical(LogicalSize::new(620.0, 480.0)));
+        let _ = win.center();
+    }
     let _ = win.show();
+    let _ = win.unminimize();
     let _ = win.set_focus();
+    // Linux-only: re-assert after show — some compositors apply the pre-show
+    // size to the initial surface and then honour the WebView min-height.
+    #[cfg(target_os = "linux")]
+    if label == "onboarding" {
+        let _ = win.set_size(Size::Logical(LogicalSize::new(620.0, 480.0)));
+        let _ = win.center();
+    }
+    // Linux-only, Hyprland-only runtime hints (no-op on X11/GNOME/KDE/Sway/other Wayland).
+    #[cfg(target_os = "linux")]
+    crate::host::linux_session::apply_runtime_window_hints(&win, label);
     #[cfg(target_os = "macos")]
     {
         let _ = win.with_webview(|webview| {
@@ -746,6 +892,7 @@ pub fn show_standard_window(
 }
 
 fn fallback_screen_center(app: &AppHandle, win: &WebviewWindow) -> (f64, f64, MonitorScreenGeom) {
+    let top_bar_offset = if cfg!(target_os = "macos") { 25.0 } else { 0.0 };
     let monitor = win
         .current_monitor()
         .ok()
@@ -761,9 +908,9 @@ fn fallback_screen_center(app: &AppHandle, win: &WebviewWindow) -> (f64, f64, Mo
             width: size.width,
             height: size.height,
             visible_x: pos.x,
-            visible_y: pos.y + 25.0,
+            visible_y: pos.y + top_bar_offset,
             visible_width: size.width,
-            visible_height: (size.height - 25.0).max(1.0),
+            visible_height: (size.height - top_bar_offset).max(1.0),
             scale,
         };
         let cx = geom.visible_x + geom.visible_width / 2.0;
@@ -776,12 +923,13 @@ fn fallback_screen_center(app: &AppHandle, win: &WebviewWindow) -> (f64, f64, Mo
         width: 1440.0,
         height: 900.0,
         visible_x: 0.0,
-        visible_y: 25.0,
+        visible_y: top_bar_offset,
         visible_width: 1440.0,
-        visible_height: 875.0,
-        scale: 2.0,
+        visible_height: 900.0 - top_bar_offset,
+        scale: if cfg!(target_os = "macos") { 2.0 } else { 1.0 },
     };
-    (720.0, 462.0, geom)
+    let cy = if cfg!(target_os = "macos") { 462.0 } else { 450.0 };
+    (720.0, cy, geom)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -823,8 +971,22 @@ pub fn present_wheel_at(
     let (cx, cy, geom) = match (cursor_x, cursor_y, screen) {
         (Some(x), Some(y), Some(s)) => (x, y, *s),
         _ => {
-            let (fcx, fcy, fgeom) = fallback_screen_center(app, &win);
-            (cursor_x.unwrap_or(fcx), cursor_y.unwrap_or(fcy), screen.copied().unwrap_or(fgeom))
+            #[cfg(target_os = "linux")]
+            let linux_pointer = crate::host::monitor_linux::query_pointer_and_screen::<
+                x11rb::rust_connection::RustConnection,
+            >(None, None);
+            #[cfg(not(target_os = "linux"))]
+            let linux_pointer: Option<(f64, f64, MonitorScreenGeom)> = None;
+            if let Some((lx, ly, lgeom)) = linux_pointer {
+                (
+                    cursor_x.unwrap_or(lx),
+                    cursor_y.unwrap_or(ly),
+                    screen.copied().unwrap_or(lgeom),
+                )
+            } else {
+                let (fcx, fcy, fgeom) = fallback_screen_center(app, &win);
+                (cursor_x.unwrap_or(fcx), cursor_y.unwrap_or(fcy), screen.copied().unwrap_or(fgeom))
+            }
         }
     };
 
@@ -886,6 +1048,22 @@ pub fn present_wheel_at(
             fallback_payload: payload.clone(),
         }),
     );
+    // Linux-only belt-and-braces (same pattern as the onboarding re-assert in
+    // `show_standard_window`): Hyprland may have centered the floating wheel
+    // at map time, ignoring the pre-show position set above, so re-assert the
+    // cursor-relative position after the overlay configuration/show.
+    #[cfg(target_os = "linux")]
+    let _ = win.set_position(Position::Logical(LogicalPosition::new(
+        win_x as f64,
+        win_y as f64,
+    )));
+    // Linux/Hyprland-only: `set_position` (xdg_toplevel) is ignored by Hyprland
+    // 0.57.2 for floating windows already mapped/centered by window rules, so the
+    // wheel is really moved under the cursor via the compositor dispatcher.
+    // `win_x`/`win_y` are already clamped by `clamp_to_screen` above. No-op on
+    // every other compositor (they keep the `set_position` behaviour).
+    #[cfg(target_os = "linux")]
+    crate::host::linux_session::hyprland_move_wheel_to(win_x, win_y);
     if !is_drag {
         let _ = win.set_focus();
     }
@@ -931,6 +1109,8 @@ pub fn hide_wheel(app: &AppHandle, state: &Arc<HostState>, reason: &str) {
         "cmd": "wheel_state",
         "open": false
     }));
+    #[cfg(target_os = "linux")]
+    crate::engines::audio_linux::set_wheel_open(false);
     if reason == "escape-key" || reason == "drag-ended" {
         state.send_monitor_command(json!({
             "cmd": "aura",
@@ -970,7 +1150,11 @@ pub fn hide_wheel(app: &AppHandle, state: &Arc<HostState>, reason: &str) {
 }
 
 pub fn query_finder_context_or_fallback(prefs: &AppPreferences) -> (Vec<String>, String) {
-    match bridge::finder_context() {
+    #[cfg(target_os = "linux")]
+    let ctx_result = crate::engines::bridge_linux::finder_context();
+    #[cfg(not(target_os = "linux"))]
+    let ctx_result = bridge::finder_context();
+    match ctx_result {
         Ok(ctx) => {
             let folder = if !ctx.target_folder.trim().is_empty()
                 && Path::new(&ctx.target_folder).is_dir()

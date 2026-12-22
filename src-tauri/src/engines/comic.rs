@@ -490,7 +490,7 @@ fn convert_to_txt(
                 }
             }
             Err(bridge::BridgeError::CommandFailed(_, message))
-                if message.contains("Vision OCR found no readable text in image") => {}
+                if message.contains("found no readable text in image") => {}
             Err(err) => return Err(err.into()),
         }
         unit_progress(30 + (i * 50 / pages.len()) as u8);

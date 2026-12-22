@@ -2,16 +2,21 @@ import "../styles/onboarding.css";
 import { normalizeLanguage, t, type TranslationKey } from "../i18n";
 import { UI_ICONS } from "../icons";
 import {
+  applyRuntimePlatformAttribute,
+  detectRuntimePlatform,
   escapeHtml,
   events,
   formatError,
+  getEngineStatus,
+  getHyprlandSetup,
   getPermissionsStatus,
   getPreferences,
   isTauriRuntime,
   openWindow,
   requestPermission,
 } from "../ipc";
-import type { AppPreferences, PermissionsStatus } from "../types";
+import type { AppPreferences, EngineStatus, PermissionsStatus } from "../types";
+import { bindHyprlandSetupRow, hyprlandSetupRowHtml, newHyprlandSetupState, reloadHyprlandSetup } from "./hyprlandSetup";
 
 export const ONBOARDING_COMPLETED_KEY = "flip:onboardingCompleted";
 
@@ -83,15 +88,18 @@ export type TutorialPrimaryAction = "next" | "permissions" | "finish";
  * - non-last card -> "next" (label ob.next, advances to the next card)
  * - last card -> "finish" when permissions are already granted (label ob.finish),
  *   otherwise "permissions" (label ob.next, opens the existing permissions step)
+ * - `alwaysShowSetup` opens that step even with every permission granted: Linux
+ *   reports them all as granted, yet its shortcuts are set up there
  */
 export function tutorialPrimaryAction(
   tabIndex: number,
   perms: Pick<PermissionsStatus, "accessibility" | "automationFinder">,
   total: number = TUTORIAL_TAB_COUNT,
+  alwaysShowSetup = false,
 ): TutorialPrimaryAction {
   const index = clampTutorialTab(tabIndex, total);
   if (index < total - 1) return "next";
-  return permissionsSatisfied(perms) ? "finish" : "permissions";
+  return permissionsSatisfied(perms) && !alwaysShowSetup ? "finish" : "permissions";
 }
 
 // =========================================================================
@@ -202,12 +210,15 @@ type OnboardingScreen = "tutorial" | "permissions";
 export function mountOnboardingView(root: HTMLElement): () => void {
   document.documentElement.dataset.route = "onboarding";
   document.documentElement.dataset.tauri = isTauriRuntime() ? "1" : "0";
+  applyRuntimePlatformAttribute();
 
   let disposed = false;
   let screen: OnboardingScreen = "tutorial";
   let tutorialTab = 0;
   let prefs: AppPreferences | null = null;
+  let engines: EngineStatus | null = null;
   let permError = "";
+  const hyprSetup = newHyprlandSetupState();
   let perms: PermissionsStatus = {
     accessibility: false,
     automationFinder: "not_determined",
@@ -215,6 +226,49 @@ export function mountOnboardingView(root: HTMLElement): () => void {
   };
 
   const lang = () => normalizeLanguage(prefs?.language);
+  const isLinux = () => detectRuntimePlatform(engines) === "linux";
+
+  function keycaps(spec: string): string {
+    const pretty = isLinux()
+      ? spec
+          .replace(/Command|Super/gi, "Super")
+          .replace(/Option|Alt/gi, "Alt")
+          .replace(/Control|Ctrl/gi, "Ctrl")
+          .replace(/Shift/gi, "Shift")
+      : spec
+          .replace(/Command/gi, "⌘")
+          .replace(/Option/gi, "⌥")
+          .replace(/Control/gi, "⌃")
+          .replace(/Shift/gi, "⇧");
+    return pretty
+      .split("+")
+      .map((part) => ` <span class="kbd-cap">${escapeHtml(part.trim())}</span>`)
+      .join("");
+  }
+
+  function tutorialBodyHtml(l: ReturnType<typeof lang>, cardId: number, bodyKey: TranslationKey): string {
+    const key =
+      isLinux() && cardId === 1
+        ? "ob.step1BodyLinux"
+        : isLinux() && cardId === 2
+          ? "ob.step2BodyLinux"
+          : bodyKey;
+    const raw = t(l, key);
+    // Escape FIRST, then splice real keycaps: the i18n strings contain one
+    // controlled placeholder ({dragKey}/{idleCombo}) plus <strong> in step 2.
+    // Escaping after splicing (the old bug) printed the keycap markup literally.
+    const dragKey = prefs?.dragTrigger ?? "Down";
+    const idleCombo = prefs?.idleShortcut ?? "Option+Shift+Space";
+    let html = escapeHtml(raw)
+      .replace(/&lt;strong&gt;/g, "<strong>")
+      .replace(/&lt;\/strong&gt;/g, "</strong>");
+    if (key === "ob.step1Body" || key === "ob.step1BodyLinux") {
+      html = html.replace(/&lt;span class=&quot;kbd-cap&quot;&gt;\{dragKey\}&lt;\/span&gt;/, () => keycaps(dragKey).trim());
+    } else if (key === "ob.step2Body" || key === "ob.step2BodyLinux") {
+      html = html.replace(/&lt;span class=&quot;kbd-cap&quot;&gt;\{idleCombo\}&lt;\/span&gt;/, () => keycaps(idleCombo).trim());
+    }
+    return html;
+  }
 
   function tutorialHtml(l: ReturnType<typeof lang>, activeTab: number): string {
     const card = ONBOARDING_TUTORIAL_TABS[activeTab];
@@ -248,8 +302,8 @@ export function mountOnboardingView(root: HTMLElement): () => void {
             ${spaceChip}
           </div>
           <div class="tutorial-copy">
-            <h1>${escapeHtml(t(l, card.titleKey))}</h1>
-            <p>${escapeHtml(t(l, card.bodyKey))}</p>
+            <h1>${escapeHtml(t(l, isLinux() && card.id === 1 ? "ob.step1TitleLinux" : isLinux() && card.id === 2 ? "ob.step2TitleLinux" : card.titleKey))}</h1>
+            <p>${tutorialBodyHtml(l, card.id, card.bodyKey)}</p>
           </div>
         </div>
       </div>
@@ -262,6 +316,59 @@ export function mountOnboardingView(root: HTMLElement): () => void {
     autoGranted: boolean,
     autoLabel: string,
   ): string {
+    if (isLinux()) {
+      const fmReady = Boolean(engines?.bridge ?? true);
+      const cliToolsOk = Boolean(
+        engines?.ffmpeg || engines?.nativeFrameworks?.pdfKit || engines?.nativeFrameworks?.visionOcr,
+      );
+      // True only when the monitor reports no in-app global capture (Wayland
+      // fallback). On X11-XInput2 the shortcuts row stays "Active".
+      const waylandFallback = perms.backend === "wayland-fallback" || !perms.inputMonitoring;
+      const waylandHint = waylandFallback
+        ? t(l, "ob.linuxWaylandHint", { idleCombo: prefs?.idleShortcut ?? "Alt+Shift+Space" })
+        : "";
+      // On Hyprland one button replaces the instructions, and the general
+      // text makes room for it in the fixed-size window.
+      const hyprRow = hyprlandSetupRowHtml(l, hyprSetup, prefs);
+      return `
+        <div class="onboarding-hero">
+          <div class="onboarding-step-label">${escapeHtml(t(l, "ob.step3BadgeLinux"))}</div>
+          <h1>${escapeHtml(t(l, "ob.step3TitleLinux"))}</h1>
+          ${hyprRow ? "" : `<p>${t(l, "ob.step3BodyLinux")}</p>`}
+          <div class="settings-group">
+            ${hyprRow || `<div class="setting-row">
+              <div class="setting-row-copy">
+                <div class="setting-label">
+                  <span>${escapeHtml(t(l, "ob.linuxShortcutsLabel"))}</span>
+                  <span class="status-inline ${waylandFallback ? "is-warn" : "is-ok"}"><span class="status-dot"></span>${escapeHtml(waylandFallback ? t(l, "settings.engines.missing") : t(l, "ob.linuxActive"))}</span>
+                </div>
+                <div class="setting-desc">${waylandHint ? waylandHint : escapeHtml(t(l, "ob.linuxShortcutsDesc"))}</div>
+              </div>
+            </div>`}
+            <div class="setting-row">
+              <div class="setting-row-copy">
+                <div class="setting-label">
+                  <span>${escapeHtml(t(l, "ob.linuxFileManagerLabel"))}</span>
+                  <span class="status-inline ${fmReady ? "is-ok" : "is-warn"}"><span class="status-dot"></span>${escapeHtml(fmReady ? t(l, "settings.engines.ready") : t(l, "settings.engines.missing"))}</span>
+                </div>
+                <div class="setting-desc">${escapeHtml(t(l, "ob.linuxFileManagerDesc"))}</div>
+              </div>
+            </div>
+            <div class="setting-row">
+              <div class="setting-row-copy">
+                <div class="setting-label">
+                  <span>${escapeHtml(t(l, "ob.linuxToolsLabel"))}</span>
+                  <span class="status-inline ${cliToolsOk ? "is-ok" : "is-warn"}"><span class="status-dot"></span>${escapeHtml(cliToolsOk ? t(l, "settings.engines.detected") : t(l, "settings.engines.ready"))}</span>
+                </div>
+                <div class="setting-desc">${escapeHtml(t(l, "ob.linuxToolsDesc"))}</div>
+              </div>
+            </div>
+          </div>
+          ${hyprRow ? "" : `<div class="setting-desc">${t(l, "ob.linuxReadyHint")}</div>`}
+          ${permError ? `<div class="status-pill is-bad onboarding-error-pill"><span class="status-dot"></span>${escapeHtml(permError)}</div>` : ""}
+        </div>
+      `;
+    }
     return `
       <div class="onboarding-hero">
         <div class="onboarding-step-label">${escapeHtml(t(l, "ob.step3Badge"))}</div>
@@ -334,7 +441,7 @@ export function mountOnboardingView(root: HTMLElement): () => void {
       if (activeTab > 0) {
         backBtn = `<button type="button" class="btn" id="ob-back">${escapeHtml(t(l, "ob.back"))}</button>`;
       }
-      const action = tutorialPrimaryAction(activeTab, perms);
+      const action = tutorialPrimaryAction(activeTab, perms, TUTORIAL_TAB_COUNT, isLinux());
       if (action === "finish") {
         primaryBtn = `<button type="button" class="btn btn-primary" id="ob-finish">${escapeHtml(t(l, "ob.finish"))}</button>`;
       } else {
@@ -376,6 +483,9 @@ export function mountOnboardingView(root: HTMLElement): () => void {
       </div>
     `;
 
+    bindHyprlandSetupRow(root, hyprSetup, () => {
+      if (!disposed) render();
+    });
     root.querySelector("#ob-refresh")?.addEventListener("click", () => void refreshPerms());
 
     root.querySelectorAll<HTMLButtonElement>(".tutorial-tab").forEach((tabBtn) => {
@@ -435,7 +545,7 @@ export function mountOnboardingView(root: HTMLElement): () => void {
     });
     root.querySelector("#ob-next")?.addEventListener("click", () => {
       if (screen !== "tutorial") return;
-      const action = tutorialPrimaryAction(tutorialTab, perms);
+      const action = tutorialPrimaryAction(tutorialTab, perms, TUTORIAL_TAB_COUNT, isLinux());
       if (action === "permissions") {
         screen = "permissions";
       } else if (action === "next") {
@@ -457,13 +567,20 @@ export function mountOnboardingView(root: HTMLElement): () => void {
   }
 
   async function refreshPerms(): Promise<void> {
-    const [p, perm] = await Promise.all([
+    const [p, perm, eng, hypr] = await Promise.all([
       getPreferences().catch(() => null),
       getPermissionsStatus().catch(() => perms),
+      getEngineStatus().catch(() => null),
+      getHyprlandSetup().catch(() => null),
     ]);
     if (disposed) return;
+    if (hypr && !hyprSetup.busy) hyprSetup.status = hypr;
     if (p) prefs = p;
     perms = perm;
+    if (eng) {
+      engines = eng;
+      applyRuntimePlatformAttribute(detectRuntimePlatform(engines));
+    }
     render();
   }
 
@@ -478,11 +595,19 @@ export function mountOnboardingView(root: HTMLElement): () => void {
     else unlistenPrefs = fn;
   });
 
+  // The window is kept loaded: Settings may have changed the setup meanwhile.
+  const onWindowFocus = () =>
+    void reloadHyprlandSetup(hyprSetup).then((changed) => {
+      if (changed && !disposed) render();
+    });
+  window.addEventListener("focus", onWindowFocus);
+
   render();
   void refreshPerms();
 
   return () => {
     disposed = true;
+    window.removeEventListener("focus", onWindowFocus);
     if (unlistenPrefs) unlistenPrefs();
   };
 }

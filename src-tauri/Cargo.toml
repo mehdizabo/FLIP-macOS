@@ -1,7 +1,7 @@
 [package]
 name = "flip"
 version = "1.0.0"
-description = "FLIP for macOS — Liquid Glass radial file converter & Create New utility"
+description = "FLIP for macOS & Linux — Liquid Glass radial file converter & Create New utility"
 authors = ["The Tiny Foundry"]
 license = "MIT"
 edition = "2021"
@@ -41,6 +41,12 @@ sha2 = "0.10"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSColor", "NSResponder", "NSScreen", "NSWindow"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rodio = { version = "0.19", default-features = false, features = ["wav"] }
+notify-rust = "4"
+lopdf = "0.34"
+x11rb = { version = "0.13", features = ["record", "xfixes", "xinput"] }
 
 [dev-dependencies]
 tempfile = "3"

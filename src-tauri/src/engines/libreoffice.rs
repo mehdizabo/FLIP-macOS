@@ -333,9 +333,12 @@ fn expand_tilde(raw: &str, home: Option<&str>) -> PathBuf {
 
 /// Resolve the `soffice` binary.
 ///
-/// Order: configured path → `/Applications/LibreOffice.app/Contents/MacOS/soffice` →
-/// Homebrew/PATH candidates. `FLIP_DISABLE_LIBREOFFICE=1` (or a configured path of
-/// `none`/`disabled`) hides the engine entirely, exactly like the other optional tools.
+/// Order: configured path → `/Applications/LibreOffice.app/Contents/MacOS/soffice`
+/// (existing on macOS) → Homebrew/system candidates (`/opt/homebrew/bin/soffice`,
+/// `/usr/local/bin/soffice`, `/usr/sbin/soffice`, `/usr/bin/soffice`) → `PATH` lookup
+/// for `soffice` then `libreoffice`. `FLIP_DISABLE_LIBREOFFICE=1` (or a configured
+/// path of `none`/`disabled`) hides the engine entirely, exactly like the other
+/// optional tools.
 pub fn resolve_soffice(
     configured_path: Option<&str>,
     get_env: &dyn Fn(&str) -> Option<String>,
@@ -365,11 +368,25 @@ pub fn resolve_soffice(
     for candidate in [
         "/opt/homebrew/bin/soffice",
         "/usr/local/bin/soffice",
+        "/usr/sbin/soffice",
         "/usr/bin/soffice",
     ] {
         let path = PathBuf::from(candidate);
         if is_file(&path) {
             return Some(path);
+        }
+    }
+
+    // PATH lookup (the usual Linux install); `libreoffice` is the same launcher
+    // under its other name. Kept last so the fixed paths above always win.
+    if let Some(path_var) = get_env("PATH") {
+        for binary in ["soffice", "libreoffice"] {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join(binary);
+                if is_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
         }
     }
     None
@@ -992,6 +1009,33 @@ base=$(basename "$src"); base="${base%.*}"
             resolve_soffice(None, &|_| None, &|candidate| usr_local.contains(candidate)),
             Some(PathBuf::from("/usr/local/bin/soffice"))
         );
+    }
+
+    #[test]
+    fn linux_system_paths_and_path_lookup_are_found_after_the_bundle() {
+        // /usr/sbin/soffice (some distros) and a PATH-only install both resolve
+        // when the app bundle and Homebrew are absent.
+        let sbin = files(&["/usr/sbin/soffice"]);
+        assert_eq!(
+            resolve_soffice(None, &|_| None, &|candidate| sbin.contains(candidate)),
+            Some(PathBuf::from("/usr/sbin/soffice"))
+        );
+
+        let on_path = files(&["/opt/tools/bin/soffice"]);
+        let found = resolve_soffice(
+            None,
+            &|key| (key == "PATH").then(|| "/opt/tools/bin:/usr/bin".to_string()),
+            &|candidate| on_path.contains(candidate),
+        );
+        assert_eq!(found, Some(PathBuf::from("/opt/tools/bin/soffice")));
+
+        let libre_on_path = files(&["/opt/tools/bin/libreoffice"]);
+        let found = resolve_soffice(
+            None,
+            &|key| (key == "PATH").then(|| "/opt/tools/bin".to_string()),
+            &|candidate| libre_on_path.contains(candidate),
+        );
+        assert_eq!(found, Some(PathBuf::from("/opt/tools/bin/libreoffice")));
     }
 
     #[test]

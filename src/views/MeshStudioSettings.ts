@@ -9,7 +9,8 @@ import {
   type MeshStudioComponent,
   type MeshStudioStatus,
 } from "../meshStudioIpc";
-import type { AppLanguage } from "../types";
+import type { AppLanguage, RuntimePlatform } from "../types";
+import { appPlatform } from "../ipc";
 
 export { MESH_STUDIO_COMPONENTS };
 
@@ -37,11 +38,18 @@ const COMPONENT_DETAIL_KEYS: Record<MeshStudioComponent, TranslationKey> = {
   trellis: "settings.meshstudio.trellisDetail",
 };
 
-const PREREQUISITES: ReadonlyArray<{
+const getPlatformPrerequisites = (platform: RuntimePlatform): ReadonlyArray<{
   id: "uv" | "swift" | "cargo";
   labelKey: TranslationKey;
   aliases: readonly string[];
-}> = [
+  macos_only?: boolean;
+}> => {
+  const all: ReadonlyArray<{
+    id: "uv" | "swift" | "cargo";
+    labelKey: TranslationKey;
+    aliases: readonly string[];
+    macos_only?: boolean;
+  }> = [
   {
     id: "uv",
     labelKey: "settings.meshstudio.prereqUv",
@@ -51,13 +59,19 @@ const PREREQUISITES: ReadonlyArray<{
     id: "swift",
     labelKey: "settings.meshstudio.prereqSwift",
     aliases: ["swift", "swiftc", "xcode"],
+    macos_only: true,
   },
   {
     id: "cargo",
     labelKey: "settings.meshstudio.prereqCargo",
     aliases: ["cargo", "rust", "rustc"],
   },
-];
+  ];
+  // Swift/Xcode are macOS-only prerequisites; hide them on Linux.
+  return platform === "linux" ? all.filter((entry) => !entry.macos_only) : all;
+};
+
+const PREREQUISITES = getPlatformPrerequisites("macos");
 
 export function meshStudioComponentLabelKey(component: MeshStudioComponent): TranslationKey {
   return COMPONENT_LABEL_KEYS[component];
@@ -102,10 +116,13 @@ export function meshStudioCanInstall(
 export function meshStudioPrerequisitePresent(
   status: MeshStudioStatus | null,
   tool: "uv" | "swift" | "cargo",
+  platform: RuntimePlatform = "macos",
 ): boolean {
   if (!status) return false;
-  const prereq = PREREQUISITES.find((entry) => entry.id === tool);
+  const prereqs = getPlatformPrerequisites(platform);
+  const prereq = prereqs.find((entry) => entry.id === tool);
   if (!prereq) return false;
+  if (prereq.macos_only && platform !== "macos") return true;
   const missing = status.missingTools.map((entry) => entry.trim().toLowerCase());
   if (missing.length === 0) return true;
   return !missing.some((entry) =>
@@ -132,6 +149,7 @@ export function meshStudioExtraMissingTools(status: MeshStudioStatus | null): st
 }
 
 type MeshStudioSettingsState = {
+  platform: RuntimePlatform;
   status: MeshStudioStatus | null;
   loading: boolean;
   attempted: boolean;
@@ -185,6 +203,7 @@ export function createMeshStudioSettings(
   api: MeshStudioApi = meshStudioApi,
 ): MeshStudioSettingsController {
   const state: MeshStudioSettingsState = {
+    platform: "macos",
     status: null,
     loading: false,
     attempted: false,
@@ -210,6 +229,8 @@ export function createMeshStudioSettings(
     state.error = null;
     notify();
     try {
+      state.platform = await appPlatform().catch(() => state.platform);
+      if (disposed) return;
       const next = await api.getMeshStudioStatus();
       if (disposed) return;
       state.status = next;
@@ -382,8 +403,8 @@ export function createMeshStudioSettings(
       `;
     }).join("");
 
-    const prereqRows = PREREQUISITES.map((prereq) => {
-      const present = meshStudioPrerequisitePresent(status, prereq.id);
+    const prereqRows = getPlatformPrerequisites(state.platform).map((prereq) => {
+      const present = meshStudioPrerequisitePresent(status, prereq.id, state.platform);
       return `
         <div class="meshstudio-prereq-row">
           <span class="meshstudio-prereq-name">${escapeHtml(t(lang, prereq.labelKey))}</span>

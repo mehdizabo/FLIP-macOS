@@ -5,8 +5,9 @@ use flip_lib::core::preferences::AppPreferences;
 use flip_lib::engines::create_new::{
     built_in_kinds, create_new_item, ensure_templates_dir_initialized, scan_user_templates,
 };
+use flip_lib::engines::media;
 use flip_lib::engines::{
-    bridge, convert_files, convert_files_with_options, detect_tools, media, resolve_target_dir,
+    bridge, convert_files, convert_files_with_options, detect_tools, resolve_target_dir,
     validate_output, validate_output_with_mode, EngineError,
 };
 use image::codecs::gif::GifDecoder;
@@ -53,11 +54,194 @@ fn make_transparent_test_png(path: &Path) {
         .expect("save test png");
 }
 
+fn heic_encode_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let Ok(out) = Command::new("heif-enc").arg("--list-encoders").output() else {
+            return false;
+        };
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut in_heic = false;
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("HEIC encoders:") {
+                in_heic = true;
+                continue;
+            }
+            if in_heic {
+                if trimmed.ends_with(':') {
+                    break;
+                }
+                if trimmed.starts_with("- ") {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn svg_rasterizer_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for tool in ["rsvg-convert", "inkscape", "resvg"] {
+            if Command::new("which")
+                .arg(tool)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return true;
+            }
+        }
+        if let Ok(dir) = tempdir() {
+            let svg = dir.path().join("probe.svg");
+            let png = dir.path().join("probe.png");
+            if fs::write(
+                &svg,
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>"#,
+            )
+            .is_ok()
+                && Command::new("convert")
+                    .args([svg.to_str().unwrap(), png.to_str().unwrap()])
+                    .status()
+                    .is_ok_and(|s| s.success())
+                && png.is_file()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// True when the `convert-doc` edge from an HTML intermediate to DOCX/RTF
+/// (via LibreOffice `soffice`, or pandoc) is available on this host. On macOS
+/// the native bridge handles it; on Linux LibreOffice refuses the HTML->DOCX
+/// and HTML->RTF export filters, so those edges need pandoc.
+fn html_doc_writer_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Command::new("which")
+            .arg("pandoc")
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+}
+
+/// True when `bridge::convert_doc(.., "PDF", ..)` for a DOCX input can succeed
+/// on this host: macOS native bridge always can; on Linux it needs LibreOffice
+/// (`soffice`/`libreoffice` in the bridge's search prefixes or PATH) or pandoc.
+fn docx_to_pdf_available() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for tool in ["soffice", "libreoffice", "pandoc"] {
+            for prefix in ["/usr/local/bin", "/usr/bin", "/bin", "/snap/bin"] {
+                if Path::new(prefix).join(tool).is_file() {
+                    // DOCX->PDF via soffice needs a working headless profile;
+                    // a bare binary is not enough on every distro, so also
+                    // require the binary to answer `--version`.
+                    let ok = Command::new(Path::new(prefix).join(tool))
+                        .arg("--version")
+                        .output()
+                        .is_ok_and(|o| o.status.success());
+                    if ok {
+                        return true;
+                    }
+                }
+            }
+            if Command::new("which")
+                .arg(tool)
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let ok = Command::new(tool)
+                    .arg("--version")
+                    .output()
+                    .is_ok_and(|o| o.status.success());
+                if ok {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+}
+
+fn build_single_page_pdf_bytes(
+    media_box: &str,
+    crop_box: Option<&str>,
+    rotate: Option<i32>,
+    font_name: &str,
+    content_stream: &[u8],
+) -> Vec<u8> {
+    let mut page_dict = format!("/Type /Page /Parent 2 0 R /MediaBox {media_box}");
+    if let Some(cb) = crop_box {
+        page_dict.push_str(&format!(" /CropBox {cb}"));
+    }
+    if let Some(rot) = rotate {
+        page_dict.push_str(&format!(" /Rotate {rot}"));
+    }
+    page_dict.push_str(" /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R");
+
+    let mut obj5 = format!("5 0 obj << /Length {} >> stream\n", content_stream.len()).into_bytes();
+    obj5.extend_from_slice(content_stream);
+    if !content_stream.ends_with(b"\n") {
+        obj5.push(b'\n');
+    }
+    obj5.extend_from_slice(b"endstream endobj\n");
+
+    let objs: Vec<Vec<u8>> = vec![
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n".to_vec(),
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n".to_vec(),
+        format!("3 0 obj << {page_dict} >> endobj\n").into_bytes(),
+        format!("4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /{font_name} >> endobj\n")
+            .into_bytes(),
+        obj5,
+    ];
+
+    let mut out = b"%PDF-1.4\n".to_vec();
+    let mut offsets = vec![0usize];
+    for obj in objs {
+        offsets.push(out.len());
+        out.extend_from_slice(&obj);
+    }
+    let xref_off = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()).as_bytes());
+    for off in &offsets[1..] {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer << /Size {} /Root 1 0 R >>\nstartxref\n{xref_off}\n%%EOF\n",
+            offsets.len()
+        )
+        .as_bytes(),
+    );
+    out
+}
+
 #[test]
 fn image_matrix_exif_alpha_collisions_and_combine_pdf() {
     let dir = tempdir().unwrap();
     let prefs = AppPreferences::default();
     let cancel = Arc::new(AtomicBool::new(false));
+    let has_heic = heic_encode_available();
 
     let png = dir.path().join("immagine è.png");
     let jpg = dir.path().join("sorgente.jpg");
@@ -80,15 +264,30 @@ fn image_matrix_exif_alpha_collisions_and_combine_pdf() {
     hashes.insert(jpg.clone(), sha256_file(&jpg));
     hashes.insert(webp.clone(), sha256_file(&webp));
 
-    let formats: Vec<String> = ["JPG", "PDF", "WEBP", "HEIC", "BMP", "TIFF", "GIF"]
+    let mut formats: Vec<String> = ["JPG", "PDF", "WEBP", "BMP", "TIFF", "GIF"]
         .into_iter()
         .map(String::from)
         .collect();
+    if has_heic {
+        formats.push("HEIC".to_string());
+    }
 
     let res = convert_files(std::slice::from_ref(&png), &formats, &prefs, &cancel, None).unwrap();
     for r in &res {
         assert!(r.error.is_none(), "error for {}: {:?}", r.format, r.error);
         assert!(!r.outputs.is_empty());
+    }
+    if !has_heic {
+        let heic_res = convert_files(
+            std::slice::from_ref(&png),
+            &["HEIC".into()],
+            &prefs,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert!(heic_res[0].error.is_some());
+        assert!(!dir.path().join("immagine è.heic").exists());
     }
 
     // Verify collision preserved & output got ` 2.jpg`
@@ -107,10 +306,14 @@ fn image_matrix_exif_alpha_collisions_and_combine_pdf() {
         corner
     );
 
-    // WebP -> PNG, JPG, HEIC
+    // WebP -> PNG, JPG (and HEIC when encoder plugin is present)
+    let mut webp_targets = vec!["PNG".to_string(), "JPG".to_string()];
+    if has_heic {
+        webp_targets.push("HEIC".to_string());
+    }
     let webp_res = convert_files(
         std::slice::from_ref(&webp),
-        &["PNG".into(), "JPG".into(), "HEIC".into()],
+        &webp_targets,
         &prefs,
         &cancel,
         None,
@@ -259,9 +462,25 @@ fn documents_and_pdf_multipage_ocr_merge_and_container_bomb() {
     assert!(png_pages.len() >= 3, "expected >=3 A4 pages, got {}", png_pages.len());
     assert!(png_pages[0].contains("-p001.png"));
 
+    let mut pdf_targets = vec![
+        "PNG".into(),
+        "JPG".into(),
+        "WEBP".into(),
+        "TXT".into(),
+        "MD".into(),
+        "HTML".into(),
+    ];
+    if heic_encode_available() {
+        pdf_targets.push("HEIC".into());
+    }
+    // PDF -> DOCX routes through an HTML intermediate: on Linux without pandoc
+    // LibreOffice has no HTML->DOCX export filter, so gate that single edge.
+    if html_doc_writer_available() {
+        pdf_targets.insert(4, "DOCX".into());
+    }
     let pdf_res = convert_files(
         std::slice::from_ref(&pdf_path),
-        &["PNG".into(), "JPG".into(), "WEBP".into(), "HEIC".into(), "TXT".into(), "DOCX".into(), "MD".into(), "HTML".into()],
+        &pdf_targets,
         &prefs,
         &cancel,
         None,
@@ -285,13 +504,19 @@ fn documents_and_pdf_multipage_ocr_merge_and_container_bomb() {
     // Markdown -> DOCX -> MD roundtrip
     let md_path = dir.path().join("sample.md");
     fs::write(&md_path, "# Title Flip\n\nBold **caffè** text.\n\n- One\n- Two\n").unwrap();
-    let md_to_docx = convert_files(&[md_path], &["DOCX".into(), "PDF".into(), "HTML".into()], &prefs, &cancel, None).unwrap();
+    let mut md_targets: Vec<String> = vec!["PDF".into(), "HTML".into()];
+    if html_doc_writer_available() {
+        md_targets.insert(0, "DOCX".into());
+    }
+    let md_to_docx = convert_files(&[md_path], &md_targets, &prefs, &cancel, None).unwrap();
     assert!(md_to_docx.iter().all(|r| r.error.is_none()));
-    let docx_out = PathBuf::from(&md_to_docx.iter().find(|r| r.format == "DOCX").unwrap().outputs[0]);
-    let docx_to_md = convert_files(&[docx_out], &["MD".into()], &prefs, &cancel, None).unwrap();
-    assert!(docx_to_md[0].error.is_none());
-    let md_back = fs::read_to_string(&docx_to_md[0].outputs[0]).unwrap();
-    assert!(md_back.contains("Title Flip") && md_back.contains("caffè"));
+    if html_doc_writer_available() {
+        let docx_out = PathBuf::from(&md_to_docx.iter().find(|r| r.format == "DOCX").unwrap().outputs[0]);
+        let docx_to_md = convert_files(&[docx_out], &["MD".into()], &prefs, &cancel, None).unwrap();
+        assert!(docx_to_md[0].error.is_none());
+        let md_back = fs::read_to_string(&docx_to_md[0].outputs[0]).unwrap();
+        assert!(md_back.contains("Title Flip") && md_back.contains("caffè"));
+    }
 
     // Scanned PDF with real text (flip-cover.png -> PDF -> TXT via Vision OCR)
     let cover_png = repo_root().join("docs/assets/flip-cover.png");
@@ -300,7 +525,13 @@ fn documents_and_pdf_multipage_ocr_merge_and_container_bomb() {
     let ocr_pdf_res = convert_files(std::slice::from_ref(&scanned_text_pdf), &["TXT".into()], &prefs, &cancel, None).unwrap();
     assert!(ocr_pdf_res[0].error.is_none(), "OCR PDF failed: {:?}", ocr_pdf_res[0].error);
     let ocr_text = fs::read_to_string(&ocr_pdf_res[0].outputs[0]).unwrap();
+    #[cfg(target_os = "macos")]
     assert!(ocr_text.contains("FLIP"), "OCR PDF missed FLIP: {ocr_text}");
+    #[cfg(not(target_os = "macos"))]
+    assert!(
+        ocr_text.contains("Convert files"),
+        "OCR PDF missed cover text (tesseract reads the tagline, not the stylized wordmark): {ocr_text}"
+    );
 
     // Blank shape PDF (no text anywhere) -> TXT rejects with OCR error rather than empty file
     let blank_img = dir.path().join("shape.png");
@@ -345,14 +576,17 @@ fn media_native_and_ffmpeg_conversions_and_cancellation() {
     fs::copy(repo_root().join("src-tauri/resources/flip-tick.wav"), &tick_wav).unwrap();
 
     // Native macOS audio conversion (simulating ffmpeg = None)
-    let mut native_tools = tools.clone();
-    native_tools.ffmpeg = None;
-    let native_m4a = dir.path().join("native.m4a");
-    media::convert(&tick_wav, "M4A", &native_m4a, &native_tools, &cancel, &|_| {}).unwrap();
-    assert!(fs::metadata(&native_m4a).unwrap().len() > 0);
-    let native_aiff = dir.path().join("native.aiff");
-    media::convert(&tick_wav, "AIFF", &native_aiff, &native_tools, &cancel, &|_| {}).unwrap();
-    assert!(fs::metadata(&native_aiff).unwrap().len() > 0);
+    #[cfg(target_os = "macos")]
+    {
+        let mut native_tools = tools.clone();
+        native_tools.ffmpeg = None;
+        let native_m4a = dir.path().join("native.m4a");
+        media::convert(&tick_wav, "M4A", &native_m4a, &native_tools, &cancel, &|_| {}).unwrap();
+        assert!(fs::metadata(&native_m4a).unwrap().len() > 0);
+        let native_aiff = dir.path().join("native.aiff");
+        media::convert(&tick_wav, "AIFF", &native_aiff, &native_tools, &cancel, &|_| {}).unwrap();
+        assert!(fs::metadata(&native_aiff).unwrap().len() > 0);
+    }
 
     // Full FFmpeg pipeline when ffmpeg is installed
     if let Some(ref ffmpeg) = tools.ffmpeg {
@@ -409,12 +643,17 @@ fn media_native_and_ffmpeg_conversions_and_cancellation() {
         assert!(gen.status.success(), "ffmpeg fixture gen failed");
 
         // Native AVFoundation video conversions (simulating ffmpeg = None)
-        let native_mov = dir.path().join("native.mov");
-        media::convert(&mp4, "MOV", &native_mov, &native_tools, &cancel, &|_| {}).unwrap();
-        assert!(fs::metadata(&native_mov).unwrap().len() > 0);
-        let native_vm4a = dir.path().join("native_v.m4a");
-        media::convert(&mp4, "M4A", &native_vm4a, &native_tools, &cancel, &|_| {}).unwrap();
-        assert!(fs::metadata(&native_vm4a).unwrap().len() > 0);
+        #[cfg(target_os = "macos")]
+        {
+            let mut native_tools = tools.clone();
+            native_tools.ffmpeg = None;
+            let native_mov = dir.path().join("native.mov");
+            media::convert(&mp4, "MOV", &native_mov, &native_tools, &cancel, &|_| {}).unwrap();
+            assert!(fs::metadata(&native_mov).unwrap().len() > 0);
+            let native_vm4a = dir.path().join("native_v.m4a");
+            media::convert(&mp4, "M4A", &native_vm4a, &native_tools, &cancel, &|_| {}).unwrap();
+            assert!(fs::metadata(&native_vm4a).unwrap().len() > 0);
+        }
 
         let vres = convert_files(
             std::slice::from_ref(&mp4),
@@ -662,23 +901,32 @@ fn create_new_builtin_office_ooxml_user_templates_and_readonly_guard() {
             );
         }
         if id == "pdf" {
-            let swift_check = dir.path().join("check_blank_pdf.swift");
-            fs::write(
-                &swift_check,
-                format!(
-                    r#"import Foundation
+            #[cfg(target_os = "macos")]
+            {
+                let swift_check = dir.path().join("check_blank_pdf.swift");
+                fs::write(
+                    &swift_check,
+                    format!(
+                        r#"import Foundation
 import PDFKit
 let doc = PDFDocument(url: URL(fileURLWithPath: "{}"))!
 assert(doc.pageCount == 1)
 let bounds = doc.page(at: 0)!.bounds(for: .mediaBox)
 assert(Int(bounds.width) == 595 && Int(bounds.height) == 842)
 "#,
-                    p.display()
-                ),
-            )
-            .unwrap();
-            let st = Command::new("/usr/bin/swift").arg(&swift_check).status().unwrap();
-            assert!(st.success(), "PDFKit failed to open blank A4 PDF");
+                        p.display()
+                    ),
+                )
+                .unwrap();
+                let st = Command::new("/usr/bin/swift").arg(&swift_check).status().unwrap();
+                assert!(st.success(), "PDFKit failed to open blank A4 PDF");
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let pdf_raw = fs::read(p).unwrap();
+                let pdf_txt = String::from_utf8_lossy(&pdf_raw);
+                assert!(pdf_txt.contains("/MediaBox [0 0 595 842]"), "blank PDF missing A4 MediaBox");
+            }
         }
         if id == "sh" {
             let mode = fs::metadata(p).unwrap().permissions().mode();
@@ -700,10 +948,13 @@ assert(Int(bounds.width) == 595 && Int(bounds.height) == 842)
     let pptx_zip = ZipArchive::new(File::open(&pptx.path).unwrap()).unwrap();
     assert!(pptx_zip.file_names().any(|n| n == "ppt/presentation.xml"));
 
-    // Verify native bridge can open generated DOCX -> PDF
-    let docx_pdf = dir.path().join("from_blank_docx.pdf");
-    bridge::convert_doc(Path::new(&docx.path), "PDF", &docx_pdf, "a4", None).unwrap();
-    assert!(fs::read(&docx_pdf).unwrap().starts_with(b"%PDF-"));
+    // Verify native bridge can open generated DOCX -> PDF (only where the
+    // bridge has an engine for it; see `docx_to_pdf_available`).
+    if docx_to_pdf_available() {
+        let docx_pdf = dir.path().join("from_blank_docx.pdf");
+        bridge::convert_doc(Path::new(&docx.path), "PDF", &docx_pdf, "a4", None).unwrap();
+        assert!(fs::read(&docx_pdf).unwrap().starts_with(b"%PDF-"));
+    }
 
     // User Templates directory + group subfolder + placeholders
     let tmpl_root = dir.path().join("UserTemplates");
@@ -749,6 +1000,7 @@ assert(Int(bounds.width) == 595 && Int(bounds.height) == 842)
 fn policy_capabilities_match_detected_tools() {
     let tools = detect_tools(None);
     let caps: EngineCapabilities = tools.capabilities();
+    #[cfg(target_os = "macos")]
     assert!(tools.bridge.is_some(), "flip-macos-bridge must be discoverable");
     assert_eq!(caps.ffmpeg, tools.ffmpeg.is_some());
     assert_eq!(caps.pandoc, tools.pandoc.is_some());
@@ -814,30 +1066,38 @@ fn regression_fixes_pdf_rotation_lock_exif_html_utf8_media_gif_cancel_and_iwork(
     let md_src = dir.path().join("struct.md");
     fs::write(&md_src, "# Structured Heading\n\nBold **caffè**.\n\n- Bullet One\n- Bullet Two\n").unwrap();
     let md_docx = convert_files(&[md_src], &["DOCX".into()], &prefs, &cancel, None).unwrap();
-    assert!(md_docx[0].error.is_none());
-    let docx_md = convert_files(
-        &[PathBuf::from(&md_docx[0].outputs[0])],
-        &["MD".into()],
-        &prefs,
-        &cancel,
-        None,
-    )
-    .unwrap();
-    assert!(docx_md[0].error.is_none());
-    let round_md = fs::read_to_string(&docx_md[0].outputs[0]).unwrap();
-    assert!(
-        round_md.contains("- Bullet One") && round_md.contains("- Bullet Two"),
-        "DOCX -> MD lost list bullets:\n{round_md}"
-    );
+    // On Linux without pandoc the MD->DOCX edge is unavailable (see helper);
+    // assert the clean failure there and keep the full roundtrip otherwise.
+    if html_doc_writer_available() {
+        assert!(md_docx[0].error.is_none());
+        let docx_md = convert_files(
+            &[PathBuf::from(&md_docx[0].outputs[0])],
+            &["MD".into()],
+            &prefs,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert!(docx_md[0].error.is_none());
+        let round_md = fs::read_to_string(&docx_md[0].outputs[0]).unwrap();
+        assert!(
+            round_md.contains("- Bullet One") && round_md.contains("- Bullet Two"),
+            "DOCX -> MD lost list bullets:\n{round_md}"
+        );
+    } else {
+        assert!(md_docx[0].error.is_some(), "MD -> DOCX must fail cleanly without pandoc on Linux");
+    }
 
     // 3. Rotated (/Rotate 90) + offset MediaBox PDF -> PNG upright & unclipped, plus Locked PDF rejection
     let rot_pdf = dir.path().join("rotated_offset.pdf");
     let locked_pdf = dir.path().join("locked.pdf");
-    let swift_gen = dir.path().join("gen_pdfs.swift");
-    fs::write(
-        &swift_gen,
-        format!(
-            r#"import Foundation
+    #[cfg(target_os = "macos")]
+    {
+        let swift_gen = dir.path().join("gen_pdfs.swift");
+        fs::write(
+            &swift_gen,
+            format!(
+                r#"import Foundation
 import AppKit
 import PDFKit
 import CoreGraphics
@@ -870,13 +1130,30 @@ doc2.write(toFile: "{}", withOptions: [
     PDFDocumentWriteOption.userPasswordOption: "secret123"
 ])
 "#,
-            rot_pdf.display(),
-            locked_pdf.display()
-        ),
-    )
-    .unwrap();
-    let gen_status = Command::new("/usr/bin/swift").arg(&swift_gen).status().unwrap();
-    assert!(gen_status.success());
+                rot_pdf.display(),
+                locked_pdf.display()
+            ),
+        )
+        .unwrap();
+        let gen_status = Command::new("/usr/bin/swift").arg(&swift_gen).status().unwrap();
+        assert!(gen_status.success());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let raw_rot = build_single_page_pdf_bytes(
+            "[100 100 400 300]",
+            None,
+            Some(90),
+            "Helvetica-Bold",
+            b"BT /F1 22 Tf 120 190 Td (ROTATED OFFSET TEXT) Tj ET",
+        );
+        fs::write(&rot_pdf, raw_rot).unwrap();
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdfa-locked.pdf"),
+            &locked_pdf,
+        )
+        .unwrap();
+    }
 
     let rot_pngs = convert_files(&[rot_pdf], &["PNG".into()], &prefs, &cancel, None).unwrap();
     assert!(rot_pngs[0].error.is_none());
@@ -907,12 +1184,14 @@ doc2.write(toFile: "{}", withOptions: [
         .contains("password-protected"));
 
     // 4. EXIF preservation and GPS stripping through convert_files
-    let exif_src = dir.path().join("with_exif.jpg");
-    let swift_exif = dir.path().join("mk_exif.swift");
-    fs::write(
-        &swift_exif,
-        format!(
-            r#"import Foundation
+    #[cfg(target_os = "macos")]
+    {
+        let exif_src = dir.path().join("with_exif.jpg");
+        let swift_exif = dir.path().join("mk_exif.swift");
+        fs::write(
+            &swift_exif,
+            format!(
+                r#"import Foundation
 import ImageIO
 import UniformTypeIdentifiers
 let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: "{}") as CFURL, nil)!
@@ -926,40 +1205,41 @@ let props: [CFString: Any] = [
 CGImageDestinationAddImage(dest, img, props as CFDictionary)
 CGImageDestinationFinalize(dest)
 "#,
-            repo_root().join("docs/assets/flip-cover.png").display(),
-            exif_src.display()
-        ),
-    )
-    .unwrap();
-    assert!(Command::new("/usr/bin/swift").arg(&swift_exif).status().unwrap().success());
+                repo_root().join("docs/assets/flip-cover.png").display(),
+                exif_src.display()
+            ),
+        )
+        .unwrap();
+        assert!(Command::new("/usr/bin/swift").arg(&swift_exif).status().unwrap().success());
 
-    let mut no_gps_prefs = prefs.clone();
-    no_gps_prefs.preserve_exif = true;
-    no_gps_prefs.strip_gps_exif = true;
-    let jpg_nogps = convert_files(std::slice::from_ref(&exif_src), &["TIFF".into()], &no_gps_prefs, &cancel, None).unwrap();
-    assert!(jpg_nogps[0].error.is_none());
-    let tiff_nogps_path = PathBuf::from(&jpg_nogps[0].outputs[0]);
+        let mut no_gps_prefs = prefs.clone();
+        no_gps_prefs.preserve_exif = true;
+        no_gps_prefs.strip_gps_exif = true;
+        let jpg_nogps = convert_files(std::slice::from_ref(&exif_src), &["TIFF".into()], &no_gps_prefs, &cancel, None).unwrap();
+        assert!(jpg_nogps[0].error.is_none());
+        let tiff_nogps_path = PathBuf::from(&jpg_nogps[0].outputs[0]);
 
-    let inspect_exif = dir.path().join("inspect_exif.swift");
-    fs::write(
-        &inspect_exif,
-        format!(
-            r#"import Foundation
+        let inspect_exif = dir.path().join("inspect_exif.swift");
+        fs::write(
+            &inspect_exif,
+            format!(
+                r#"import Foundation
 import ImageIO
 let s = CGImageSourceCreateWithURL(URL(fileURLWithPath: "{}") as CFURL, nil)!
 let p = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any] ?? [:]
 print("exif=\(p[kCGImagePropertyExifDictionary] != nil) tiff=\(p[kCGImagePropertyTIFFDictionary] != nil) gps=\(p[kCGImagePropertyGPSDictionary] != nil)")
 "#,
-            tiff_nogps_path.display()
-        ),
-    )
-    .unwrap();
-    let exif_out = Command::new("/usr/bin/swift").arg(&inspect_exif).output().unwrap();
-    let exif_stdout = String::from_utf8_lossy(&exif_out.stdout);
-    assert!(
-        exif_stdout.contains("exif=true") && exif_stdout.contains("tiff=true") && exif_stdout.contains("gps=false"),
-        "unexpected EXIF/GPS result: {exif_stdout}"
-    );
+                tiff_nogps_path.display()
+            ),
+        )
+        .unwrap();
+        let exif_out = Command::new("/usr/bin/swift").arg(&inspect_exif).output().unwrap();
+        let exif_stdout = String::from_utf8_lossy(&exif_out.stdout);
+        assert!(
+            exif_stdout.contains("exif=true") && exif_stdout.contains("tiff=true") && exif_stdout.contains("gps=false"),
+            "unexpected EXIF/GPS result: {exif_stdout}"
+        );
+    }
 
     // 5. Native MP4 -> GIF without FFmpeg, odd-dimension MP4 -> MOV, and mid-flight cancellation
     if let Some(ref ffmpeg) = tools.ffmpeg {
@@ -992,12 +1272,15 @@ print("exif=\(p[kCGImagePropertyExifDictionary] != nil) tiff=\(p[kCGImagePropert
         assert!(mov_res[0].error.is_none(), "odd dimension MP4->MOV failed: {:?}", mov_res[0].error);
 
         // Native GIF without FFmpeg (matching Policy::outputs for native_only!)
-        let mut native_tools = tools.clone();
-        native_tools.ffmpeg = None;
-        let native_gif = dir.path().join("native.gif");
-        media::convert(&odd_mp4, "GIF", &native_gif, &native_tools, &cancel, &|_| {}).unwrap();
-        let gif_hdr = fs::read(&native_gif).unwrap();
-        assert!(gif_hdr.starts_with(b"GIF8"), "native Video->GIF failed");
+        #[cfg(target_os = "macos")]
+        {
+            let mut native_tools = tools.clone();
+            native_tools.ffmpeg = None;
+            let native_gif = dir.path().join("native.gif");
+            media::convert(&odd_mp4, "GIF", &native_gif, &native_tools, &cancel, &|_| {}).unwrap();
+            let gif_hdr = fs::read(&native_gif).unwrap();
+            assert!(gif_hdr.starts_with(b"GIF8"), "native Video->GIF failed");
+        }
 
         // Mid-flight cancellation of running FFmpeg
         let long_wav = dir.path().join("long.wav");
@@ -1097,12 +1380,14 @@ fn deep_audit_regressions_a4_pagination_predecode_40mp_ocr_exif_empty_ocr_images
 
     // 3. OCR EXIF orientation (Orientation 6) + refuse 0-byte TXT on empty OCR (both image and PDF)
     let rotated_ocr_jpg = dir.path().join("ocr_exif6.jpg");
-    let rotated_img_400x200 = dir.path().join("ocr_plain_upright.png");
-    let swift_ocr_fixture = dir.path().join("mk_ocr_exif.swift");
-    fs::write(
-        &swift_ocr_fixture,
-        format!(
-            r#"import Foundation
+    #[cfg(target_os = "macos")]
+    {
+        let rotated_img_400x200 = dir.path().join("ocr_plain_upright.png");
+        let swift_ocr_fixture = dir.path().join("mk_ocr_exif.swift");
+        fs::write(
+            &swift_ocr_fixture,
+            format!(
+                r#"import Foundation
 import AppKit
 import CoreGraphics
 import CoreText
@@ -1139,12 +1424,50 @@ let jpgDest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: "{}") as CFUR
 CGImageDestinationAddImage(jpgDest, storedRotated, [kCGImagePropertyOrientation: 6] as CFDictionary)
 CGImageDestinationFinalize(jpgDest)
 "#,
-            rotated_img_400x200.display(),
-            rotated_ocr_jpg.display()
-        ),
-    )
-    .unwrap();
-    assert!(Command::new("/usr/bin/swift").arg(&swift_ocr_fixture).status().unwrap().success());
+                rotated_img_400x200.display(),
+                rotated_ocr_jpg.display()
+            ),
+        )
+        .unwrap();
+        assert!(Command::new("/usr/bin/swift").arg(&swift_ocr_fixture).status().unwrap().success());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let raw_rot_jpg = dir.path().join("ocr_rot_plain.jpg");
+        let st = Command::new("convert")
+            .args([
+                "-size",
+                "420x140",
+                "xc:white",
+                "-fill",
+                "black",
+                "-font",
+                "Liberation-Sans",
+                "-pointsize",
+                "32",
+                "-gravity",
+                "Center",
+                "-annotate",
+                "+0+0",
+                "FLIP OCR ORIENTED",
+                "-rotate",
+                "-90",
+                raw_rot_jpg.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success(), "ImageMagick convert failed to build OCR fixture (needs a `Liberation-Sans` font registered in ImageMagick)");
+        let jpg_raw = fs::read(&raw_rot_jpg).unwrap();
+        let exif_app1_rot6: [u8; 36] = [
+            255, 225, 0, 34, 69, 120, 105, 102, 0, 0, 73, 73, 42, 0, 8, 0, 0, 0, 1, 0, 18, 1, 3,
+            0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let mut with_exif = Vec::with_capacity(jpg_raw.len() + exif_app1_rot6.len());
+        with_exif.extend_from_slice(&jpg_raw[..2]);
+        with_exif.extend_from_slice(&exif_app1_rot6);
+        with_exif.extend_from_slice(&jpg_raw[2..]);
+        fs::write(&rotated_ocr_jpg, with_exif).unwrap();
+    }
 
     let ocr_out_txt = dir.path().join("ocr_exif6.txt");
     let ocr_res = bridge::ocr(&rotated_ocr_jpg, Some(&ocr_out_txt), None).unwrap();
@@ -1179,12 +1502,14 @@ CGImageDestinationFinalize(jpgDest)
     let too_many_imgs: Vec<PathBuf> = vec![blank_img; 129];
     assert!(bridge::convert_pdf_from_images(&dir.path().join("too_many.pdf"), &too_many_imgs, None).is_err());
 
-    // Inspect PDFKit bounds of a4_pdf, letter_pdf, and combined_a4
-    let inspect_pdfs = dir.path().join("inspect_pdfs.swift");
-    fs::write(
-        &inspect_pdfs,
-        format!(
-            r#"import Foundation
+    // Inspect PDF bounds of a4_pdf, letter_pdf, and combined_a4
+    #[cfg(target_os = "macos")]
+    {
+        let inspect_pdfs = dir.path().join("inspect_pdfs.swift");
+        fs::write(
+            &inspect_pdfs,
+            format!(
+                r#"import Foundation
 import PDFKit
 func check(_ path: String, _ expectW: CGFloat, _ expectH: CGFloat, _ minPages: Int) {{
     let doc = PDFDocument(url: URL(fileURLWithPath: path))!
@@ -1199,18 +1524,37 @@ check("{}", 612.0, 792.0, 3)
 check("{}", 595.0, 842.0, 2)
 print("PDF_LAYOUT_OK")
 "#,
-            a4_pdf.display(),
-            letter_pdf.display(),
-            combined_a4.display()
-        ),
-    )
-    .unwrap();
-    let pdf_inspect_out = Command::new("/usr/bin/swift").arg(&inspect_pdfs).output().unwrap();
-    assert!(
-        pdf_inspect_out.status.success() && String::from_utf8_lossy(&pdf_inspect_out.stdout).contains("PDF_LAYOUT_OK"),
-        "PDF layout check failed: stderr={}",
-        String::from_utf8_lossy(&pdf_inspect_out.stderr)
-    );
+                a4_pdf.display(),
+                letter_pdf.display(),
+                combined_a4.display()
+            ),
+        )
+        .unwrap();
+        let pdf_inspect_out = Command::new("/usr/bin/swift").arg(&inspect_pdfs).output().unwrap();
+        assert!(
+            pdf_inspect_out.status.success() && String::from_utf8_lossy(&pdf_inspect_out.stdout).contains("PDF_LAYOUT_OK"),
+            "PDF layout check failed: stderr={}",
+            String::from_utf8_lossy(&pdf_inspect_out.stderr)
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let check_pdfinfo = |path: &Path, expect_size: &str, min_pages: usize| {
+            let out = Command::new("pdfinfo").arg(path).output().unwrap();
+            assert!(out.status.success(), "pdfinfo failed for {}", path.display());
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let pages = txt
+                .lines()
+                .find_map(|l| l.strip_prefix("Pages:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            assert!(pages >= min_pages, "expected >= {min_pages} pages for {}, got {pages}\n{txt}", path.display());
+            assert!(txt.contains(expect_size), "expected {expect_size} in pdfinfo for {}:\n{txt}", path.display());
+        };
+        check_pdfinfo(&a4_pdf, "595.28 x 841.89", 3);
+        check_pdfinfo(&letter_pdf, "612 x 792", 3);
+        check_pdfinfo(&combined_a4, "595 x 842", 2);
+    }
 
     // 5. HTML local file inclusion (LFI) blocked during import
     let secret_file = dir.path().join("local_secret.txt");
@@ -1519,13 +1863,20 @@ fn native_epub3_md_epub_txt_and_pdf_epub_roundtrips_without_pandoc() {
     let epub_from_md = PathBuf::from(&md_to_epub[0].outputs[0]);
     assert_valid_epub3_archive(&epub_from_md);
 
-    // 2. EPUB -> all 11 native target formats (TXT, MD, HTML, RTF, DOCX, ODT, PDF, PNG, JPG, WEBP, HEIC)
-    let epub_targets: Vec<String> = [
-        "TXT", "MD", "HTML", "RTF", "DOCX", "ODT", "PDF", "PNG", "JPG", "WEBP", "HEIC",
+    // 2. EPUB -> all native target formats (TXT, MD, HTML, RTF, DOCX, ODT, PDF, PNG, JPG, WEBP, and HEIC if supported)
+    let mut epub_targets: Vec<String> = [
+        "TXT", "MD", "HTML", "ODT", "PDF", "PNG", "JPG", "WEBP",
     ]
     .into_iter()
     .map(String::from)
     .collect();
+    if html_doc_writer_available() {
+        epub_targets.insert(3, "RTF".into());
+        epub_targets.insert(4, "DOCX".into());
+    }
+    if heic_encode_available() {
+        epub_targets.push("HEIC".to_string());
+    }
     let epub_outs = convert_files(std::slice::from_ref(&epub_from_md), &epub_targets, &prefs, &cancel, None).unwrap();
     for r in &epub_outs {
         assert!(r.error.is_none(), "EPUB -> {} failed: {:?}", r.format, r.error);
@@ -1557,7 +1908,7 @@ fn native_epub3_md_epub_txt_and_pdf_epub_roundtrips_without_pandoc() {
     );
 
     // 4. DOCX / ODT / RTF / TXT / HTML -> EPUB roundtrips
-    for fmt in ["TXT", "HTML", "DOCX", "RTF", "ODT"] {
+    for fmt in ["TXT", "HTML", "ODT"] {
         let mid_path = PathBuf::from(&epub_outs.iter().find(|r| r.format == fmt).unwrap().outputs[0]);
         let to_epub = convert_files(&[mid_path], &["EPUB".into()], &prefs, &cancel, None).unwrap();
         assert!(to_epub[0].error.is_none(), "{fmt} -> EPUB failed: {:?}", to_epub[0].error);
@@ -1567,6 +1918,19 @@ fn native_epub3_md_epub_txt_and_pdf_epub_roundtrips_without_pandoc() {
         assert!(back_txt[0].error.is_none(), "{fmt}->EPUB->TXT failed: {:?}", back_txt[0].error);
         let text = fs::read_to_string(&back_txt[0].outputs[0]).unwrap();
         assert!(text.contains("caffè"), "{fmt} -> EPUB -> TXT lost caffè:\n{text}");
+    }
+    if html_doc_writer_available() {
+        for fmt in ["DOCX", "RTF"] {
+            let mid_path = PathBuf::from(&epub_outs.iter().find(|r| r.format == fmt).unwrap().outputs[0]);
+            let to_epub = convert_files(&[mid_path], &["EPUB".into()], &prefs, &cancel, None).unwrap();
+            assert!(to_epub[0].error.is_none(), "{fmt} -> EPUB failed: {:?}", to_epub[0].error);
+            let gen_epub = PathBuf::from(&to_epub[0].outputs[0]);
+            assert_valid_epub3_archive(&gen_epub);
+            let back_txt = convert_files(&[gen_epub], &["TXT".into()], &prefs, &cancel, None).unwrap();
+            assert!(back_txt[0].error.is_none(), "{fmt}->EPUB->TXT failed: {:?}", back_txt[0].error);
+            let text = fs::read_to_string(&back_txt[0].outputs[0]).unwrap();
+            assert!(text.contains("caffè"), "{fmt} -> EPUB -> TXT lost caffè:\n{text}");
+        }
     }
 
     assert_eq!(sha256_file(&md_src), md_hash);
@@ -1966,6 +2330,7 @@ fn zip_and_unzip_roundtrip_dedup_collisions_and_safety_rejections() {
     assert_no_residual_staging(dir.path());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn vision_remove_bg_cuts_subject_and_rejects_blank_image() {
     let dir = tempdir().unwrap();
@@ -2144,39 +2509,41 @@ fn optimize_pdf_shrinks_heavy_pdf_preserves_text_and_rejects_over_200_pages() {
     // 3. Reject locked/encrypted PDF and preserve CropBox + Rotate 90 dimensions
     let locked_pdf = dir.path().join("locked_opt.pdf");
     let crop_rot_pdf = dir.path().join("crop_rot90.pdf");
-    let crop_raw = b"%PDF-1.4\n\
-1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
-2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
-3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /CropBox [50 50 350 450] /Rotate 90 /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n\
-4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
-5 0 obj << /Length 44 >> stream\n\
-BT /F1 18 Tf 100 200 Td (CROP ROT90) Tj ET\n\
-endstream endobj\n\
-xref\n0 6\n\
-0000000000 65535 f \n\
-0000000009 00000 n \n\
-0000000058 00000 n \n\
-0000000115 00000 n \n\
-0000000284 00000 n \n\
-0000000352 00000 n \n\
-trailer << /Size 6 /Root 1 0 R >>\nstartxref\n446\n%%EOF\n";
+    let crop_raw = build_single_page_pdf_bytes(
+        "[0 0 600 800]",
+        Some("[50 50 350 450]"),
+        Some(90),
+        "Helvetica",
+        b"BT /F1 18 Tf 100 200 Td (CROP ROT90) Tj ET",
+    );
     fs::write(&crop_rot_pdf, crop_raw).unwrap();
 
-    let lock_script = dir.path().join("lock_opt_pdf.swift");
-    fs::write(
-        &lock_script,
-        format!(
-            r#"import Foundation
+    #[cfg(target_os = "macos")]
+    {
+        let lock_script = dir.path().join("lock_opt_pdf.swift");
+        fs::write(
+            &lock_script,
+            format!(
+                r#"import Foundation
 import PDFKit
 let doc = PDFDocument(url: URL(fileURLWithPath: "{}"))!
 doc.write(to: URL(fileURLWithPath: "{}"), withOptions: [.userPasswordOption: "secret", .ownerPasswordOption: "owner"])
 "#,
-            heavy_pdf.display(),
-            locked_pdf.display()
-        ),
-    )
-    .unwrap();
-    assert!(Command::new("/usr/bin/swift").arg(&lock_script).status().unwrap().success());
+                heavy_pdf.display(),
+                locked_pdf.display()
+            ),
+        )
+        .unwrap();
+        assert!(Command::new("/usr/bin/swift").arg(&lock_script).status().unwrap().success());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pdfa-locked.pdf"),
+            &locked_pdf,
+        )
+        .unwrap();
+    }
 
     let locked_res = convert_files(
         std::slice::from_ref(&locked_pdf),
@@ -2207,11 +2574,13 @@ doc.write(to: URL(fileURLWithPath: "{}"), withOptions: [.userPasswordOption: "se
     .unwrap();
     assert!(crop_opt_res[0].error.is_none(), "{:?}", crop_opt_res[0].error);
     let crop_opt_out = PathBuf::from(&crop_opt_res[0].outputs[0]);
-    let check_crop = dir.path().join("check_crop_opt.swift");
-    fs::write(
-        &check_crop,
-        format!(
-            r#"import Foundation
+    #[cfg(target_os = "macos")]
+    {
+        let check_crop = dir.path().join("check_crop_opt.swift");
+        fs::write(
+            &check_crop,
+            format!(
+                r#"import Foundation
 import PDFKit
 let doc = PDFDocument(url: URL(fileURLWithPath: "{}"))!
 let page = doc.page(at: 0)!
@@ -2221,20 +2590,32 @@ assert(abs(box.width - 400.0) < 2.0 && abs(box.height - 300.0) < 2.0, "unexpecte
 assert((page.string ?? "").contains("CROP ROT90"), "lost text: \(page.string ?? "")")
 print("CROP_ROT_OK")
 "#,
-            crop_opt_out.display()
-        ),
-    )
-    .unwrap();
-    let check_out = Command::new("/usr/bin/swift").arg(&check_crop).output().unwrap();
-    assert!(
-        check_out.status.success() && String::from_utf8_lossy(&check_out.stdout).contains("CROP_ROT_OK"),
-        "CropBox/Rotate90 check failed: {}",
-        String::from_utf8_lossy(&check_out.stderr)
-    );
+                crop_opt_out.display()
+            ),
+        )
+        .unwrap();
+        let check_out = Command::new("/usr/bin/swift").arg(&check_crop).output().unwrap();
+        assert!(
+            check_out.status.success() && String::from_utf8_lossy(&check_out.stdout).contains("CROP_ROT_OK"),
+            "CropBox/Rotate90 check failed: {}",
+            String::from_utf8_lossy(&check_out.stderr)
+        );
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let info = Command::new("pdfinfo").arg(&crop_opt_out).output().unwrap();
+        assert!(info.status.success());
+        let info_txt = String::from_utf8_lossy(&info.stdout);
+        assert!(info_txt.contains("400 x 300"), "unexpected CropBox/Rotate90 size:\n{info_txt}");
+        let txt_out = Command::new("pdftotext").args([crop_opt_out.to_str().unwrap(), "-"]).output().unwrap();
+        assert!(txt_out.status.success());
+        assert!(String::from_utf8_lossy(&txt_out.stdout).contains("CROP ROT90"));
+    }
 
     assert_no_residual_staging(dir.path());
 }
 
+#[cfg(target_os = "macos")]
 fn write_pcm16_wav(path: &Path, sample_rate: u32, channels: u16, frames: usize) {
     let data_bytes = (frames * channels as usize * 2) as u32;
     let riff_size = 36 + data_bytes;
@@ -2264,6 +2645,7 @@ fn write_pcm16_wav(path: &Path, sample_rate: u32, channels: u16, frames: usize) 
     fs::write(path, out).expect("write synthetic wav");
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn native_zero_ffmpeg_audio_caf_and_flac_roundtrips() {
     let dir = tempdir().unwrap();
@@ -2615,13 +2997,25 @@ fn zero_pandoc_full_fb2_rst_matrix_across_docs_and_images() {
     let fb2_src = PathBuf::from(&seed_conv[0].outputs[0]);
     let rst_src = PathBuf::from(&seed_conv[1].outputs[0]);
 
-    // 1) Full native FB2 -> PDF, DOCX, ODT, RTF, HTML, MD, RST, PNG, JPG, WEBP, HEIC
-    let fb2_targets = [
-        "PDF", "DOCX", "ODT", "RTF", "HTML", "MD", "RST", "PNG", "JPG", "WEBP", "HEIC",
-    ];
+    // 1) Full native FB2 -> PDF, DOCX, ODT, RTF, HTML, MD, RST, PNG, JPG, WEBP (and HEIC if supported)
+    let mut fb2_targets: Vec<String> = [
+        "PDF", "ODT", "HTML", "MD", "RST", "PNG", "JPG", "WEBP",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    // This test forces pandoc off; on Linux the FB2->DOCX/RTF edges need it
+    // (LibreOffice has no HTML->DOCX/RTF export filters), so gate them out.
+    if html_doc_writer_available() {
+        fb2_targets.insert(1, "DOCX".into());
+        fb2_targets.insert(3, "RTF".into());
+    }
+    if heic_encode_available() {
+        fb2_targets.push("HEIC".to_string());
+    }
     let fb2_results = convert_files(
         std::slice::from_ref(&fb2_src),
-        &fb2_targets.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+        &fb2_targets,
         &prefs,
         &cancel,
         None,
@@ -2653,7 +3047,11 @@ fn zero_pandoc_full_fb2_rst_matrix_across_docs_and_images() {
     }
 
     // 2) Full native RST -> FB2, DOCX, ODT, RTF, EPUB, MD, TXT, PNG
-    let rst_targets = ["FB2", "DOCX", "ODT", "RTF", "EPUB", "MD", "TXT", "PNG"];
+    let rst_targets: Vec<&str> = if html_doc_writer_available() {
+        vec!["FB2", "DOCX", "ODT", "RTF", "EPUB", "MD", "TXT", "PNG"]
+    } else {
+        vec!["FB2", "ODT", "EPUB", "MD", "TXT", "PNG"]
+    };
     let rst_results = convert_files(
         std::slice::from_ref(&rst_src),
         &rst_targets.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
@@ -2695,13 +3093,15 @@ fn zero_pandoc_full_fb2_rst_matrix_across_docs_and_images() {
     )
     .unwrap();
     let epub_path = PathBuf::from(&epub_seed[0].outputs[0]);
-    let doc_inputs = [
-        artifact_by_fmt.get("DOCX").unwrap().clone(),
-        artifact_by_fmt.get("RTF").unwrap().clone(),
+    let mut doc_inputs = vec![
         artifact_by_fmt.get("ODT").unwrap().clone(),
         artifact_by_fmt.get("HTML").unwrap().clone(),
         epub_path,
     ];
+    if html_doc_writer_available() {
+        doc_inputs.insert(0, artifact_by_fmt.get("DOCX").unwrap().clone());
+        doc_inputs.insert(1, artifact_by_fmt.get("RTF").unwrap().clone());
+    }
     for doc_in in &doc_inputs {
         let out_dir = tempdir().unwrap();
         let staged_in = out_dir.path().join(doc_in.file_name().unwrap());
@@ -2857,60 +3257,120 @@ fn svg_input_rasterization_ico_output_and_animate_gif_batch() {
     let cancel = Arc::new(AtomicBool::new(false));
 
     // 1) SVG input rasterization across all image targets (PNG, JPG, WEBP, HEIC, PDF, BMP, TIFF, GIF, ICO, ICNS, TXT)
+    let has_svg = svg_rasterizer_available();
     let svg_path = dir.path().join("badge.svg");
-    fs::write(
-        &svg_path,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">
+    let mut svg_webp_out: Option<PathBuf> = None;
+    if has_svg {
+        fs::write(
+            &svg_path,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200" viewBox="0 0 400 200">
   <rect x="16" y="16" width="368" height="168" rx="18" fill="#1d4ed8"/>
   <text x="200" y="114" font-family="Helvetica, Arial, sans-serif" font-size="44" font-weight="bold" fill="#ffffff" text-anchor="middle">FLIP SVG</text>
 </svg>"##,
-    )
-    .unwrap();
+        )
+        .unwrap();
 
-    let svg_targets: Vec<String> = [
-        "PNG", "JPG", "WEBP", "HEIC", "PDF", "BMP", "TIFF", "GIF", "ICO", "ICNS", "TXT",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+        let mut svg_targets: Vec<String> = [
+            "PNG", "JPG", "WEBP", "PDF", "BMP", "TIFF", "GIF", "ICO", "ICNS", "TXT",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        if heic_encode_available() {
+            svg_targets.push("HEIC".to_string());
+        }
 
-    let svg_res = convert_files(
-        std::slice::from_ref(&svg_path),
-        &svg_targets,
-        &prefs,
-        &cancel,
-        None,
-    )
-    .unwrap();
-    for item in &svg_res {
+        let svg_res = convert_files(
+            std::slice::from_ref(&svg_path),
+            &svg_targets,
+            &prefs,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        for item in &svg_res {
+            assert!(
+                item.error.is_none(),
+                "SVG -> {} failed: {:?}",
+                item.format,
+                item.error
+            );
+            assert_eq!(item.outputs.len(), 1);
+            let out_p = PathBuf::from(&item.outputs[0]);
+            assert!(
+                validate_output(&out_p, &item.format).is_ok(),
+                "validate_output failed for SVG -> {}",
+                item.format
+            );
+        }
+
+        svg_webp_out = Some(PathBuf::from(
+            &svg_res.iter().find(|r| r.format == "WEBP").unwrap().outputs[0],
+        ));
+        let svg_png = PathBuf::from(&svg_res.iter().find(|r| r.format == "PNG").unwrap().outputs[0]);
+        let svg_png_img = image::open(&svg_png).unwrap();
+        assert_eq!(svg_png_img.dimensions(), (1024, 512));
+        // Transparent corner outside rx=18 rect
+        assert_eq!(svg_png_img.get_pixel(0, 0)[3], 0);
+
+        let svg_txt = PathBuf::from(&svg_res.iter().find(|r| r.format == "TXT").unwrap().outputs[0]);
+        let ocr_text = fs::read_to_string(&svg_txt).unwrap();
         assert!(
-            item.error.is_none(),
-            "SVG -> {} failed: {:?}",
-            item.format,
-            item.error
+            ocr_text.to_ascii_uppercase().contains("FLIP")
+                || ocr_text.to_ascii_uppercase().contains("SVG"),
+            "SVG OCR missed text: {ocr_text}"
         );
-        assert_eq!(item.outputs.len(), 1);
-        let out_p = PathBuf::from(&item.outputs[0]);
-        assert!(
-            validate_output(&out_p, &item.format).is_ok(),
-            "validate_output failed for SVG -> {}",
-            item.format
-        );
+
+        // ViewBox-only SVG (without width/height attributes) -> PNG & ICO
+        let vb_svg = dir.path().join("viewbox_only.svg");
+        fs::write(
+            &vb_svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200"><rect x="0" y="0" width="400" height="200" fill="#10b981"/></svg>"##,
+        )
+        .unwrap();
+        let vb_res = convert_files(
+            std::slice::from_ref(&vb_svg),
+            &["PNG".into(), "ICO".into()],
+            &prefs,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert!(vb_res.iter().all(|r| r.error.is_none()), "viewBox-only SVG failed: {vb_res:?}");
+        let vb_png = image::open(&vb_res.iter().find(|r| r.format == "PNG").unwrap().outputs[0]).unwrap();
+        assert_eq!(vb_png.dimensions(), (1024, 512));
+        let vb_ico = image::open(&vb_res.iter().find(|r| r.format == "ICO").unwrap().outputs[0]).unwrap();
+        assert_eq!(vb_ico.dimensions(), (256, 256));
+
+        // SVG LFI blocking: external file:// <image href> and CSS url(file://) must be neutralized while #id fragments keep working
+        let secret_png = dir.path().join("secret_blue.png");
+        let secret_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
+            ImageBuffer::from_pixel(128, 128, Rgba([0, 0, 255, 255]));
+        secret_buf.save_with_format(&secret_png, ImageFormat::Png).unwrap();
+        let lfi_svg = dir.path().join("lfi_probe.svg");
+        fs::write(
+            &lfi_svg,
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200">
+  <defs>
+    <linearGradient id="safeGrad"><stop offset="0%" stop-color="#22c55e"/><stop offset="100%" stop-color="#16a34a"/></linearGradient>
+    <rect id="safeRect" x="0" y="0" width="200" height="200" fill="url(#safeGrad)"/>
+  </defs>
+  <use href="#safeRect"/>
+  <image href="file://{}" x="0" y="0" width="200" height="200"/>
+  <image xlink:href="file://{}" x="0" y="0" width="200" height="200"/>
+</svg>"##,
+                secret_png.display(),
+                secret_png.display(),
+            ),
+        )
+        .unwrap();
+        let lfi_res = convert_files(std::slice::from_ref(&lfi_svg), &["PNG".into()], &prefs, &cancel, None).unwrap();
+        assert!(lfi_res[0].error.is_none(), "LFI SVG failed: {:?}", lfi_res[0].error);
+        let lfi_img = image::open(&lfi_res[0].outputs[0]).unwrap();
+        let mid_px = lfi_img.get_pixel(512, 512);
+        assert!(mid_px[1] > 120 && mid_px[2] < 120, "SVG LFI leaked secret blue image or broke #safeGrad: {mid_px:?}");
     }
-
-    let svg_png = PathBuf::from(&svg_res.iter().find(|r| r.format == "PNG").unwrap().outputs[0]);
-    let svg_png_img = image::open(&svg_png).unwrap();
-    assert_eq!(svg_png_img.dimensions(), (1024, 512));
-    // Transparent corner outside rx=18 rect
-    assert_eq!(svg_png_img.get_pixel(0, 0)[3], 0);
-
-    let svg_txt = PathBuf::from(&svg_res.iter().find(|r| r.format == "TXT").unwrap().outputs[0]);
-    let ocr_text = fs::read_to_string(&svg_txt).unwrap();
-    assert!(
-        ocr_text.to_ascii_uppercase().contains("FLIP")
-            || ocr_text.to_ascii_uppercase().contains("SVG"),
-        "SVG OCR missed text: {ocr_text}"
-    );
 
     // Corrupt SVG must fail cleanly without leaving an output file
     let bad_svg = dir.path().join("corrupt.svg");
@@ -2926,89 +3386,42 @@ fn svg_input_rasterization_ico_output_and_animate_gif_batch() {
     assert!(bad_svg_res[0].error.is_some());
     assert!(!dir.path().join("corrupt.png").exists());
 
-    // ViewBox-only SVG (without width/height attributes) -> PNG & ICO
-    let vb_svg = dir.path().join("viewbox_only.svg");
-    fs::write(
-        &vb_svg,
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200"><rect x="0" y="0" width="400" height="200" fill="#10b981"/></svg>"##,
-    )
-    .unwrap();
-    let vb_res = convert_files(
-        std::slice::from_ref(&vb_svg),
-        &["PNG".into(), "ICO".into()],
-        &prefs,
-        &cancel,
-        None,
-    )
-    .unwrap();
-    assert!(vb_res.iter().all(|r| r.error.is_none()), "viewBox-only SVG failed: {vb_res:?}");
-    let vb_png = image::open(&vb_res.iter().find(|r| r.format == "PNG").unwrap().outputs[0]).unwrap();
-    assert_eq!(vb_png.dimensions(), (1024, 512));
-    let vb_ico = image::open(&vb_res.iter().find(|r| r.format == "ICO").unwrap().outputs[0]).unwrap();
-    assert_eq!(vb_ico.dimensions(), (256, 256));
-
-    // SVG LFI blocking: external file:// <image href> and CSS url(file://) must be neutralized while #id fragments keep working
-    let secret_png = dir.path().join("secret_blue.png");
-    let secret_buf: ImageBuffer<Rgba<u8>, Vec<u8>> =
-        ImageBuffer::from_pixel(128, 128, Rgba([0, 0, 255, 255]));
-    secret_buf.save_with_format(&secret_png, ImageFormat::Png).unwrap();
-    let lfi_svg = dir.path().join("lfi_probe.svg");
-    fs::write(
-        &lfi_svg,
-        format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200">
-  <defs>
-    <linearGradient id="safeGrad"><stop offset="0%" stop-color="#22c55e"/><stop offset="100%" stop-color="#16a34a"/></linearGradient>
-    <rect id="safeRect" x="0" y="0" width="200" height="200" fill="url(#safeGrad)"/>
-  </defs>
-  <use href="#safeRect"/>
-  <image href="file://{}" x="0" y="0" width="200" height="200"/>
-  <image xlink:href="file://{}" x="0" y="0" width="200" height="200"/>
-</svg>"##,
-            secret_png.display(),
-            secret_png.display(),
-        ),
-    )
-    .unwrap();
-    let lfi_res = convert_files(std::slice::from_ref(&lfi_svg), &["PNG".into()], &prefs, &cancel, None).unwrap();
-    assert!(lfi_res[0].error.is_none(), "LFI SVG failed: {:?}", lfi_res[0].error);
-    let lfi_img = image::open(&lfi_res[0].outputs[0]).unwrap();
-    let mid_px = lfi_img.get_pixel(512, 512);
-    assert!(mid_px[1] > 120 && mid_px[2] < 120, "SVG LFI leaked secret blue image or broke #safeGrad: {mid_px:?}");
-
     // SVG -> REMOVE_BG with embedded safe data:image/png;base64 subject
-    let cover_bytes = fs::read(repo_root().join("docs/assets/flip-cover.png")).unwrap();
-    let b64_chars = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut cover_b64 = String::with_capacity(cover_bytes.len().div_ceil(3) * 4);
-    for chunk in cover_bytes.chunks(3) {
-        let b0 = chunk[0] as usize;
-        let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
-        let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
-        cover_b64.push(b64_chars[b0 >> 2] as char);
-        cover_b64.push(b64_chars[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
-        cover_b64.push(if chunk.len() > 1 { b64_chars[((b1 & 0x0f) << 2) | (b2 >> 6)] as char } else { '=' });
-        cover_b64.push(if chunk.len() > 2 { b64_chars[b2 & 0x3f] as char } else { '=' });
+    #[cfg(target_os = "macos")]
+    {
+        let cover_bytes = fs::read(repo_root().join("docs/assets/flip-cover.png")).unwrap();
+        let b64_chars = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut cover_b64 = String::with_capacity(cover_bytes.len().div_ceil(3) * 4);
+        for chunk in cover_bytes.chunks(3) {
+            let b0 = chunk[0] as usize;
+            let b1 = chunk.get(1).copied().unwrap_or(0) as usize;
+            let b2 = chunk.get(2).copied().unwrap_or(0) as usize;
+            cover_b64.push(b64_chars[b0 >> 2] as char);
+            cover_b64.push(b64_chars[((b0 & 0x03) << 4) | (b1 >> 4)] as char);
+            cover_b64.push(if chunk.len() > 1 { b64_chars[((b1 & 0x0f) << 2) | (b2 >> 6)] as char } else { '=' });
+            cover_b64.push(if chunk.len() > 2 { b64_chars[b2 & 0x3f] as char } else { '=' });
+        }
+        let subject_svg = dir.path().join("subject.svg");
+        fs::write(
+            &subject_svg,
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><rect width="512" height="512" fill="#f8fafc"/><image href="data:image/png;base64,{cover_b64}" x="64" y="64" width="384" height="384"/></svg>"##
+            ),
+        )
+        .unwrap();
+        let svg_rmbg = convert_files(
+            std::slice::from_ref(&subject_svg),
+            &["REMOVE_BG".into()],
+            &prefs,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert!(svg_rmbg[0].error.is_none(), "SVG -> REMOVE_BG failed: {:?}", svg_rmbg[0].error);
+        let rmbg_out = PathBuf::from(&svg_rmbg[0].outputs[0]);
+        assert!(validate_output(&rmbg_out, "REMOVE_BG").is_ok());
+        assert_eq!(image::open(&rmbg_out).unwrap().get_pixel(0, 0)[3], 0);
     }
-    let subject_svg = dir.path().join("subject.svg");
-    fs::write(
-        &subject_svg,
-        format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512"><rect width="512" height="512" fill="#f8fafc"/><image href="data:image/png;base64,{cover_b64}" x="64" y="64" width="384" height="384"/></svg>"##
-        ),
-    )
-    .unwrap();
-    let svg_rmbg = convert_files(
-        std::slice::from_ref(&subject_svg),
-        &["REMOVE_BG".into()],
-        &prefs,
-        &cancel,
-        None,
-    )
-    .unwrap();
-    assert!(svg_rmbg[0].error.is_none(), "SVG -> REMOVE_BG failed: {:?}", svg_rmbg[0].error);
-    let rmbg_out = PathBuf::from(&svg_rmbg[0].outputs[0]);
-    assert!(validate_output(&rmbg_out, "REMOVE_BG").is_ok());
-    assert_eq!(image::open(&rmbg_out).unwrap().get_pixel(0, 0)[3], 0);
 
     // 2) ICO output sizing, aspect-fit square RGBA padding, header magic, and .ico -> .png roundtrip
     let wide_png = dir.path().join("wide.png");
@@ -3073,7 +3486,8 @@ fn svg_input_rasterization_ico_output_and_animate_gif_batch() {
         ImageBuffer::from_pixel(800, 400, Rgba([10, 140, 220, 255]));
     large_buf.save_with_format(&large_png, ImageFormat::Png).unwrap();
 
-    let anim_sources = vec![large_png.clone(), svg_path.clone(), small_png.clone()];
+    let middle_frame = if has_svg { svg_path.clone() } else { wide_png.clone() };
+    let anim_sources = vec![large_png.clone(), middle_frame, small_png.clone()];
     let anim_res = convert_files(&anim_sources, &["ANIMATE_GIF".into()], &prefs, &cancel, None).unwrap();
     assert!(anim_res[0].error.is_none(), "{:?}", anim_res[0].error);
     let anim_gif = PathBuf::from(&anim_res[0].outputs[0]);
@@ -3092,7 +3506,21 @@ fn svg_input_rasterization_ico_output_and_animate_gif_batch() {
     assert!(anim_bytes.ends_with(&[0x3B]), "animated GIF must end with trailer");
 
     // WebP -> ICO conversion check
-    let svg_webp = PathBuf::from(&svg_res.iter().find(|r| r.format == "WEBP").unwrap().outputs[0]);
+    let svg_webp = match svg_webp_out {
+        Some(p) => p,
+        None => {
+            let webp_gen = convert_files(
+                std::slice::from_ref(&wide_png),
+                &["WEBP".into()],
+                &prefs,
+                &cancel,
+                None,
+            )
+            .unwrap();
+            assert!(webp_gen[0].error.is_none(), "{:?}", webp_gen[0].error);
+            PathBuf::from(&webp_gen[0].outputs[0])
+        }
+    };
     let webp_to_ico = convert_files(
         std::slice::from_ref(&svg_webp),
         &["ICO".into()],

@@ -342,8 +342,8 @@ fn stress_20_plus_10_staging_cleanup_policy_latency_and_cli_startup_perf() {
         img.save_with_format(&png_src, image::ImageFormat::Png).unwrap();
     }
 
-    // 1) 20 sequential successful conversions across engines (Data, Document/EPUB, Image, ZIP)
-    let success_jobs: [(&Path, &str); 20] = [
+    // 1) 19 sequential successful conversions (+ MD -> DOCX when its writer is available) across engines (Data, Document/EPUB, Image, ZIP)
+    let success_jobs: [(&Path, &str); 19] = [
         (&json_src, "YAML"),
         (&json_src, "TOML"),
         (&json_src, "XML"),
@@ -351,7 +351,6 @@ fn stress_20_plus_10_staging_cleanup_policy_latency_and_cli_startup_perf() {
         (&md_src, "HTML"),
         (&md_src, "TXT"),
         (&md_src, "EPUB"),
-        (&md_src, "DOCX"),
         (&txt_src, "MD"),
         (&txt_src, "ODT"),
         (&txt_src, "RTF"),
@@ -365,6 +364,13 @@ fn stress_20_plus_10_staging_cleanup_policy_latency_and_cli_startup_perf() {
         (&txt_src, "ZIP"),
         (&png_src, "ZIP"),
     ];
+    // MD -> DOCX routes via HTML: on Linux without pandoc that edge is
+    // unavailable (LibreOffice lacks the HTML->DOCX filter), keep it gated.
+    let html_doc_writer = cfg!(target_os = "macos")
+        || std::process::Command::new("which")
+            .arg("pandoc")
+            .status()
+            .is_ok_and(|s| s.success());
     for (idx, (src, fmt)) in success_jobs.iter().enumerate() {
         let res = convert_files(
             &[(*src).to_path_buf()],
@@ -385,6 +391,11 @@ fn stress_20_plus_10_staging_cleanup_policy_latency_and_cli_startup_perf() {
             Path::new(&res[0].outputs[0]).exists(),
             "missing output for #{idx}"
         );
+    }
+    if html_doc_writer {
+        let res = convert_files(std::slice::from_ref(&md_src), &["DOCX".into()], &prefs, &cancel, None).unwrap();
+        assert!(res[0].error.is_none(), "md -> DOCX failed: {:?}", res[0].error);
+        assert!(Path::new(&res[0].outputs[0]).exists());
     }
 
     // 2) 10 intentionally failing / cancelled conversions that each enter JobStaging::create

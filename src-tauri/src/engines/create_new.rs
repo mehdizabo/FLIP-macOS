@@ -46,9 +46,14 @@ pub struct CreateNewResult {
 }
 
 pub fn built_in_kinds(clipboard_available: bool) -> Vec<NewFileKindInfo> {
-    let has_pages = Path::new("/Applications/Pages.app").exists();
-    let has_numbers = Path::new("/Applications/Numbers.app").exists();
-    let has_keynote = Path::new("/Applications/Keynote.app").exists();
+    #[cfg(target_os = "macos")]
+    let (has_pages, has_numbers, has_keynote) = (
+        Path::new("/Applications/Pages.app").exists(),
+        Path::new("/Applications/Numbers.app").exists(),
+        Path::new("/Applications/Keynote.app").exists(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (has_pages, has_numbers, has_keynote) = (false, false, false);
 
     vec![
         NewFileKindInfo {
@@ -571,7 +576,11 @@ pub fn create_new_item(
             "sh" => {
                 let dest = next_available_new_item_path(&target_dir, "Untitled", Some("sh"))
                     .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
-                write_new_file(&dest, b"#!/bin/zsh\nset -euo pipefail\n\n")?;
+                #[cfg(target_os = "linux")]
+                let script_bytes = b"#!/usr/bin/env bash\nset -euo pipefail\n\n";
+                #[cfg(not(target_os = "linux"))]
+                let script_bytes = b"#!/bin/zsh\nset -euo pipefail\n\n";
+                write_new_file(&dest, script_bytes)?;
                 let mut perms = fs::metadata(&dest)?.permissions();
                 perms.set_mode(0o755);
                 fs::set_permissions(&dest, perms)?;
@@ -593,31 +602,52 @@ pub fn create_new_item(
                 dest
             }
             "pages" => {
-                if !Path::new("/Applications/Pages.app").exists() {
-                    return Err(EngineError::Unsupported("Pages.app is not installed".to_string()));
+                #[cfg(not(target_os = "macos"))]
+                return Err(EngineError::Unsupported(
+                    "Pages.app is only available on macOS".to_string(),
+                ));
+                #[cfg(target_os = "macos")]
+                {
+                    if !Path::new("/Applications/Pages.app").exists() {
+                        return Err(EngineError::Unsupported("Pages.app is not installed".to_string()));
+                    }
+                    let dest = next_available_new_item_path(&target_dir, "Untitled", Some("pages"))
+                        .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
+                    bridge::create_iwork("pages", &dest)?;
+                    dest
                 }
-                let dest = next_available_new_item_path(&target_dir, "Untitled", Some("pages"))
-                    .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
-                bridge::create_iwork("pages", &dest)?;
-                dest
             }
             "numbers" => {
-                if !Path::new("/Applications/Numbers.app").exists() {
-                    return Err(EngineError::Unsupported("Numbers.app is not installed".to_string()));
+                #[cfg(not(target_os = "macos"))]
+                return Err(EngineError::Unsupported(
+                    "Numbers.app is only available on macOS".to_string(),
+                ));
+                #[cfg(target_os = "macos")]
+                {
+                    if !Path::new("/Applications/Numbers.app").exists() {
+                        return Err(EngineError::Unsupported("Numbers.app is not installed".to_string()));
+                    }
+                    let dest = next_available_new_item_path(&target_dir, "Untitled", Some("numbers"))
+                        .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
+                    bridge::create_iwork("numbers", &dest)?;
+                    dest
                 }
-                let dest = next_available_new_item_path(&target_dir, "Untitled", Some("numbers"))
-                    .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
-                bridge::create_iwork("numbers", &dest)?;
-                dest
             }
             "keynote" => {
-                if !Path::new("/Applications/Keynote.app").exists() {
-                    return Err(EngineError::Unsupported("Keynote.app is not installed".to_string()));
+                #[cfg(not(target_os = "macos"))]
+                return Err(EngineError::Unsupported(
+                    "Keynote.app is only available on macOS".to_string(),
+                ));
+                #[cfg(target_os = "macos")]
+                {
+                    if !Path::new("/Applications/Keynote.app").exists() {
+                        return Err(EngineError::Unsupported("Keynote.app is not installed".to_string()));
+                    }
+                    let dest = next_available_new_item_path(&target_dir, "Untitled", Some("key"))
+                        .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
+                    bridge::create_iwork("key", &dest)?;
+                    dest
                 }
-                let dest = next_available_new_item_path(&target_dir, "Untitled", Some("key"))
-                    .map_err(|e| EngineError::ConversionFailed(e.to_string()))?;
-                bridge::create_iwork("key", &dest)?;
-                dest
             }
             "clipboard" => {
                 let clip = bridge::clipboard_inspect()?;
@@ -678,11 +708,37 @@ fn reveal_created_item(path: &Path, rename: bool) -> (bool, bool) {
         rename,
         |p, r| bridge::finder_reveal(&[p], r),
         |p| {
-            Command::new("/usr/bin/open")
-                .arg("-R")
-                .arg(p)
-                .status()
-                .is_ok_and(|status| status.success())
+            #[cfg(target_os = "macos")]
+            {
+                Command::new("/usr/bin/open")
+                    .arg("-R")
+                    .arg(p)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let target_dir = if p.is_dir() {
+                    p
+                } else {
+                    p.parent().unwrap_or(p)
+                };
+                match Command::new("xdg-open")
+                    .arg(target_dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                {
+                    Ok(mut child) => {
+                        std::thread::spawn(move || {
+                            let _ = child.wait();
+                        });
+                        true
+                    }
+                    Err(_) => false,
+                }
+            }
         },
     )
 }

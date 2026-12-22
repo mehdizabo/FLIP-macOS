@@ -15,7 +15,10 @@ use thiserror::Error;
 pub const SOCKET_FILE_NAME: &str = "flip-instance.sock";
 const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
 const MAX_CONCURRENT_CLIENTS: usize = 16;
-const MACOS_SUN_PATH_MAX: usize = 103;
+#[cfg(target_os = "macos")]
+const SUN_PATH_MAX: usize = 103;
+#[cfg(not(target_os = "macos"))]
+const SUN_PATH_MAX: usize = 107;
 const INTERNAL_PROBE_PAYLOAD: &str = r#"{"cmd":"__probe__"}"#;
 
 #[derive(Debug, Error)]
@@ -89,7 +92,14 @@ impl IpcResponse {
 }
 
 pub fn default_socket_path() -> PathBuf {
-    AppPreferences::app_support_dir().join(SOCKET_FILE_NAME)
+    #[cfg(target_os = "linux")]
+    {
+        AppPreferences::runtime_dir().join(SOCKET_FILE_NAME)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        AppPreferences::app_support_dir().join(SOCKET_FILE_NAME)
+    }
 }
 
 fn is_shared_system_dir(dir: &Path) -> bool {
@@ -101,9 +111,18 @@ fn is_shared_system_dir(dir: &Path) -> bool {
         .to_string();
     matches!(
         trimmed,
-        "" | "/" | "/tmp" | "/private/tmp" | "/var/tmp" | "/var/folders" | "/Users"
+        "" | "/"
+            | "/tmp"
+            | "/private/tmp"
+            | "/var/tmp"
+            | "/var/folders"
+            | "/Users"
+            | "/home"
+            | "/run"
+            | "/run/user"
     ) || trimmed == tmp_trimmed
         || dirs::home_dir().is_some_and(|h| h == dir)
+        || dirs::runtime_dir().is_some_and(|r| r == dir)
 }
 
 fn ensure_secure_parent_dir(socket_path: &Path) -> Result<(), IpcSocketError> {
@@ -147,15 +166,16 @@ fn ensure_secure_parent_dir(socket_path: &Path) -> Result<(), IpcSocketError> {
 }
 
 fn validate_socket_path_length(socket_path: &Path) -> Result<(), IpcSocketError> {
-    if socket_path.as_os_str().len() > MACOS_SUN_PATH_MAX {
+    if socket_path.as_os_str().len() > SUN_PATH_MAX {
         return Err(IpcSocketError::InvalidSocketPath(format!(
-            "Socket path exceeds {MACOS_SUN_PATH_MAX}-byte macOS Unix socket limit: {}",
+            "Socket path exceeds {SUN_PATH_MAX}-byte Unix socket limit: {}",
             socket_path.display()
         )));
     }
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn verify_peer_same_user(stream: &UnixStream) -> bool {
     let mut euid: libc::uid_t = 0;
     let mut egid: libc::gid_t = 0;
@@ -165,6 +185,26 @@ fn verify_peer_same_user(stream: &UnixStream) -> bool {
     }
     let my_uid = unsafe { libc::geteuid() };
     euid == my_uid
+}
+
+#[cfg(target_os = "linux")]
+fn verify_peer_same_user(stream: &UnixStream) -> bool {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || (len as usize) < std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    cred.uid == my_uid
 }
 
 pub struct IpcServerHandle {
@@ -492,4 +532,31 @@ pub fn send_command_with_timeout(
 pub fn is_server_listening(socket_path: &Path) -> bool {
     send_command_with_timeout(socket_path, &IpcCommand::Ping, Duration::from_millis(500))
         .is_ok_and(|r| r.ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_system_dirs_are_recognized_on_macos_and_linux() {
+        assert!(is_shared_system_dir(Path::new("/tmp")));
+        assert!(is_shared_system_dir(Path::new("/Users")));
+        assert!(is_shared_system_dir(Path::new("/home")));
+        assert!(is_shared_system_dir(Path::new("/run/user")));
+        assert!(is_shared_system_dir(Path::new("/run")));
+        assert!(!is_shared_system_dir(Path::new("/run/user/1000/flip")));
+        assert!(!is_shared_system_dir(Path::new(
+            "/home/alice/.local/share/flip"
+        )));
+    }
+
+    #[test]
+    fn default_socket_path_uses_expected_file_name() {
+        let p = default_socket_path();
+        assert_eq!(
+            p.file_name().and_then(|n| n.to_str()),
+            Some(SOCKET_FILE_NAME)
+        );
+    }
 }

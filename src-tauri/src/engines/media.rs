@@ -3,7 +3,9 @@ use crate::core::policy::{ext_lower, is_subtitle_ext};
 use crate::engines::{bridge, DetectedTools, EngineError};
 use serde_json::json;
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(target_os = "macos")]
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -33,7 +35,8 @@ pub fn convert(
         return convert_subtitles(source, &ext, &fmt, output, tools, cancel, unit_progress);
     }
 
-    // Fast native VideoToolbox/AVFoundation/ExtAudioFile path when FFmpeg is absent
+    // Fast native VideoToolbox/AVFoundation/ExtAudioFile path when FFmpeg is absent on macOS
+    #[cfg(target_os = "macos")]
     let source_is_native_av = matches!(
         ext.as_str(),
         "mp4"
@@ -51,31 +54,40 @@ pub fn convert(
     );
 
     if tools.ffmpeg.is_none() {
-        if !source_is_native_av {
-            return Err(EngineError::Unsupported(format!(
-                "FFmpeg is required for .{ext} files. Install via `brew install ffmpeg`."
-            )));
-        }
-        if matches!(fmt.as_str(), "M4A" | "MP4" | "MOV" | "M4V" | "GIF") {
-            if fmt == "GIF" && !matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+        #[cfg(target_os = "macos")]
+        {
+            if !source_is_native_av {
                 return Err(EngineError::Unsupported(format!(
-                    "Cannot convert audio .{ext} to animated GIF"
+                    "FFmpeg is required for .{ext} files. Install via `brew install ffmpeg`."
                 )));
             }
-            if fmt == "M4A" && ext == "alac" {
+            if matches!(fmt.as_str(), "M4A" | "MP4" | "MOV" | "M4V" | "GIF") {
+                if fmt == "GIF" && !matches!(ext.as_str(), "mp4" | "mov" | "m4v") {
+                    return Err(EngineError::Unsupported(format!(
+                        "Cannot convert audio .{ext} to animated GIF"
+                    )));
+                }
+                if fmt == "M4A" && ext == "alac" {
+                    return convert_via_native_audio(source, &fmt, output, cancel, unit_progress);
+                }
+                unit_progress(30);
+                bridge::convert_av(source, &fmt, output, Some(cancel))?;
+                unit_progress(100);
+                return Ok(());
+            }
+            if matches!(fmt.as_str(), "WAV" | "AIFF" | "ALAC" | "CAF" | "FLAC") {
                 return convert_via_native_audio(source, &fmt, output, cancel, unit_progress);
             }
-            unit_progress(30);
-            bridge::convert_av(source, &fmt, output, Some(cancel))?;
-            unit_progress(100);
-            return Ok(());
+            return Err(EngineError::Unsupported(format!(
+                "FFmpeg is required to convert to {fmt}. Install via `brew install ffmpeg`."
+            )));
         }
-        if matches!(fmt.as_str(), "WAV" | "AIFF" | "ALAC" | "CAF" | "FLAC") {
-            return convert_via_native_audio(source, &fmt, output, cancel, unit_progress);
+        #[cfg(not(target_os = "macos"))]
+        {
+            return Err(EngineError::Unsupported(format!(
+                "FFmpeg is required to convert .{ext} to {fmt}. Install ffmpeg."
+            )));
         }
-        return Err(EngineError::Unsupported(format!(
-            "FFmpeg is required to convert to {fmt}. Install via `brew install ffmpeg`."
-        )));
     }
 
     // A metadata report is not a media conversion: ffprobe reads the streams and the result is a
@@ -1082,6 +1094,7 @@ fn has_subtitle_stream(ffprobe: &Path, source: &Path) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn convert_via_native_audio(
     source: &Path,
     fmt: &str,

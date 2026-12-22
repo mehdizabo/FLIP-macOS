@@ -258,6 +258,50 @@
   line-height: 1.48;
 }
 
+/* Linux/Wayland dark: --bg-card resolves to a light card, so secondary text
+   washed out. Keep the light card but use primary-contrast text + a solid
+   active tab on Linux only (macOS keeps its native materials). */
+html[data-platform="linux"] .tutorial-panel {
+  background: var(--bg-card, #f4f4f6);
+}
+html[data-platform="linux"] .tutorial-copy h1 {
+  color: var(--text-primary, #141416);
+}
+html[data-platform="linux"] .tutorial-copy p {
+  color: var(--text-primary, #141416);
+}
+html[data-platform="linux"] .tutorial-tab.is-active {
+  background: #141416;
+  color: #ffffff;
+}
+html[data-platform="linux"] .tutorial-wheel {
+  color: var(--text-primary, #141416);
+}
+
+/* Dark mode (all platforms): the tutorial card must follow the dark surface.
+   --bg-card stays light in dark on purpose for macOS vibrancy, which leaves
+   light text on a light card unreadable; painting the panel dark here fixes
+   contrast everywhere without touching the macOS window material. */
+@media (prefers-color-scheme: dark) {
+  html[data-route="onboarding"] .tutorial-panel {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+  html[data-route="onboarding"] .tutorial-wheel-hub,
+  html[data-route="onboarding"] .tutorial-wheel-key circle,
+  html[data-route="onboarding"] .tutorial-wheel-chip {
+    fill: rgba(255, 255, 255, 0.10);
+  }
+}
+/* Linux: the onboarding toplevel is declared 620x480; never let the shell
+   stretch to 100vh when a compositor honours min-height over set_size. */
+html[data-platform="linux"][data-route="onboarding"] .onboarding-shell {
+  height: 480px;
+  min-height: 480px;
+  max-height: 480px;
+  overflow: hidden;
+}
+
 @keyframes tutorial-sector-pop {
   0%,
   100% {

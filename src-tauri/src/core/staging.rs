@@ -48,6 +48,32 @@ fn rename_excl(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn rename_excl(src: &Path, dst: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    const RENAME_NOREPLACE: libc::c_int = 1 << 0;
+    let src_c = CString::new(src.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let dst_c = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            src_c.as_ptr(),
+            libc::AT_FDCWD,
+            dst_c.as_ptr(),
+            RENAME_NOREPLACE,
+        ) as libc::c_int
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 impl JobStaging {
     pub fn create(parent_dir: &Path) -> Result<Self, StagingError> {
         let job_name = format!(".flip-job-{}", Uuid::new_v4().simple());
@@ -101,7 +127,7 @@ impl JobStaging {
 
         for counter in 1..=crate::core::naming::MAX_COLLISION_ATTEMPTS {
             let dest = candidate_conversion_path(&self.parent, &stem, page_suffix, format, counter);
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
             {
                 match rename_excl(staged, &dest) {
                     Ok(()) => return Ok(dest),

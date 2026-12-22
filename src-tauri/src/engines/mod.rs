@@ -8,6 +8,7 @@ pub mod document;
 pub mod geo;
 pub mod image;
 pub mod image_tools;
+pub mod libreoffice;
 pub mod media;
 pub mod mesh3d;
 pub mod pdf;
@@ -16,6 +17,11 @@ pub mod redact;
 pub mod route_exec;
 pub mod transcribe;
 pub mod vector;
+
+#[cfg(target_os = "linux")]
+pub mod audio_linux;
+#[cfg(target_os = "linux")]
+pub mod bridge_linux;
 
 use crate::core::logging::log_event;
 use crate::core::naming::format_extension;
@@ -102,14 +108,52 @@ impl DetectedTools {
             keynote: self.keynote,
             // Transcription needs all three parts: the binary, the model and ffmpeg.
             whisper: self.whisper.is_some() && self.whisper_model.is_some() && self.ffmpeg.is_some(),
-            // PDF/A needs all three parts: Ghostscript, the native bridge (PDFKit pre-pass and
-            // inspection) and the sRGB profile that ships with this Ghostscript install.
-            ghostscript: self.bridge.is_some()
-                && self
+            // PDF/A needs Ghostscript and its sRGB profile (plus the native bridge on macOS;
+            // Linux uses pure-Rust lopdf + pdftotext).
+            ghostscript: {
+                let gs_ok = self
                     .ghostscript
                     .as_deref()
-                    .is_some_and(|gs| pdfa::srgb_profile_for(gs).is_some()),
+                    .is_some_and(|gs| pdfa::srgb_profile_for(gs).is_some());
+                #[cfg(target_os = "linux")]
+                {
+                    gs_ok
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    self.bridge.is_some() && gs_ok
+                }
+            },
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinuxDetectedTools {
+    pub tesseract: Option<PathBuf>,
+    pub pdftoppm: Option<PathBuf>,
+    pub pdftotext: Option<PathBuf>,
+    pub qpdf: Option<PathBuf>,
+    pub soffice: Option<PathBuf>,
+    pub magick: Option<PathBuf>,
+    pub rembg: Option<PathBuf>,
+    pub xclip: Option<PathBuf>,
+    pub wl_paste: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+pub fn detect_linux_tools() -> LinuxDetectedTools {
+    LinuxDetectedTools {
+        tesseract: find_tool(None, "tesseract"),
+        pdftoppm: find_tool(None, "pdftoppm"),
+        pdftotext: find_tool(None, "pdftotext"),
+        qpdf: find_tool(None, "qpdf"),
+        soffice: find_tool(None, "soffice").or_else(|| find_tool(None, "libreoffice")),
+        magick: find_tool(None, "magick").or_else(|| find_tool(None, "convert")),
+        rembg: find_tool(None, "rembg"),
+        xclip: find_tool(None, "xclip"),
+        wl_paste: find_tool(None, "wl-paste"),
     }
 }
 
@@ -192,14 +236,23 @@ pub fn detect_tools_with(
         find_tool(None, "gs")
     };
 
+    #[cfg(target_os = "macos")]
+    let (pages, numbers, keynote) = (
+        Path::new("/Applications/Pages.app").exists(),
+        Path::new("/Applications/Numbers.app").exists(),
+        Path::new("/Applications/Keynote.app").exists(),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let (pages, numbers, keynote) = (false, false, false);
+
     DetectedTools {
         ffmpeg,
         ffprobe,
         pandoc,
         bridge,
-        pages: Path::new("/Applications/Pages.app").exists(),
-        numbers: Path::new("/Applications/Numbers.app").exists(),
-        keynote: Path::new("/Applications/Keynote.app").exists(),
+        pages,
+        numbers,
+        keynote,
         whisper,
         whisper_model,
         ghostscript,
@@ -227,11 +280,28 @@ fn find_tool(override_path: Option<&str>, binary_name: &str) -> Option<PathBuf> 
         return Some(app_support_tool);
     }
 
-    for candidate in [
+    #[cfg(target_os = "macos")]
+    let candidates = vec![
         format!("/opt/homebrew/bin/{binary_name}"),
         format!("/usr/local/bin/{binary_name}"),
         format!("/usr/bin/{binary_name}"),
-    ] {
+    ];
+
+    #[cfg(target_os = "linux")]
+    let candidates = vec![
+        format!("/usr/local/bin/{binary_name}"),
+        format!("/usr/bin/{binary_name}"),
+        format!("/bin/{binary_name}"),
+        format!("/snap/bin/{binary_name}"),
+    ];
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let candidates = vec![
+        format!("/usr/local/bin/{binary_name}"),
+        format!("/usr/bin/{binary_name}"),
+    ];
+
+    for candidate in candidates {
         let p = PathBuf::from(candidate);
         if p.is_file() {
             return Some(p);
@@ -1032,7 +1102,11 @@ pub fn resolve_target_dir(source: &Path, prefs: &AppPreferences) -> Result<PathB
     };
 
     let primary_res = if subfolder.is_some() {
-        ensure_writable_dir(&primary)
+        if !primary.exists() {
+            probe_dir_writable(parent).and_then(|()| ensure_writable_dir(&primary))
+        } else {
+            ensure_writable_dir(&primary)
+        }
     } else {
         probe_dir_writable(&primary)
     };
@@ -1718,6 +1792,9 @@ fn convert_pdfa_unit(
             "PDF/A needs Ghostscript (gs), which is not installed.".to_string(),
         )
     })?;
+    #[cfg(target_os = "linux")]
+    let bridge = tools.bridge.as_deref().unwrap_or_else(|| Path::new(""));
+    #[cfg(not(target_os = "linux"))]
     let bridge = tools.bridge.as_deref().ok_or_else(|| {
         EngineError::Unsupported(
             "PDF/A needs FLIP's native bridge to read and prepare the PDF, and it was not found."
@@ -2607,9 +2684,12 @@ mod tests {
         let without_profile = pdfa_test_tools(Some(no_profile), Some(bridge.clone()));
         assert!(!without_profile.capabilities().ghostscript);
 
-        // gs and profile present, but no bridge: not offered.
+        // gs and profile present, but no bridge: not offered on macOS; offered on Linux (pure-Rust lopdf).
         let without_bridge = pdfa_test_tools(Some(complete), None);
+        #[cfg(not(target_os = "linux"))]
         assert!(!without_bridge.capabilities().ghostscript);
+        #[cfg(target_os = "linux")]
+        assert!(without_bridge.capabilities().ghostscript);
 
         // Bridge present, but no gs at all: not offered.
         let without_gs = pdfa_test_tools(None, Some(bridge));
@@ -2756,10 +2836,20 @@ esac
 
         // A missing tool must be a clean Unsupported error, never a panic.
         let staging = JobStaging::create(home.path()).unwrap();
-        for broken in [
-            pdfa_test_tools(None, tools.bridge.clone()),
-            pdfa_test_tools(tools.ghostscript.clone(), None),
-        ] {
+        let broken_cases: Vec<DetectedTools> = {
+            #[cfg(target_os = "linux")]
+            {
+                vec![pdfa_test_tools(None, tools.bridge.clone())]
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                vec![
+                    pdfa_test_tools(None, tools.bridge.clone()),
+                    pdfa_test_tools(tools.ghostscript.clone(), None),
+                ]
+            }
+        };
+        for broken in broken_cases {
             let err = convert_standard_unit(
                 &source,
                 "pdf",

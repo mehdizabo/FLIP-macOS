@@ -48,6 +48,20 @@ FLIP porta una ruota radiale veloce centrata sul cursore (ispirata all'Actions R
 
 La ruota supporta anche frecce direzionali, tasti numerici `1`–`8`, `Invio`/`Spazio`, `Tab`, `Esc` (annulla o chiude) e dwell di 300 ms su `More ▸` / `Back ◂` durante il trascinamento quando ci sono più di 7 formati.
 
+### Scorciatoie Linux
+
+Su Linux, `flip wheel` senza `--mode` è automatico: si apre in modalità **Converti** se ci sono file selezionati o passati, altrimenti in **Nuovo File**. Come la scorciatoia arriva a FLIP dipende dal display server:
+
+| Sessione | Combinazione idle (predefinita `Alt+Shift+Space`) | Drag + Down |
+|---|---|---|
+| **X11** | Funziona in app | Funziona in app |
+| **Hyprland (Wayland)** | Un clic: **Configura Hyprland** nell'ultima pagina della guida iniziale, o in Impostazioni → Scorciatoie | Incluso (dai file manager) |
+| **GNOME (Wayland)** | Impostazioni → Tastiera → Scorciatoie personalizzate → aggiungi `flip wheel` sulla tua combinazione | Non disponibile |
+| **KDE (Wayland)** | Impostazioni di sistema → Scorciatoie → Scorciatoie personalizzate → nuova scorciatoia che esegue `flip wheel` | Non disponibile |
+| **Sway (Wayland)** | `bindsym Alt+Shift+Space exec flip wheel` | Non disponibile |
+
+Dettagli completi: [docs/LINUX.md](docs/LINUX.md).
+
 ---
 
 ## Create New File
@@ -191,6 +205,10 @@ I risultati completi di test unitari, integrazione, stress a 50 cicli, benchmark
 5. **Limiti Transcribe**: richiede `whisper-cli`, `ggml-small.bin` e `FFmpeg` esterni; l'audio silenzioso (`<= -50 dB`) viene rifiutato, ma rumore di fondo non parlato sopra `-50 dB` può causare allucinazioni di Whisper.
 6. **Permessi parziali & Logitech HID++**: senza Accessibilità, `Option+Shift+Space` funziona tramite Carbon hotkey (`RegisterEventHotKey`), ma i tasti di drag e le scorciatoie della ruota non possono essere intercettati/soppressi e la rinomina inline del Finder (`Invio`) non scatta; il feedback aptico del mouse è rivolto ai Logitech MX Master (HID++) e richiede il permesso Monitoraggio Input.
 7. **Limiti minori UI/overlay**: il bagliore ai bordi Aura viene renderizzato sul display attivo sotto il cursore; l'overlay della ruota `440×440` non è focalizzabile (le viste `Manual Crop` e anteprima `Space` vengono renderizzate al suo interno).
+8. **Linux – scorciatoia della ruota su Wayland**: la configurazione con un clic c'è solo su Hyprland con configurazione Lua (`hyprland.lua`). Con `hyprland.conf`, GNOME, KDE o Sway la scorciatoia `flip wheel` va aggiunta a mano.
+9. **Linux – trascinamento + `Down` su Wayland**: solo su Hyprland e solo se il trascinamento parte da un gestore file. Il tasto va premuto durante il trascinamento: tenerlo premuto prima non ha effetto.
+10. **Linux – selezione in Folio**: Folio non comunica alle altre app quali file sono selezionati, quindi lì la scorciatoia apre la ruota Nuovo File. Per convertire usa **Convert with FLIP** nel menu del clic destro o trascina il file sulla ruota.
+11. **Linux – rimozione della configurazione Hyprland**: **Rimuovi** toglie solo le scorciatoie; le voci del menu del clic destro si tolgono da Impostazioni → Motori e Permessi.
 
 ---
 

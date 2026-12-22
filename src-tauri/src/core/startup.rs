@@ -5,19 +5,27 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
+#[cfg(target_os = "macos")]
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+#[cfg(target_os = "macos")]
 pub const LAUNCH_AGENT_LABEL: &str = "com.thetinyfoundry.flip.mac";
+#[cfg(target_os = "macos")]
 pub const LAUNCH_AGENT_PLIST_NAME: &str = "com.thetinyfoundry.flip.mac.plist";
+#[cfg(target_os = "macos")]
 pub const APPLICATIONS_FLIP_EXE: &str = "/Applications/FLIP.app/Contents/MacOS/flip";
+#[cfg(target_os = "linux")]
+pub const DESKTOP_AUTOSTART_NAME: &str = "flip.desktop";
 pub const LOGIN_ITEM_ARG: &str = "--login-item";
 
 pub struct GuiInstanceLock {
     _file: File,
 }
 
+#[cfg(target_os = "macos")]
 pub fn default_launch_agents_dir() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -25,10 +33,12 @@ pub fn default_launch_agents_dir() -> PathBuf {
         .join("LaunchAgents")
 }
 
+#[cfg(target_os = "macos")]
 pub fn launch_agent_plist_path(dir: &Path) -> PathBuf {
     dir.join(LAUNCH_AGENT_PLIST_NAME)
 }
 
+#[cfg(target_os = "macos")]
 pub fn resolve_launch_executable(current_exe: Option<&Path>, applications_exe: &Path) -> PathBuf {
     if let Some(exe) = current_exe {
         if exe.is_file() {
@@ -45,6 +55,7 @@ pub fn resolve_launch_executable(current_exe: Option<&Path>, applications_exe: &
     applications_exe.to_path_buf()
 }
 
+#[cfg(target_os = "macos")]
 pub fn current_launch_executable() -> PathBuf {
     let cur = std::env::current_exe().ok().map(|p| {
         if p.to_string_lossy().contains(".app/Contents/MacOS/") {
@@ -56,6 +67,7 @@ pub fn current_launch_executable() -> PathBuf {
     resolve_launch_executable(cur.as_deref(), Path::new(APPLICATIONS_FLIP_EXE))
 }
 
+#[cfg(target_os = "macos")]
 pub fn xml_escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -71,6 +83,7 @@ pub fn xml_escape(raw: &str) -> String {
     out
 }
 
+#[cfg(target_os = "macos")]
 pub fn render_launch_agent_plist(exe_path: &Path) -> String {
     let escaped_exe = xml_escape(&exe_path.to_string_lossy());
     format!(
@@ -97,6 +110,7 @@ pub fn render_launch_agent_plist(exe_path: &Path) -> String {
     )
 }
 
+#[cfg(target_os = "macos")]
 pub fn is_launch_at_login_enabled_in_dir(dir: &Path) -> bool {
     let plist_path = launch_agent_plist_path(dir);
     if !plist_path.is_file() {
@@ -107,31 +121,37 @@ pub fn is_launch_at_login_enabled_in_dir(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
 pub fn is_launch_at_login_enabled() -> bool {
     is_launch_at_login_enabled_in_dir(&default_launch_agents_dir())
 }
 
+#[cfg(target_os = "macos")]
 pub fn sync_preferences_with_launch_agent_in_dir(prefs: &mut AppPreferences, dir: &Path) -> bool {
     let enabled = is_launch_at_login_enabled_in_dir(dir);
     prefs.launch_at_login = enabled;
     enabled
 }
 
+#[cfg(target_os = "macos")]
 pub fn sync_preferences_with_launch_agent(prefs: &mut AppPreferences) -> bool {
     sync_preferences_with_launch_agent_in_dir(prefs, &default_launch_agents_dir())
 }
 
+#[cfg(target_os = "macos")]
 fn current_gui_domain() -> String {
     let uid = unsafe { libc::geteuid() };
     format!("gui/{uid}")
 }
 
+#[cfg(target_os = "macos")]
 fn is_running_under_own_launch_agent() -> bool {
     std::env::var("XPC_SERVICE_NAME")
         .map(|val| val == LAUNCH_AGENT_LABEL)
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "macos")]
 fn run_launchctl_bounded(args: &[String]) -> Result<(), String> {
     let launchctl = Path::new("/bin/launchctl");
     if !launchctl.is_file() {
@@ -173,6 +193,7 @@ fn run_launchctl_bounded(args: &[String]) -> Result<(), String> {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn launchctl_bootout_best_effort(plist_path: &Path) {
     if is_running_under_own_launch_agent() {
         // Avoid sending SIGTERM to ourselves if this process was started by our own LaunchAgent.
@@ -189,6 +210,7 @@ fn launchctl_bootout_best_effort(plist_path: &Path) {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn launchctl_bootstrap_best_effort(plist_path: &Path) {
     let domain = current_gui_domain();
     let plist_str = plist_path.to_string_lossy().into_owned();
@@ -200,6 +222,7 @@ fn launchctl_bootstrap_best_effort(plist_path: &Path) {
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn set_launch_at_login_in_dir(
     dir: &Path,
     enabled: bool,
@@ -252,13 +275,170 @@ pub fn set_launch_at_login_in_dir(
     }
 }
 
+#[cfg(target_os = "macos")]
 pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
     set_launch_at_login_in_dir(&default_launch_agents_dir(), enabled, None, true)
         .map_err(|e| format!("Failed to update LaunchAgent: {e}"))
 }
 
+#[cfg(target_os = "linux")]
+pub fn default_autostart_dir() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_else(std::env::temp_dir)
+                .join(".config")
+        })
+        .join("autostart")
+}
+
+#[cfg(target_os = "linux")]
+pub fn autostart_desktop_path(dir: &Path) -> PathBuf {
+    dir.join(DESKTOP_AUTOSTART_NAME)
+}
+
+#[cfg(target_os = "linux")]
+pub fn current_launch_executable() -> PathBuf {
+    if let Ok(cur) = std::env::current_exe() {
+        let resolved = fs::canonicalize(&cur).unwrap_or(cur);
+        if resolved.is_file() {
+            return resolved;
+        }
+    }
+    for candidate in ["/usr/bin/flip", "/usr/local/bin/flip"] {
+        let p = Path::new(candidate);
+        if p.is_file() {
+            return p.to_path_buf();
+        }
+    }
+    PathBuf::from("flip")
+}
+
+#[cfg(target_os = "linux")]
+fn desktop_exec_escape(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '"' | '$' | '`' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+pub fn render_autostart_desktop(exe_path: &Path) -> String {
+    let escaped_exe = desktop_exec_escape(&exe_path.to_string_lossy());
+    format!(
+        "[Desktop Entry]\n\
+Type=Application\n\
+Version=1.0\n\
+Name=FLIP\n\
+Comment=Fast Local Instant Processor\n\
+Exec=\"{escaped_exe}\" {LOGIN_ITEM_ARG}\n\
+Icon=flip\n\
+Terminal=false\n\
+Categories=Utility;\n\
+StartupNotify=false\n\
+X-GNOME-Autostart-enabled=true\n\
+Hidden=false\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_launch_at_login_enabled_in_dir(dir: &Path) -> bool {
+    let desktop_path = autostart_desktop_path(dir);
+    if !desktop_path.is_file() {
+        return false;
+    }
+    fs::read_to_string(&desktop_path)
+        .map(|s| {
+            !s.trim().is_empty()
+                && s.contains("[Desktop Entry]")
+                && s.contains("Exec=")
+                && !s.lines().any(|line| {
+                    line.trim() == "Hidden=true" || line.trim() == "X-GNOME-Autostart-enabled=false"
+                })
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_launch_at_login_enabled() -> bool {
+    is_launch_at_login_enabled_in_dir(&default_autostart_dir())
+}
+
+#[cfg(target_os = "linux")]
+pub fn sync_preferences_with_launch_agent_in_dir(prefs: &mut AppPreferences, dir: &Path) -> bool {
+    let enabled = is_launch_at_login_enabled_in_dir(dir);
+    prefs.launch_at_login = enabled;
+    enabled
+}
+
+#[cfg(target_os = "linux")]
+pub fn sync_preferences_with_launch_agent(prefs: &mut AppPreferences) -> bool {
+    sync_preferences_with_launch_agent_in_dir(prefs, &default_autostart_dir())
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_launch_at_login_in_dir(
+    dir: &Path,
+    enabled: bool,
+    exe_override: Option<&Path>,
+) -> io::Result<bool> {
+    let desktop_path = autostart_desktop_path(dir);
+    if enabled {
+        fs::create_dir_all(dir)?;
+        let exe = exe_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(current_launch_executable);
+        let content = render_autostart_desktop(&exe);
+
+        let temp = dir.join(format!(
+            "{}.{}.tmp",
+            DESKTOP_AUTOSTART_NAME,
+            Uuid::new_v4().simple()
+        ));
+        if let Err(e) = fs::write(&temp, content.as_bytes()) {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&temp, &desktop_path) {
+            let _ = fs::remove_file(&temp);
+            return Err(e);
+        }
+
+        log_event(
+            "startup.autostart.enabled",
+            Some(
+                json!({ "desktop": desktop_path.to_string_lossy(), "exe": exe.to_string_lossy() }),
+            ),
+        );
+        Ok(true)
+    } else {
+        if fs::symlink_metadata(&desktop_path).is_ok() {
+            fs::remove_file(&desktop_path)?;
+        }
+        log_event(
+            "startup.autostart.disabled",
+            Some(json!({ "desktop": desktop_path.to_string_lossy() })),
+        );
+        Ok(false)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_launch_at_login(enabled: bool) -> Result<bool, String> {
+    set_launch_at_login_in_dir(&default_autostart_dir(), enabled, None)
+        .map_err(|e| format!("Failed to update XDG autostart entry: {e}"))
+}
+
 pub fn gui_lock_path() -> PathBuf {
-    AppPreferences::app_support_dir().join("gui.lock")
+    AppPreferences::runtime_dir().join("gui.lock")
 }
 
 pub fn try_acquire_gui_lock_at(lock_path: &Path) -> Option<GuiInstanceLock> {
@@ -313,6 +493,7 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn launch_agent_write_sync_and_remove_in_temp_dir() {
         let dir = tempdir().unwrap();
@@ -368,6 +549,7 @@ mod tests {
         assert!(!is_launch_at_login_enabled_in_dir(&agents_dir));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn resolve_launch_executable_prefers_app_bundle_or_applications_install() {
         let dir = tempdir().unwrap();
@@ -400,6 +582,54 @@ mod tests {
             resolve_launch_executable(None, &missing_system),
             missing_system
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn autostart_desktop_write_sync_and_remove_in_temp_dir() {
+        let dir = tempdir().unwrap();
+        let autostart_dir = dir.path().join("autostart");
+
+        assert!(!is_launch_at_login_enabled_in_dir(&autostart_dir));
+
+        let fake_exe = dir.path().join("My FLIP/flip");
+        fs::create_dir_all(fake_exe.parent().unwrap()).unwrap();
+        fs::write(&fake_exe, b"binary").unwrap();
+
+        let enabled = set_launch_at_login_in_dir(&autostart_dir, true, Some(&fake_exe)).unwrap();
+        assert!(enabled);
+        assert!(is_launch_at_login_enabled_in_dir(&autostart_dir));
+
+        let desktop_path = autostart_desktop_path(&autostart_dir);
+        assert!(desktop_path.is_file());
+        let raw = fs::read_to_string(&desktop_path).unwrap();
+        assert!(raw.contains("[Desktop Entry]"));
+        assert!(raw.contains("Type=Application"));
+        assert!(raw.contains("Name=FLIP"));
+        assert!(raw.contains("X-GNOME-Autostart-enabled=true"));
+        assert!(raw.contains("Hidden=false"));
+        assert!(raw.contains(&format!("Exec=\"{}\" --login-item", fake_exe.display())));
+
+        let mut prefs = AppPreferences::default();
+        assert!(!prefs.launch_at_login);
+        sync_preferences_with_launch_agent_in_dir(&mut prefs, &autostart_dir);
+        assert!(prefs.launch_at_login);
+
+        let disabled = set_launch_at_login_in_dir(&autostart_dir, false, None).unwrap();
+        assert!(!disabled);
+        assert!(!desktop_path.exists());
+        assert!(!is_launch_at_login_enabled_in_dir(&autostart_dir));
+
+        sync_preferences_with_launch_agent_in_dir(&mut prefs, &autostart_dir);
+        assert!(!prefs.launch_at_login);
+
+        // Idempotent disable when desktop entry is absent succeeds cleanly
+        assert!(!set_launch_at_login_in_dir(&autostart_dir, false, None).unwrap());
+
+        // Hidden=true or empty desktop file is treated as disabled
+        fs::create_dir_all(&autostart_dir).unwrap();
+        fs::write(&desktop_path, b"[Desktop Entry]\nExec=flip\nHidden=true\n").unwrap();
+        assert!(!is_launch_at_login_enabled_in_dir(&autostart_dir));
     }
 
     #[test]

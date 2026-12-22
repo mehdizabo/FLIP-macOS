@@ -1,5 +1,7 @@
 export type RouteName = "wheel" | "settings" | "batch" | "onboarding";
 
+export type RuntimePlatform = "macos" | "linux";
+
 export type AppLanguage = "en" | "it";
 
 export type WheelMode = "convert" | "new";
@@ -124,6 +126,7 @@ export interface DetectedTools {
 }
 
 export interface EngineStatus extends DetectedTools {
+  platform?: RuntimePlatform;
   nativeFrameworks?: {
     imageIO: boolean;
     pdfKit: boolean;
@@ -136,6 +139,13 @@ export interface PermissionsStatus {
   accessibility: boolean;
   automationFinder: string;
   inputMonitoring: boolean;
+  /**
+   * Linux input-monitor backend, when the host reports one.
+   * `"x11-xinput2"` = global keyboard/mouse capture works in-app;
+   * `"wayland-fallback"` = command-only mode: bind `flip wheel` in the
+   * compositor. Absent on macOS and for older hosts.
+   */
+  backend?: string;
 }
 
 export interface QuickActionsStatus {
@@ -146,6 +156,17 @@ export interface QuickActionsStatus {
   newFilePath: string;
   cliExecutable: string | null;
   cliSymlinkPath: string | null;
+}
+
+/** One-click Hyprland integration (see src-tauri/src/core/hyprland_setup.rs). */
+export interface HyprlandSetupStatus {
+  available: boolean;
+  installed: boolean;
+  ownShortcut: boolean;
+  shortcutTakenBy: string | null;
+  dragKeyUnsupported: boolean;
+  configPath: string | null;
+  backupPath: string | null;
 }
 
 export interface NewFileKindInfo {

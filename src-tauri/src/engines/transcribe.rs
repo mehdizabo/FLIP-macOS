@@ -507,6 +507,10 @@ fn run_whisper_with_timeouts(
                 let idle_secs = watch.idle_duration(now).as_secs();
                 let _ = child.kill();
                 let _ = child.wait();
+                // Join the reader threads before reading last_stderr_line so a
+                // line emitted just before the kill is not lost (race on Linux).
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 let detail = last_stderr_line
                     .lock()
                     .map(|slot| slot.clone())
@@ -664,10 +668,26 @@ mod tests {
     use std::fs;
 
     fn fake_tool(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::io::Write;
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
         let path = dir.join(name);
-        fs::write(&path, body).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        // Write to a unique sibling temp file, close it, then rename over the
+        // final path: a direct write could hit ETXTBSY ("Text file busy") on
+        // Linux if the previous instance of the script is still executing.
+        let tmp = dir.join(format!(
+            ".{name}.tmp-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        {
+            let mut file = fs::File::create(&tmp).unwrap();
+            file.write_all(body.as_bytes()).unwrap();
+            file.sync_all().unwrap();
+        }
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::rename(&tmp, &path).unwrap();
         path
     }
 
@@ -1030,7 +1050,10 @@ printf 'Testo.\n' > "$prefix.txt"
         assert!(args.iter().any(|a| a == "-pp"));
 
         let path = model_path();
-        assert!(path.ends_with(Path::new("Library/Application Support/FLIP/models/ggml-small.bin")));
+        assert_eq!(
+            path,
+            AppPreferences::app_support_dir().join("models/ggml-small.bin")
+        );
         assert_eq!(path.file_name().and_then(|n| n.to_str()), Some(MODEL_FILE_NAME));
     }
 

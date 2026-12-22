@@ -1,9 +1,9 @@
 use crate::core::ipc_socket::{self, IpcCommand, IpcResponse, IpcSocketError};
 use crate::core::policy::{batch_actions, ext_lower, family_for_ext, order_formats, outputs};
 use crate::core::preferences::{expand_tilde_path, AppPreferences};
-use crate::core::quick_actions::{
-    parse_flip_url, resolve_app_bundle_path, resolve_cli_executable, FlipUrlAction,
-};
+#[cfg(target_os = "macos")]
+use crate::core::quick_actions::resolve_app_bundle_path;
+use crate::core::quick_actions::{parse_flip_url, resolve_cli_executable, FlipUrlAction};
 use crate::core::startup::LOGIN_ITEM_ARG;
 use crate::engines::create_new::{built_in_kinds, create_new_item};
 use crate::engines::document::xml_escape;
@@ -73,8 +73,18 @@ where
 }
 
 pub fn help_text() -> String {
+    #[cfg(target_os = "linux")]
+    let os_tagline = "Linux";
+    #[cfg(not(target_os = "linux"))]
+    let os_tagline = "macOS";
+
+    #[cfg(target_os = "linux")]
+    let gs_hint = "(needs Ghostscript)";
+    #[cfg(not(target_os = "linux"))]
+    let gs_hint = "(needs Ghostscript: brew install ghostscript)";
+
     format!(
-        "FLIP {} — Local macOS file converter & Create New File utility\n\n\
+        "FLIP {} — Local {os_tagline} file converter & Create New File utility\n\n\
 USAGE:\n  \
   flip                                         Launch menu bar app\n  \
   flip convert <file...> --to <FMT[,FMT2]> [--raw] [--target-size-mb <MB>]
@@ -100,7 +110,7 @@ IMAGE TOOLS (pass to --to; the result keeps the image's format and gets a suffix
 MEDIA TOOLS (pass to --to):\n  \
   TRANSCRIBE                                   Transcribe an audio or video file to a .txt file, on device\n                                               (needs whisper.cpp and the ggml-small.bin model)\n\n\
 PDF TOOLS (pass to --to):\n  \
-  PDFA                                         Convert a PDF to PDF/A-2b, checked afterwards (colours become RGB)\n                                               (needs Ghostscript: brew install ghostscript)\n\n\
+  PDFA                                         Convert a PDF to PDF/A-2b, checked afterwards (colours become RGB)\n                                               {gs_hint}\n\n\
 EXAMPLES:\n  \
   flip convert photo.heic --to PNG,JPG\n  \
   flip convert photo.jpg --to CROP_1_1,SCALE_1080P\n  \
@@ -600,6 +610,8 @@ pub fn resolve_cli_path(raw: &Path, cwd: Option<&Path>) -> PathBuf {
 
 pub fn launch_flip_host_app() -> Result<(), String> {
     let current_exe = std::env::current_exe().ok();
+
+    #[cfg(target_os = "macos")]
     if let Some(bundle) = resolve_app_bundle_path(current_exe.as_deref()) {
         let mut last_err = String::new();
         for attempt in 0..15 {
@@ -652,7 +664,14 @@ pub fn launch_flip_host_app() -> Result<(), String> {
         return Ok(());
     }
 
-    Err("Could not locate FLIP.app or executable to launch.".to_string())
+    #[cfg(target_os = "linux")]
+    {
+        Err("Could not locate FLIP executable to launch.".to_string())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Could not locate FLIP.app or executable to launch.".to_string())
+    }
 }
 
 fn ipc_command_name(cmd: &IpcCommand) -> &'static str {

@@ -148,6 +148,7 @@ fn ipc_payloads_serialize_with_exact_typescript_camel_case_keys() {
     assert_eq!(wv["family"], "iwork");
 
     let engine_status = EngineStatusPayload {
+        platform: "macos".into(),
         ffmpeg: Some(PathBuf::from("/opt/homebrew/bin/ffmpeg")),
         ffprobe: Some(PathBuf::from("/opt/homebrew/bin/ffprobe")),
         pandoc: None,
@@ -168,6 +169,7 @@ fn ipc_payloads_serialize_with_exact_typescript_camel_case_keys() {
         },
     };
     let ev = serde_json::to_value(&engine_status).unwrap();
+    assert_eq!(ev["platform"], "macos");
     assert_eq!(ev["nativeFrameworks"]["imageIO"], true);
     assert_eq!(ev["nativeFrameworks"]["pdfKit"], true);
     assert_eq!(ev["nativeFrameworks"]["visionOcr"], true);
@@ -182,8 +184,19 @@ fn ipc_payloads_serialize_with_exact_typescript_camel_case_keys() {
     assert_eq!(ev["ghostscript"], "/opt/homebrew/bin/gs");
     let mut without_gs = engine_status.clone();
     without_gs.ghostscript = None;
+    without_gs.platform = "linux".into();
     let ev_without = serde_json::to_value(&without_gs).unwrap();
+    assert_eq!(ev_without["platform"], "linux");
     assert!(ev_without.get("ghostscript").is_some_and(|v| v.is_null()));
+
+    // Missing `platform` in JSON falls back to current host platform via serde default
+    let mut legacy_ev = ev.clone();
+    legacy_ev.as_object_mut().unwrap().remove("platform");
+    let decoded_legacy: EngineStatusPayload = serde_json::from_value(legacy_ev).unwrap();
+    assert_eq!(
+        decoded_legacy.platform,
+        if cfg!(target_os = "linux") { "linux" } else { "macos" }
+    );
 
     let new_kinds = NewFileKindsResponse {
         kinds: vec![NewFileKindInfo {
@@ -244,6 +257,7 @@ fn ipc_payloads_serialize_with_exact_typescript_camel_case_keys() {
         accessibility: true,
         automation_finder: "granted".into(),
         input_monitoring: true,
+        backend: None,
     };
     let pv = serde_json::to_value(&perms).unwrap();
     assert!(pv.get("automationFinder").is_some());
@@ -402,12 +416,15 @@ fn ipc_payloads_serialize_with_exact_typescript_camel_case_keys() {
 #[test]
 fn bridge_and_wav_resolve_in_both_dev_and_app_bundle_layouts() {
     // 1. Dev mode (real repo files)
-    let dev_bridge = resolve_bridge_binary_from(None, Some(&manifest_dir()), None).unwrap();
-    assert_eq!(
-        dev_bridge,
-        repo_root().join("native-bridge/bin/flip-macos-bridge")
-    );
-    assert!(dev_bridge.is_file());
+    #[cfg(target_os = "macos")]
+    {
+        let dev_bridge = resolve_bridge_binary_from(None, Some(&manifest_dir()), None).unwrap();
+        assert_eq!(
+            dev_bridge,
+            repo_root().join("native-bridge/bin/flip-macos-bridge")
+        );
+        assert!(dev_bridge.is_file());
+    }
 
     let dev_wav = resolve_wav_path_from(&[], None, Some(&manifest_dir())).unwrap();
     assert_eq!(dev_wav, manifest_dir().join("resources/flip-tick.wav"));
@@ -478,6 +495,7 @@ fn bridge_and_wav_resolve_in_both_dev_and_app_bundle_layouts() {
     let stale_target_bridge = dev_exe_dir.join("flip-macos-bridge");
     fs::write(&dev_exe, b"dev-exe").unwrap();
     fs::write(&stale_target_bridge, b"stale-target").unwrap();
+    #[cfg(target_os = "macos")]
     assert_eq!(
         resolve_bridge_binary_from(Some(&dev_exe), Some(&manifest_dir()), None).unwrap(),
         repo_root().join("native-bridge/bin/flip-macos-bridge")
@@ -571,7 +589,7 @@ fn frontend_and_rust_command_and_event_names_match_exactly() {
             }
         }
     }
-    assert_eq!(rust_cmds.len(), 38);
+    assert_eq!(rust_cmds.len(), 42);
 
     // Extract every invoke<...>("cmd_name") in src/ipc.ts
     let mut ts_cmds = BTreeSet::new();
@@ -659,7 +677,7 @@ fn frontend_and_rust_command_and_event_names_match_exactly() {
         rust_param_map.insert(name, keys);
         rem = &after_fn[close_p..];
     }
-    assert_eq!(rust_param_map.len(), 39);
+    assert_eq!(rust_param_map.len(), 43);
 
     let mut ts_search = ipc_ts.as_str();
     while let Some(idx) = ts_search.find("invoke<") {
